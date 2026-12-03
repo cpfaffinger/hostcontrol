@@ -3,42 +3,79 @@
 @{
     ViewData["Title"] = "Konto";
 }
-<h1>Konto @User.Identity!.Name</h1>
-<section class="card">
-    <h2>Passkeys</h2>
-    <table class="table">
-        <thead><tr><th>Name</th><th>Angelegt</th><th>Gesichert</th><th></th></tr></thead>
-        <tbody>
-        @foreach (var p in Model.Passkeys)
-        {
-            <tr>
-                <td>@p.Name</td>
-                <td>@Display.Time(p.CreatedAt)</td>
-                <td>@(p.IsBackedUp ? "synchronisiert" : "nur dieses Gerät")</td>
-                <td class="right">
-                    @if (Model.Passkeys.Count > 1)
-                    {
-                        <form method="post" asp-page-handler="Delete" class="inline">
-                            <input type="hidden" name="id" value="@Convert.ToBase64String(p.CredentialId)" />
-                            <button type="submit" class="small danger">Löschen</button>
-                        </form>
-                    }
-                </td>
-            </tr>
-        }
-        </tbody>
-    </table>
-    <p class="muted small">Der letzte Passkey lässt sich nicht löschen. Bei Verlust erzeugt ein anderer Admin einen Einmal-Code.</p>
-</section>
-<section class="card">
-    <h2>Weiteren Passkey hinzufügen</h2>
-    @Html.AntiForgeryToken()
-    <div class="row">
-        <input id="passkey-name" maxlength="60" placeholder="Name, z. B. Handy" />
-        <button type="button" class="primary" id="passkey-register" data-options="?handler=Options" data-register="?handler=Register">Passkey hinzufügen</button>
+<div class="page-head">
+    <div>
+        <div class="title-row"><h1>Konto @User.Identity!.Name</h1><span class="badge lg neutral">@Roles.Label(User)</span></div>
+        <p class="sub">@Roles.Describe(Roles.Of(User))</p>
     </div>
-    <p class="status" id="passkey-status" role="status"></p>
-</section>
+    <form method="post" action="/Logout" class="inline only-phone">
+        @Html.AntiForgeryToken()
+        <button type="submit" class="btn wide">Abmelden</button>
+    </form>
+</div>
+
+<div class="layout">
+    <div class="main">
+        <section class="card clip">
+            <div class="card-head"><h2>Meine Passkeys</h2><span class="sub">@Model.Passkeys.Count gespeichert</span></div>
+            <div class="rows">
+                @foreach (var p in Model.Passkeys)
+                {
+                    <div class="row-item">
+                        <span class="slot" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4" /><path d="M11 12l9-9M17 6l3 3" /></svg></span>
+                        <div class="grow">
+                            <div class="row-title">@p.Name</div>
+                            <div class="row-meta">@(p.IsBackedUp ? "synchronisiert" : "nur auf einem Gerät") · angelegt @Display.Time(p.CreatedAt)</div>
+                        </div>
+                        @if (Model.Passkeys.Count > 1)
+                        {
+                            <form method="post" asp-page-handler="Delete" class="inline confirm-form" data-confirm="Passkey @p.Name entfernen?">
+                                <input type="hidden" name="id" value="@Convert.ToBase64String(p.CredentialId)" />
+                                <button type="submit" class="btn sm icon ghost" aria-label="Passkey @p.Name entfernen">
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+                                </button>
+                            </form>
+                        }
+                    </div>
+                }
+            </div>
+            <div class="card-foot">Der letzte Passkey lässt sich nicht entfernen. Bei Verlust aller Geräte erzeugt ein Admin einen Einmal-Code.</div>
+        </section>
+
+        <section class="card pad">
+            <h2>Passkey auf diesem Gerät hinzufügen</h2>
+            <p class="muted small desc">Zum Beispiel einen Sicherheitsschlüssel oder dieses Gerät, wenn du dich gerade per QR-Code angemeldet hast.</p>
+            @Html.AntiForgeryToken()
+            <div class="fields align-end">
+                <label class="field grow">Name<input id="passkey-name" maxlength="60" placeholder="z. B. Laptop Büro, YubiKey" /></label>
+                <button type="button" class="btn primary" id="passkey-register" data-options="?handler=Options" data-register="?handler=Register">Passkey hinzufügen</button>
+            </div>
+            <p class="status" id="passkey-status" role="status"></p>
+        </section>
+    </div>
+
+    <aside class="side">
+        <section class="card pad @(Model.DeviceCode is null ? "" : "focus")" id="device">
+            <h2>Neues Gerät anmelden</h2>
+            @if (Model.DeviceCode is { } code)
+            {
+                <p class="muted small desc">Auf dem neuen Gerät <a href="@Model.LoginUrl">@Model.LoginUrl</a> öffnen, „Neues Gerät anmelden“ wählen und diesen Code eingeben. Danach legt es dort einen eigenen Passkey an.</p>
+                <div class="code-big" id="device-code">@code.Code</div>
+                <div class="title-row between mt-s">
+                    <span class="muted small">für <strong>@User.Identity.Name</strong></span>
+                    <span class="muted small" data-expires="@code.ExpiresAt.ToString("O")">gültig bis @Display.Time(code.ExpiresAt)</span>
+                </div>
+            }
+            else
+            {
+                <p class="muted small desc">Für ein Gerät ohne Passkey: Code erzeugen (10 Minuten gültig, einmal verwendbar) und auf dem neuen Gerät eingeben.</p>
+                <form method="post" asp-page-handler="DeviceCode"><button type="submit" class="btn primary wide">Gerätecode erzeugen</button></form>
+                <p class="faint xs mt">Alternativ: Auf dem neuen Gerät „Mit Passkey anmelden“ wählen und den QR-Code mit dem Handy scannen, auf dem dein Passkey liegt. Danach hier einen Passkey hinzufügen.</p>
+            }
+        </section>
+    </aside>
+</div>
 @section Scripts {
+    <script src="~/js/app.js" asp-append-version="true"></script>
     <script src="~/js/passkey.js" asp-append-version="true"></script>
 }

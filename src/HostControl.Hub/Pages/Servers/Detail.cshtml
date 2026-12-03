@@ -3,57 +3,152 @@
 @{
     var s = Model.Server!;
     ViewData["Title"] = s.Name;
+    ViewData["PageClass"] = s.IsEnrolled ? "" : "narrow";
+    var isAdmin = Roles.IsAdmin(User);
+    var command = TempData["InstallCommand"] as string;
+    var until = TempData["InstallUntil"] as string;
 }
-<p class="crumbs"><a href="/Servers">Server</a> /</p>
-<h1>@s.Name</h1>
+<nav class="crumbs" aria-label="Pfad"><a href="/Servers">Server</a><span aria-hidden="true">/</span><span>@s.Name</span></nav>
 
-@if (TempData["InstallCommand"] is string cmd)
+@if (!s.IsEnrolled)
 {
-    <section class="card highlight">
-        <h2>Agent installieren</h2>
-        <p>Als root auf dem Server ausführen (gültig bis @TempData["InstallUntil"], nur einmal verwendbar, wird nur jetzt angezeigt):</p>
-        <pre class="cmd" id="install-cmd">@cmd</pre>
-        <button type="button" class="small" data-copy="install-cmd">Kopieren</button>
-        <p class="muted small">Das Skript lädt den Agent vom Hub, meldet ihn an, richtet den systemd-Dienst und den nginx-vhost für
-            <code>@s.AgentUrl</code> ein. Danach hier „Verbindung prüfen“.</p>
-    </section>
-}
-
-<section class="card">
-    <dl class="facts">
-        <dt>Agent-URL</dt><dd><code>@s.AgentUrl</code></dd>
-        <dt>Status</dt>
-        <dd>
-            @if (!s.IsEnrolled) { <span class="badge warn">wartet auf Onboarding</span> }
-            else if (s.LastError is not null) { <span class="badge bad">Fehler</span> <span class="muted">@s.LastError</span> }
-            else { <span class="badge ok">verbunden</span> }
-        </dd>
-        <dt>Hostname</dt><dd>@(s.Hostname ?? "–")</dd>
-        <dt>System</dt><dd>@(s.Os ?? "–") @(s.Arch is null ? "" : "(" + s.Arch + ")")</dd>
-        <dt>Agent</dt><dd>@(s.AgentVersion ?? "–")</dd>
-        <dt>Angebunden</dt><dd>@Display.Time(s.EnrolledAt)</dd>
-        <dt>Zuletzt erreicht</dt><dd>@Display.Time(s.LastSeenAt)</dd>
-        @if (Model.Info is { } info)
-        {
-            <dt>Docker</dt><dd>@(info.DockerVersion ?? "–")</dd>
-            <dt>Platte /</dt><dd>@Display.Bytes(info.DiskFreeBytes) frei von @Display.Bytes(info.DiskTotalBytes)</dd>
-        }
-    </dl>
-    <div class="actions">
-        <form method="post" asp-page-handler="Check" class="inline"><button type="submit" class="primary">Verbindung prüfen</button></form>
-        <form method="post" asp-page-handler="Token" class="inline"><button type="submit">Neuer Installationsbefehl</button></form>
+    <div class="page-head">
+        <div>
+            <h1>@s.Name anbinden</h1>
+            <p class="sub">Ein Befehl auf dem Server installiert den Agent, meldet ihn an und richtet Dienst und nginx ein.</p>
+        </div>
     </div>
-</section>
-
-<section class="card danger-zone">
-    <h2>Server entfernen</h2>
-    <p class="muted small">Entfernt den Server nur aus dem Hub. Der Agent auf dem Server lehnt danach alle Anfragen ab, bis er neu angebunden wird;
-        entfernen dort mit <code>systemctl disable --now hostcontrol-agent</code>.</p>
-    <form method="post" asp-page-handler="Delete" class="row">
-        <input name="confirm" placeholder="@s.Name zur Bestätigung" required />
-        <button type="submit" class="danger">Entfernen</button>
-    </form>
-</section>
+    <ol class="steps">
+        <li class="step done">
+            <span class="step-num" aria-label="erledigt"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7" /></svg></span>
+            <div class="step-body"><h2>Name und Agent-Adresse</h2><p class="wrap-any m0"><strong>@s.Name</strong> · <code>@s.AgentUrl</code></p></div>
+        </li>
+        <li class="step @(Model.DnsResolves ? "done" : "current")">
+            <span class="step-num">@if (Model.DnsResolves) { <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-label="erledigt"><path d="M5 12.5l4.5 4.5L19 7" /></svg> } else { <text>2</text> }</span>
+            <div class="step-body">
+                <h2>DNS-Eintrag</h2>
+                @if (Model.DnsResolves)
+                {
+                    <p class="m0"><code>@Model.AgentHost</code> ist auflösbar.</p>
+                }
+                else
+                {
+                    <p>Für <code>@Model.AgentHost</code> gibt es noch keinen DNS-Eintrag. Lege einen CNAME auf den Server an, über den Cloudflare-Proxy@(Model.DnsTarget is null ? "" : $" (Ziel {Model.DnsTarget})").</p>
+                    <div class="inline">
+                        @if (isAdmin && Model.DnsAutomatic)
+                        {
+                            <form method="post" asp-page-handler="Dns" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary sm">DNS-Eintrag anlegen</button></form>
+                        }
+                        <a class="btn sm" href="/Servers/@s.Id">Erneut prüfen</a>
+                    </div>
+                }
+            </div>
+        </li>
+        <li class="step @(command is not null ? "current" : Model.DnsResolves ? "current" : "todo")">
+            <span class="step-num">3</span>
+            <div class="step-body">
+                <h2>Auf dem Server als root ausführen</h2>
+                @if (command is not null)
+                {
+                    <p>Einmal verwendbar, gültig bis @until. Der Befehl wird nur jetzt angezeigt.</p>
+                    <div class="code-block">
+                        <code id="install-cmd"><span class="prompt">$ </span>@command</code>
+                        <button type="button" class="btn sm" data-copy="install-cmd">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5a1 1 0 0 1 1-1h10" /></svg><span>Kopieren</span></button>
+                    </div>
+                    <div class="inline mt-s">
+                        <button type="button" class="btn sm" data-share="install-cmd">Teilen …</button>
+                    </div>
+                }
+                else
+                {
+                    <p>Der Befehl enthält ein Einmal-Token und wird nur direkt nach dem Erzeugen angezeigt.</p>
+                    @if (isAdmin)
+                    {
+                        <form method="post" asp-page-handler="Token" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary sm">Installationsbefehl erzeugen</button></form>
+                    }
+                }
+                <div class="status-line" data-enroll-status="/Servers/@s.Id?handler=Status" role="status">
+                    <span class="pulse-dot" aria-hidden="true"></span>Warte auf den Agent … die Seite aktualisiert sich von selbst.
+                </div>
+            </div>
+        </li>
+        <li class="step todo">
+            <span class="step-num">4</span>
+            <div class="step-body"><h2>Verbunden</h2><p class="m0">Sobald der Agent sich meldet, erscheinen seine Stages und Compose-Projekte in der Übersicht.</p></div>
+        </li>
+    </ol>
+}
+else
+{
+    <div class="page-head">
+        <div>
+            <div class="title-row">
+                <h1>@s.Name</h1>
+                @if (s.LastError is not null) { <span class="badge lg bad"><span class="dot"></span>Fehler</span> }
+                else { <span class="badge lg ok"><span class="dot"></span>verbunden</span> }
+            </div>
+            <p class="sub wrap-any">@s.AgentUrl</p>
+        </div>
+        <div class="toolbar">
+            <form method="post" asp-page-handler="Check" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary">Verbindung prüfen</button></form>
+            <a class="btn" href="/?q=@s.Name">Units ansehen</a>
+        </div>
+    </div>
+    @if (s.LastError is not null)
+    {
+        <div class="flash error" role="alert">@s.LastError</div>
+    }
+    <div class="layout">
+        <div class="main">
+            <section class="card pad">
+                <h2 class="mb">Agent</h2>
+                <dl class="facts two">
+                    <dt>Hostname</dt><dd>@(s.Hostname ?? "–")</dd>
+                    <dt>System</dt><dd>@(s.Os ?? "–")</dd>
+                    <dt>Architektur</dt><dd>@(s.Arch ?? "–")</dd>
+                    <dt>Version</dt><dd>@(s.AgentVersion ?? "–")</dd>
+                    @if (Model.Info is { } info)
+                    {
+                        <dt>Docker</dt><dd>@(info.DockerVersion ?? "–")</dd>
+                        <dt>Platte /</dt><dd>@Display.Bytes(info.DiskFreeBytes) frei von @Display.Bytes(info.DiskTotalBytes)</dd>
+                    }
+                    <dt>Angebunden</dt><dd>@Display.Time(s.EnrolledAt)</dd>
+                    <dt>Zuletzt erreicht</dt><dd>@Display.Time(s.LastSeenAt)</dd>
+                </dl>
+            </section>
+            @if (command is not null)
+            {
+                <section class="card pad focus">
+                    <h2>Agent neu installieren</h2>
+                    <p class="muted desc">Als root auf dem Server ausführen. Einmal verwendbar, gültig bis @until; ersetzt Schlüssel und Agent-Version.</p>
+                    <div class="code-block">
+                        <code id="install-cmd"><span class="prompt">$ </span>@command</code>
+                        <button type="button" class="btn sm" data-copy="install-cmd"><span>Kopieren</span></button>
+                    </div>
+                </section>
+            }
+        </div>
+        @if (isAdmin)
+        {
+            <aside class="side">
+                <section class="card pad">
+                    <h2>Agent aktualisieren oder neu anbinden</h2>
+                    <p class="muted small desc">Erzeugt einen neuen Installationsbefehl. Der Agent bekommt dabei einen neuen Schlüssel.</p>
+                    <form method="post" asp-page-handler="Token" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn sm">Installationsbefehl erzeugen</button></form>
+                </section>
+                <section class="card pad warn-zone">
+                    <h2>Server entfernen</h2>
+                    <p class="muted small desc">Nur aus dem Hub. Auf dem Server danach <code>systemctl disable --now hostcontrol-agent</code>.</p>
+                    <form method="post" asp-page-handler="Delete" asp-route-id="@s.Id" class="inline">
+                        <input name="confirm" class="confirm-input" placeholder="@s.Name" required aria-label="Servername zur Bestätigung" autocomplete="off" />
+                        <button type="submit" class="btn sm danger">Entfernen</button>
+                    </form>
+                </section>
+            </aside>
+        }
+    </div>
+}
 @section Scripts {
     <script src="~/js/app.js" asp-append-version="true"></script>
 }

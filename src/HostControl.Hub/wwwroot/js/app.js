@@ -1,4 +1,4 @@
-// Small page helpers: confirmations, copy buttons, overview filter, agent URL suggestion.
+// Small page helpers: confirmations, copy buttons, overview filter, collapsible groups, onboarding status.
 (() => {
     "use strict";
 
@@ -15,38 +15,113 @@
         });
     });
 
+    document.querySelectorAll("select[data-autosubmit]").forEach(select => {
+        select.addEventListener("change", () => select.form?.requestSubmit());
+    });
+
     document.querySelectorAll("[data-copy]").forEach(button => {
         button.addEventListener("click", async () => {
             const text = document.getElementById(button.dataset.copy)?.textContent ?? "";
+            const label = button.querySelector("span") ?? button;
             try {
                 await navigator.clipboard.writeText(text.trim());
-                button.textContent = "Kopiert";
+                label.textContent = "Kopiert";
             } catch {
-                button.textContent = "Bitte markieren und kopieren";
+                label.textContent = "Bitte markieren";
             }
         });
     });
 
-    const filter = document.getElementById("unit-filter");
-    const onlyProblems = document.getElementById("only-problems");
-    const applyFilter = () => {
-        const q = (filter?.value ?? "").trim().toLowerCase();
-        const problems = onlyProblems?.checked;
-        document.querySelectorAll("tr[data-search]").forEach(tr => {
-            const match = (!q || tr.dataset.search.includes(q)) && (!problems || tr.dataset.problem === "1");
-            tr.hidden = !match;
+    document.querySelectorAll("[data-share]").forEach(button => {
+        if (!navigator.share) { button.hidden = true; return; }
+        button.addEventListener("click", () => {
+            const text = document.getElementById(button.dataset.share)?.textContent ?? "";
+            navigator.share({ title: "HostControl", text: text.trim() }).catch(() => {});
         });
-    };
-    filter?.addEventListener("input", applyFilter);
-    onlyProblems?.addEventListener("change", applyFilter);
+    });
 
+    // Collapsible groups (stages without containers).
+    document.querySelectorAll(".group-toggle").forEach(button => {
+        button.addEventListener("click", () => {
+            const target = document.getElementById(button.getAttribute("aria-controls"));
+            const open = button.getAttribute("aria-expanded") !== "true";
+            button.setAttribute("aria-expanded", String(open));
+            if (target) target.hidden = !open;
+        });
+    });
+
+    // Overview: search and scope (all / problem / stopped).
+    const filter = document.getElementById("unit-filter");
+    const scope = document.getElementById("unit-scope");
+    let current = "all";
+    const apply = () => {
+        const q = (filter?.value ?? "").trim().toLowerCase();
+        const narrowed = q !== "" || current !== "all";
+        let visible = 0;
+        document.querySelectorAll(".unit-row[data-search]").forEach(row => {
+            const match = (!q || row.dataset.search.includes(q))
+                && (current === "all" || (current === "problem" && row.dataset.problem === "1") || (current === "stopped" && row.dataset.stopped === "1"));
+            row.hidden = !match;
+            if (match) visible++;
+        });
+        // While filtering, open the collapsed groups so matches inside them show.
+        document.querySelectorAll(".group-toggle").forEach(button => {
+            const target = document.getElementById(button.getAttribute("aria-controls"));
+            if (!target) return;
+            if (narrowed) { target.hidden = false; button.hidden = true; }
+            else { button.hidden = false; target.hidden = button.getAttribute("aria-expanded") !== "true"; }
+        });
+        document.querySelectorAll(".server-card").forEach(card => {
+            const rows = card.querySelectorAll(".unit-row");
+            const any = [...rows].some(r => !r.hidden);
+            card.hidden = narrowed && rows.length > 0 && !any;
+        });
+        document.getElementById("no-match")?.classList.toggle("hidden", !narrowed || visible > 0);
+    };
+    filter?.addEventListener("input", apply);
+    const initial = new URLSearchParams(location.search).get("q");
+    if (filter && initial) { filter.value = initial; apply(); }
+    scope?.querySelectorAll("button[data-scope]").forEach(button => {
+        button.addEventListener("click", () => {
+            current = button.dataset.scope;
+            scope.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b === button)));
+            apply();
+        });
+    });
+
+    // Add server: suggest the agent URL from the name.
     const name = document.getElementById("name");
     const agentUrl = document.getElementById("agentUrl");
     if (name && agentUrl && name.dataset.template) {
-        let touched = false;
+        let touched = agentUrl.value !== "";
         agentUrl.addEventListener("input", () => touched = true);
         name.addEventListener("input", () => {
             if (!touched) agentUrl.value = name.value ? name.dataset.template.replace("{name}", name.value.trim().toLowerCase()) : "";
         });
     }
+
+    // Onboarding: wait for the agent, then reload.
+    const waiting = document.querySelector("[data-enroll-status]");
+    if (waiting) {
+        const check = async () => {
+            try {
+                const r = await fetch(waiting.dataset.enrollStatus, { credentials: "same-origin" });
+                const data = await r.json();
+                if (data.enrolled) { location.reload(); return; }
+            } catch { /* retry */ }
+            setTimeout(check, 3000);
+        };
+        setTimeout(check, 3000);
+    }
+
+    // Device code countdown.
+    document.querySelectorAll("[data-expires]").forEach(el => {
+        const end = Date.parse(el.dataset.expires);
+        const tick = () => {
+            const s = Math.max(0, Math.round((end - Date.now()) / 1000));
+            el.textContent = s > 0 ? `läuft ab in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : "abgelaufen";
+            if (s > 0) setTimeout(tick, 1000);
+        };
+        tick();
+    });
 })();

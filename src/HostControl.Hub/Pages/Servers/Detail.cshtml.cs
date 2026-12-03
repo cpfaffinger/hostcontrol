@@ -6,15 +6,28 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace HostControl.Hub.Pages.Servers;
 
-public sealed class DetailModel(HubDbContext db, ServerService servers, AgentClient agents, AuditService audit) : PageModel
+public sealed class DetailModel(HubDbContext db, ServerService servers, AgentClient agents, DnsService dns, AuditService audit) : PageModel
 {
     public Server? Server { get; private set; }
     public AgentInfo? Info { get; private set; }
+    public bool DnsResolves { get; private set; }
+    public bool DnsAutomatic => dns.CanCreate;
+    public string AgentHost => Server is null ? "" : DnsService.HostOf(Server.AgentUrl);
+    public string? DnsTarget => Server is null ? null : dns.TargetFor(Server.Name);
 
     public async Task<IActionResult> OnGetAsync(Guid id)
     {
         Server = await db.Servers.FindAsync(id);
-        return Server is null ? NotFound() : Page();
+        if (Server is null) return NotFound();
+        if (!Server.IsEnrolled) DnsResolves = await dns.ResolvesAsync(AgentHost, HttpContext.RequestAborted);
+        return Page();
+    }
+
+    /// <summary>Polled by the onboarding page until the agent has enrolled.</summary>
+    public async Task<IActionResult> OnGetStatusAsync(Guid id)
+    {
+        var server = await db.Servers.FindAsync(id);
+        return server is null ? NotFound() : new JsonResult(new { enrolled = server.IsEnrolled });
     }
 
     public async Task<IActionResult> OnPostCheckAsync(Guid id)
@@ -42,8 +55,25 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         return Page();
     }
 
+    public async Task<IActionResult> OnPostDnsAsync(Guid id)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        if (dns.TargetFor(Server.Name) is { } target)
+        {
+            var error = await dns.CreateCnameAsync(AgentHost, target, HttpContext.RequestAborted);
+            await audit.WriteAsync("dns-create", error is null, server: Server.Name, detail: error ?? $"{AgentHost} → {target}");
+            TempData[error is null ? "Flash" : "FlashError"] = error is null
+                ? $"DNS-Eintrag {AgentHost} angelegt. Bis er überall auflösbar ist, kann es eine Minute dauern."
+                : $"DNS-Eintrag: {error}";
+        }
+        return RedirectToPage(new { id });
+    }
+
     public async Task<IActionResult> OnPostTokenAsync(Guid id)
     {
+        if (!Roles.IsAdmin(User)) return Forbid();
         Server = await db.Servers.FindAsync(id);
         if (Server is null) return NotFound();
         var (token, expires) = await servers.NewEnrollmentTokenAsync(Server);
@@ -55,9 +85,10 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
 
     public async Task<IActionResult> OnPostDeleteAsync(Guid id, string? confirm)
     {
+        if (!Roles.IsAdmin(User)) return Forbid();
         Server = await db.Servers.FindAsync(id);
         if (Server is null) return NotFound();
-        if (confirm != Server.Name)
+        if (confirm?.Trim() != Server.Name)
         {
             TempData["FlashError"] = "Zur Bestätigung den Servernamen eingeben.";
             return RedirectToPage(new { id });

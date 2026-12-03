@@ -6,14 +6,31 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace HostControl.Hub.Pages;
 
-public sealed class AccountModel(UserManager<HubUser> users, SignInManager<HubUser> signIn, AuditService audit) : PageModel
+public sealed class AccountModel(UserManager<HubUser> users, SignInManager<HubUser> signIn, AuditService audit, InviteService invites,
+    Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
 {
+    public sealed record CodeView(string Code, DateTimeOffset ExpiresAt);
+
     public IList<UserPasskeyInfo> Passkeys { get; private set; } = [];
+    public CodeView? DeviceCode { get; private set; }
+    public string LoginUrl => options.Value.PublicBase + "/Login";
 
     public async Task OnGetAsync()
     {
         var user = await users.GetUserAsync(User) ?? throw new InvalidOperationException("no user");
         Passkeys = (await users.GetPasskeysAsync(user)).OrderBy(p => p.CreatedAt).ToList();
+        if (TempData["DeviceCode"] is string packed && packed.Split('|') is [var code, var until] && DateTimeOffset.TryParse(until, out var at))
+            DeviceCode = new CodeView(code, at);
+    }
+
+    public async Task<IActionResult> OnPostDeviceCodeAsync()
+    {
+        var user = await users.GetUserAsync(User);
+        if (user is null) return Unauthorized();
+        var created = await invites.CreateDeviceCodeAsync(user);
+        await audit.WriteAsync("device-code", true);
+        TempData["DeviceCode"] = $"{Secrets.FormatCode(created.Code)}|{created.ExpiresAt:O}";
+        return RedirectToPage(null, null, "device");
     }
 
     public async Task<IActionResult> OnPostOptionsAsync()

@@ -1,35 +1,43 @@
 @page
 @model EnrollModel
 @{
-    ViewData["Title"] = "Einmal-Code";
+    ViewData["Title"] = "Passkey anlegen";
 }
-<section class="auth card">
+<div class="auth">
+    <span class="brand">
+        <span class="brand-mark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"><path d="M6 4v16M18 4v16M6 12h12" /></svg></span>
+        HostControl
+    </span>
     @if (Model.Invite is null)
     {
-        <h1>Einmal-Code einlösen</h1>
-        <p class="muted">Den Code bekommst du von einem Admin. Damit registrierst du einen Passkey für dein Konto.</p>
-        <form method="post">
-            <label for="code">Code</label>
-            <input id="code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX" required maxlength="20" autofocus />
-            @if (Model.Error is not null)
-            {
-                <p class="error-text">@Model.Error</p>
-            }
-            <button type="submit" class="primary wide">Weiter</button>
-        </form>
+        <section class="card">
+            <h1>Code einlösen</h1>
+            <p class="lead">Geräte- oder Einladungscode eingeben. Damit legst du auf diesem Gerät einen Passkey für dein Konto an.</p>
+            <form method="post">
+                <label class="field" for="code">Code</label>
+                <input id="code" name="code" class="code-input" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX" required maxlength="20" autofocus />
+                @if (Model.Error is not null)
+                {
+                    <p class="error-text small mt-s" role="alert">@Model.Error</p>
+                }
+                <button type="submit" class="btn dark wide tall mt">Weiter</button>
+            </form>
+        </section>
+        <p class="faint small center"><a href="/Login">Zurück zur Anmeldung</a></p>
     }
     else
     {
-        <h1>Passkey registrieren</h1>
-        <p>Konto: <strong>@Model.Invite.User!.UserName</strong></p>
-        <p class="muted">Der Browser fragt gleich nach Gerät, Fingerabdruck, Gesicht oder Sicherheitsschlüssel.</p>
-        @Html.AntiForgeryToken()
-        <label for="passkey-name">Name für diesen Passkey</label>
-        <input id="passkey-name" maxlength="60" placeholder="z. B. Laptop, iPhone, YubiKey" />
-        <button type="button" class="primary wide" id="passkey-register" data-options="?handler=Options" data-register="?handler=Register">Passkey erstellen</button>
-        <p class="status" id="passkey-status" role="status"></p>
+        <section class="card focus">
+            <h1>Passkey anlegen</h1>
+            <p class="lead">Konto <strong>@Model.Invite.User!.UserName</strong>. Der Browser fragt gleich nach Gerätesperre, Fingerabdruck, Gesicht oder Sicherheitsschlüssel.</p>
+            @Html.AntiForgeryToken()
+            <label class="field" for="passkey-name">Name dieses Geräts</label>
+            <input class="w100" id="passkey-name" maxlength="60" placeholder="z. B. Laptop Büro, iPhone, YubiKey" />
+            <button type="button" class="btn primary wide tall mt-l" id="passkey-register" data-options="?handler=Options" data-register="?handler=Register">Passkey für @Model.Invite.User!.UserName erstellen</button>
+            <p class="status" id="passkey-status" role="status"></p>
+        </section>
     }
-</section>
+</div>
 @section Scripts {
     <script src="~/js/passkey.js" asp-append-version="true"></script>
 }

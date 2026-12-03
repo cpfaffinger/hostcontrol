@@ -2,8 +2,10 @@
 <html lang="de">
 <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#161A21" media="(prefers-color-scheme: dark)" />
     <title>@(ViewData["Title"] is string t ? t + " · " : "")HostControl</title>
     <link rel="icon" href="~/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
@@ -12,39 +14,76 @@
 @{
     var signedIn = User.Identity?.IsAuthenticated == true;
     var path = Context.Request.Path.Value ?? "/";
-    string Active(string prefix) => (prefix == "/" ? path == "/" || path.StartsWith("/Units", StringComparison.OrdinalIgnoreCase) : path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ? "active" : "";
+    bool Is(string prefix) => prefix == "/" ? path == "/" || path.StartsWith("/Units", StringComparison.OrdinalIgnoreCase) : path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    string Active(string prefix) => Is(prefix) ? "active" : "";
+    string? Current(string prefix) => Is(prefix) ? "page" : null;
+    var name = User.Identity?.Name ?? "";
+    var role = Roles.Label(User);
 }
-<header class="topbar">
-    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>HostControl</a>
-    @if (signedIn)
-    {
-        <nav class="nav">
-            <a class="@Active("/")" href="/">Übersicht</a>
-            <a class="@Active("/Servers")" href="/Servers">Server</a>
-            <a class="@Active("/Users")" href="/Users">Benutzer</a>
-            <a class="@Active("/Audit")" href="/Audit">Protokoll</a>
-        </nav>
-        <div class="who">
-            <a class="@Active("/Account")" href="/Account">@User.Identity!.Name</a>
-            <form method="post" action="/Logout" class="inline">
-                @Html.AntiForgeryToken()
-                <button type="submit" class="link">Abmelden</button>
-            </form>
+<a class="sr-only" href="#main">Zum Inhalt</a>
+@if (signedIn)
+{
+    <header class="topbar">
+        <div class="topbar-inner">
+            <a class="brand" href="/">
+                <span class="brand-mark" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"><path d="M6 4v16M18 4v16M6 12h12" /></svg></span>
+                HostControl
+            </a>
+            <nav class="nav" aria-label="Hauptnavigation">
+                <a class="@Active("/")" aria-current="@Current("/")" href="/">Übersicht</a>
+                <a class="@Active("/Servers")" aria-current="@Current("/Servers")" href="/Servers">Server</a>
+                @if (Roles.IsAdmin(User))
+                {
+                    <a class="@Active("/Users")" aria-current="@Current("/Users")" href="/Users">Benutzer</a>
+                }
+                <a class="@Active("/Audit")" aria-current="@Current("/Audit")" href="/Audit">Protokoll</a>
+            </nav>
+            <div class="who">
+                <a class="who-link" href="/Account" aria-label="Konto @name">
+                    <span class="avatar" aria-hidden="true">@(name.Length >= 2 ? name[..2] : name)</span>
+                    <span class="who-name">@name <span class="role-tag">· @role</span></span>
+                </a>
+                <form method="post" action="/Logout" class="inline logout">
+                    @Html.AntiForgeryToken()
+                    <button type="submit" class="btn sm">Abmelden</button>
+                </form>
+            </div>
         </div>
-    }
-</header>
-<main class="page">
+    </header>
+}
+<main class="page @ViewData["PageClass"]" id="main">
     @if (TempData["Flash"] is string flash)
     {
-        <div class="flash">@flash</div>
+        <div class="flash" role="status">@flash</div>
     }
     @if (TempData["FlashError"] is string flashError)
     {
-        <div class="flash error">@flashError</div>
+        <div class="flash error" role="alert">@flashError</div>
     }
     @RenderBody()
 </main>
-<footer class="footer">HostControl @ProtocolInfo.ProductVersion</footer>
+@if (signedIn)
+{
+    <nav class="tabbar" aria-label="Hauptnavigation">
+        <a class="@Active("/")" aria-current="@Current("/")" href="/">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5" /><rect x="14" y="3" width="7" height="5" rx="1.5" /><rect x="14" y="12" width="7" height="9" rx="1.5" /><rect x="3" y="16" width="7" height="5" rx="1.5" /></svg>Übersicht</a>
+        <a class="@Active("/Servers")" aria-current="@Current("/Servers")" href="/Servers">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01" /></svg>Server</a>
+        @if (Roles.IsAdmin(User))
+        {
+            <a class="@Active("/Users")" aria-current="@Current("/Users")" href="/Users">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.5A6.5 6.5 0 0 1 21.5 20" /></svg>Benutzer</a>
+        }
+        else
+        {
+            <a class="@Active("/Account")" aria-current="@Current("/Account")" href="/Account">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></svg>Konto</a>
+        }
+        <a class="@Active("/Audit")" aria-current="@Current("/Audit")" href="/Audit">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" /></svg>Protokoll</a>
+    </nav>
+    <footer class="footer">HostControl @ProtocolInfo.ProductVersion</footer>
+}
 @await RenderSectionAsync("Scripts", required: false)
 </body>
 </html>

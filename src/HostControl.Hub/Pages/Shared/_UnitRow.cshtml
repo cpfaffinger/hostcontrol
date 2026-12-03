@@ -1,0 +1,19 @@
+@model (Server Server, UnitSummary Unit)
+@{
+    var s = Model.Server;
+    var u = Model.Unit;
+    var tone = Display.Tone(u);
+    var search = $"{s.Name} {u.Name} {u.Hostname} {u.Kind} {u.Profile}".ToLowerInvariant();
+}
+<a class="unit-row" role="listitem" href="/Units/@s.Id/@u.Kind/@u.Name"
+   data-search="@search" data-problem="@(Display.IsProblem(u) ? "1" : "0")" data-stopped="@(u.State is "stopped" or "missing" ? "1" : "0")">
+    <span class="unit-dot @tone" aria-hidden="true"></span>
+    <span class="unit-main">
+        <span class="unit-name">@u.Name</span>
+        <span class="unit-host">@(u.Hostname ?? (u.Kind == UnitKinds.Compose ? "Compose-Projekt" : "–"))@if (u.LastBackupAt is not null) { <span class="only-phone"> · Backup @Display.Ago(u.LastBackupAt)</span> }</span>
+    </span>
+    <span class="unit-kind">@(u.Kind == UnitKinds.Dockerweb ? "Stage" : "Compose")@if (u.Profile is not null) { <span class="badge @(u.Profile == "prd" ? "prd" : "neutral")">@u.Profile</span> }</span>
+    <span class="unit-state"><span class="badge @tone"><span class="dot"></span><span class="state-long">@Display.StateLabel(u)</span></span></span>
+    <span class="unit-backup">@Display.Ago(u.LastBackupAt)</span>
+    <span class="unit-chev" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 6l6 6-6 6" /></svg></span>
+</a>

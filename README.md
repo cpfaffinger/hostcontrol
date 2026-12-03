@@ -5,9 +5,15 @@ Central web interface for the docker workloads on a group of Linux hosts: **dock
 
 - Overview of all hosts and units (state, health, systemd unit, last backup)
 - Start, stop, restart; container logs; dockerweb backups (save, restore, delete) as tracked jobs
-- Sign-in with **passkeys only**; new users and lost devices get a **one-time code**
+- Sign-in with **passkeys only**; several passkeys per user
+- **Roles**: admin (everything incl. users and servers), operator (start/stop, backups), viewer (read only)
+- **New devices**: a signed-in user creates a 10-minute device code under *Konto*, enters it on the new device and
+  registers a passkey there; admins hand out 24-hour invitation codes for new users or lost devices. Browsers can also
+  sign in with a phone's passkey via QR code (cross-device), after which the device can add its own passkey.
 - Audit log of every action
-- Hosts are added with a one-line install command that contains a single-use token
+- Hosts are added in a guided flow with a one-line install command that contains a single-use token; optionally the
+  hub creates the agent's DNS record at Cloudflare
+- Responsive UI (phone layout with a bottom tab bar), light and dark
 
 Planned: log collection, settings (`.env`) editing, creating new stages, agent self-update.
 
@@ -52,7 +58,7 @@ chmod 600 .env   # set HOSTCONTROL_PUBLIC_URL, POSTGRES_PASSWORD (openssl rand -
 install -d -m 700 -o 1654 -g 1654 data/hub   # hub runs as uid 1654 (app)
 install -d -m 700 -o 70 -g 70 data/postgres   # postgres:alpine runs as uid 70
 docker compose up -d
-docker compose exec hub hostcontrol admin invite <your-name>   # prints a one-time code
+docker compose exec hub hostcontrol admin invite <your-name>   # admin; prints a one-time code (--role operator|viewer)
 ```
 
 Put a TLS reverse proxy in front (`deploy/nginx/hub.conf.example`), open `https://<hub>/Enroll`, enter the code and
@@ -60,8 +66,9 @@ register a passkey. Back up `data/postgres` (or `pg_dump`) **and** `data/hub` (D
 
 ## Adding a host
 
-1. Create a DNS name for the agent that reaches the host's reverse proxy (e.g. `web1-agent.example.com`).
-2. In the hub: *Server → Server hinzufügen*, or `hostcontrol admin server-add web1 https://web1-agent.example.com`.
+1. In the hub: *Server → Server hinzufügen* (or `hostcontrol admin server-add web1 https://web1-agent.example.com`).
+2. A DNS name for the agent that reaches the host's reverse proxy (e.g. `web1-agent.example.com`). With
+   `HOSTCONTROL_DNS_*` set, the hub creates it as a proxied Cloudflare CNAME; otherwise create it by hand.
 3. Run the shown command as root on the host:
 
    ```sh

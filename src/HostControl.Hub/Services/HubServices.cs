@@ -29,12 +29,16 @@ public sealed class InviteService(HubDbContext db, UserManager<HubUser> users, I
 {
     public sealed record Created(HubUser User, string Code, DateTimeOffset ExpiresAt);
 
-    /// <summary>Creates the user if needed and a fresh one-time code; older unused codes of that user stop working.</summary>
-    public async Task<Created> CreateAsync(string userName, string? createdBy)
+    /// <summary>
+    /// Creates the user if needed (with <paramref name="roleForNewUser"/>) and a fresh one-time code valid for the invite lifetime;
+    /// older unused codes of that user stop working.
+    /// </summary>
+    public async Task<Created> CreateAsync(string userName, string? createdBy, string roleForNewUser = Roles.Viewer)
     {
         userName = userName.Trim();
         if (userName.Length is < 2 or > 64 || !userName.All(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_' or '@'))
             throw new ArgumentException("Name: 2-64 Zeichen, Buchstaben, Ziffern, . - _ @");
+        if (!Roles.IsValid(roleForNewUser)) throw new ArgumentException("unbekannte Rolle");
 
         var user = await users.FindByNameAsync(userName);
         if (user is null)
@@ -42,14 +46,23 @@ public sealed class InviteService(HubDbContext db, UserManager<HubUser> users, I
             user = new HubUser { UserName = userName, DisplayName = userName };
             var result = await users.CreateAsync(user);
             if (!result.Succeeded) throw new InvalidOperationException(string.Join("; ", result.Errors.Select(e => e.Description)));
+            await users.AddToRoleAsync(user, roleForNewUser);
         }
+        return await NewCodeAsync(user, createdBy, TimeSpan.FromHours(options.Value.InviteHours));
+    }
 
+    /// <summary>A short-lived code with which the user signs in a new device and registers a passkey there.</summary>
+    public Task<Created> CreateDeviceCodeAsync(HubUser user) =>
+        NewCodeAsync(user, user.UserName, TimeSpan.FromMinutes(options.Value.DeviceCodeMinutes));
+
+    private async Task<Created> NewCodeAsync(HubUser user, string? createdBy, TimeSpan lifetime)
+    {
         var now = DateTimeOffset.UtcNow;
         await db.InviteCodes.Where(i => i.UserId == user.Id && i.UsedAt == null)
             .ExecuteUpdateAsync(s => s.SetProperty(i => i.ExpiresAt, now));
 
         var code = Secrets.NewCode();
-        var expires = now.AddHours(options.Value.InviteHours);
+        var expires = now.Add(lifetime);
         db.InviteCodes.Add(new InviteCode { UserId = user.Id, CodeHash = Secrets.Hash(code), ExpiresAt = expires, CreatedBy = createdBy });
         await db.SaveChangesAsync();
         return new Created(user, code, expires);

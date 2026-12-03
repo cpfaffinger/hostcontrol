@@ -1,0 +1,44 @@
+@page
+@model HostControl.Hub.Pages.Servers.AddModel
+@{
+    ViewData["Title"] = "Server hinzufügen";
+    ViewData["PageClass"] = "narrow";
+}
+<nav class="crumbs" aria-label="Pfad"><a href="/Servers">Server</a><span aria-hidden="true">/</span><span>Server hinzufügen</span></nav>
+<div class="page-head">
+    <div>
+        <h1>Server hinzufügen</h1>
+        <p class="sub">Ein Befehl auf dem Server installiert den Agent, meldet ihn an und richtet Dienst und nginx ein.</p>
+    </div>
+</div>
+
+<ol class="steps">
+    <li class="step current">
+        <span class="step-num">1</span>
+        <div class="step-body">
+            <h2>Name und Agent-Adresse</h2>
+            <p>Die Adresse, unter der der Hub den Agent erreicht – ein Name, der über Cloudflare auf den Server zeigt.</p>
+            <form method="post">
+                <div class="fields">
+                    <label class="field">Name
+                        <input id="name" name="name" required maxlength="63" pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="z. B. web1" autocomplete="off" autocapitalize="none" data-template="@Model.AgentUrlTemplate" value="@Model.Name" />
+                    </label>
+                    <label class="field grow">Agent-Adresse
+                        <input id="agentUrl" name="agentUrl" required maxlength="255" placeholder="https://web1-agent.example.com" autocomplete="off" autocapitalize="none" value="@Model.AgentUrl" />
+                    </label>
+                </div>
+                @if (Model.DnsAutomatic)
+                {
+                    <p class="faint xs mt-s">Der DNS-Eintrag wird beim Anlegen automatisch erstellt (Cloudflare, über den Proxy).</p>
+                }
+                <div class="mt-l"><button type="submit" class="btn primary">Weiter</button></div>
+            </form>
+        </div>
+    </li>
+    <li class="step todo"><span class="step-num">2</span><div class="step-body"><h2>DNS-Eintrag</h2></div></li>
+    <li class="step todo"><span class="step-num">3</span><div class="step-body"><h2>Auf dem Server ausführen</h2></div></li>
+    <li class="step todo"><span class="step-num">4</span><div class="step-body"><h2>Verbunden</h2></div></li>
+</ol>
+@section Scripts {
+    <script src="~/js/app.js" asp-append-version="true"></script>
+}

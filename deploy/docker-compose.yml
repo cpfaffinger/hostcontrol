@@ -20,6 +20,10 @@ services:
       Hub__AgentPort: ${HOSTCONTROL_AGENT_PORT:-33041}
       Hub__AgentTlsCert: ${HOSTCONTROL_AGENT_TLS_CERT:-}
       Hub__AgentTlsKey: ${HOSTCONTROL_AGENT_TLS_KEY:-}
+      # Optional: create agent DNS records automatically (Cloudflare API token with DNS edit on that zone).
+      Hub__Dns__CloudflareApiToken: ${HOSTCONTROL_DNS_CLOUDFLARE_TOKEN:-}
+      Hub__Dns__ZoneId: ${HOSTCONTROL_DNS_ZONE_ID:-}
+      Hub__Dns__TargetTemplate: ${HOSTCONTROL_DNS_TARGET_TEMPLATE:-}
       ConnectionStrings__Default: Host=db;Database=hostcontrol;Username=hostcontrol;Password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env};GSS Encryption Mode=Disable
       TZ: ${TZ:-Europe/Vienna}
     volumes:

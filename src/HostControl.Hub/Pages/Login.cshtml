@@ -3,14 +3,35 @@
 @{
     ViewData["Title"] = "Anmelden";
 }
-<section class="auth card">
-    <h1>Anmelden</h1>
-    <p class="muted">Mit dem Passkey auf diesem Gerät oder einem Sicherheitsschlüssel.</p>
-    @Html.AntiForgeryToken()
-    <button type="button" class="primary wide" id="passkey-login" data-return="@Model.ReturnUrl">Mit Passkey anmelden</button>
-    <p class="status" id="passkey-status" role="status"></p>
-    <p class="muted small">Neu hier oder neues Gerät? <a href="/Enroll">Einmal-Code einlösen</a></p>
-</section>
+<div class="auth">
+    <span class="brand">
+        <span class="brand-mark" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"><path d="M6 4v16M18 4v16M6 12h12" /></svg></span>
+        HostControl
+    </span>
+
+    <section class="card">
+        <h1>Anmelden</h1>
+        <p class="lead">Mit einem Passkey auf diesem Gerät, einem Sicherheitsschlüssel oder per QR-Code mit deinem Handy.</p>
+        @Html.AntiForgeryToken()
+        <button type="button" class="btn primary wide tall" id="passkey-login" data-return="@Model.ReturnUrl">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4" /><path d="M11 12l9-9M17 6l3 3" /></svg>
+            Mit Passkey anmelden
+        </button>
+        <p class="status" id="passkey-status" role="status"></p>
+    </section>
+
+    <div class="divider">noch kein Passkey hier?</div>
+
+    <section class="card focus" id="device">
+        <h2 class="h2-lg">Neues Gerät anmelden</h2>
+        <p class="lead mt-xs">Auf einem angemeldeten Gerät unter <strong>Konto → Neues Gerät anmelden</strong> einen Code erzeugen – oder den Einladungscode eines Admins – und hier eingeben.</p>
+        <form method="post" action="/Enroll">
+            <label class="field" for="code">Geräte- oder Einladungscode</label>
+            <input id="code" name="code" class="code-input" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX" required maxlength="20" />
+            <button type="submit" class="btn dark wide tall mt">Weiter</button>
+        </form>
+    </section>
+</div>
 @section Scripts {
     <script src="~/js/passkey.js" asp-append-version="true"></script>
 }

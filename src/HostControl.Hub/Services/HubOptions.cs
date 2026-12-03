@@ -19,7 +19,11 @@ public sealed class HubOptions
     public string DataPath { get; set; } = "/data";
 
     public int InviteHours { get; set; } = 24;
+    public int DeviceCodeMinutes { get; set; } = 10;
     public int EnrollmentTokenHours { get; set; } = 24;
+
+    /// <summary>Optional automatic DNS records for agents (Cloudflare).</summary>
+    public DnsOptions Dns { get; set; } = new();
 
     public Uri PublicUri => new(PublicUrl.TrimEnd('/') + "/");
     public string PublicBase => PublicUrl.TrimEnd('/');

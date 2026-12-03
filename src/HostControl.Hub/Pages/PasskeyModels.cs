@@ -1,3 +1,5 @@
+using HostControl.Protocol;
+
 namespace HostControl.Hub.Pages;
 
 /// <summary>Body of the passkey POST handlers: the credential as returned by <c>JSON.stringify(credential)</c>.</summary>
@@ -14,7 +16,7 @@ public static class Display
         if (d.TotalMinutes < 1) return "gerade eben";
         if (d.TotalHours < 1) return $"vor {(int)d.TotalMinutes} min";
         if (d.TotalDays < 1) return $"vor {(int)d.TotalHours} h";
-        return $"vor {(int)d.TotalDays} d";
+        return (int)d.TotalDays == 1 ? "vor 1 Tag" : $"vor {(int)d.TotalDays} Tagen";
     }
 
     public static string Bytes(long b) => b switch
@@ -25,22 +27,39 @@ public static class Display
         _ => $"{b} B",
     };
 
-    public static string StateLabel(string state) => state switch
+    public static string StateLabel(UnitSummary u) => u.State switch
     {
-        "running" => "läuft",
+        "running" => u.Health is null ? "läuft" : u.Health == "healthy" ? "läuft · healthy" : "läuft · " + u.Health,
         "partial" => "teilweise",
         "stopped" => "gestoppt",
         "missing" => "kein Container",
-        _ => state,
+        _ => u.State,
     };
 
-    public static string StateClass(string state, string? health) => (state, health) switch
+    public static string ShortState(UnitSummary u) => u.State switch
     {
-        ("running", "unhealthy") => "bad",
+        "running" => u.Health ?? "läuft",
+        "partial" => "teilweise",
+        "stopped" => "gestoppt",
+        "missing" => "aus",
+        _ => u.State,
+    };
+
+    /// <summary>Badge tone: ok, warn, bad or empty (neutral).</summary>
+    public static string Tone(UnitSummary u) => (u.State, u.Health) switch
+    {
+        (_, "unhealthy") => "bad",
         ("running", "starting") => "warn",
         ("running", _) => "ok",
         ("partial", _) => "warn",
-        ("stopped", _) => "off",
-        _ => "off",
+        _ when u.UnitActive == "active" => "bad", // unit says active, containers are not running
+        _ => "",
     };
+
+    public static bool IsProblem(UnitSummary u) => Tone(u) is "bad" or "warn";
+
+    /// <summary>Stages without containers whose unit is not active: shown collapsed.</summary>
+    public static bool IsDormant(UnitSummary u) => u.State == "missing" && u.UnitActive != "active";
+
+    public static string Initials(string? name) => string.IsNullOrEmpty(name) ? "?" : name.Length >= 2 ? name[..2] : name;
 }

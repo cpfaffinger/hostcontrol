@@ -3,52 +3,107 @@
 @{
     ViewData["Title"] = "Benutzer";
 }
-<h1>Benutzer</h1>
+<div class="page-head">
+    <div>
+        <h1>Benutzer</h1>
+        <p class="sub">Anmeldung nur mit Passkey · neue Benutzer und Geräte über Einmal-Codes</p>
+    </div>
+    <div class="toolbar"><a class="btn primary" href="#invite">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Benutzer einladen</a></div>
+</div>
+
 @if (Model.NewCode is { } created)
 {
-    <section class="card highlight">
+    <section class="card pad focus" role="status">
         <h2>Einmal-Code für @created.User</h2>
-        <p class="code-big">@created.Code</p>
-        <p>Gültig bis @created.Until. Einlösen unter <code>@created.Url</code>. Der Code wird nur jetzt angezeigt.</p>
+        <p class="muted small desc">Auf dem Gerät <a href="@created.Url">@created.Url</a> öffnen und den Code eingeben. Gültig bis @created.Until, nur einmal verwendbar, wird nur jetzt angezeigt.</p>
+        <div class="code-big" id="new-code">@created.Code</div>
+        <div class="inline mt-s"><button type="button" class="btn sm" data-copy="new-code"><span>Kopieren</span></button></div>
     </section>
 }
-<section class="card">
-    <table class="table">
-        <thead><tr><th>Name</th><th>Passkeys</th><th>Angelegt</th><th>Offener Code</th><th></th></tr></thead>
-        <tbody>
-        @foreach (var u in Model.Rows)
-        {
-            <tr>
-                <td>@u.Name</td>
-                <td>@u.Passkeys</td>
-                <td>@Display.Time(u.CreatedAt)</td>
-                <td>@(u.OpenCodeUntil is null ? "–" : "bis " + Display.Time(u.OpenCodeUntil))</td>
-                <td class="right">
-                    <form method="post" asp-page-handler="Invite" class="inline">
-                        <input type="hidden" name="name" value="@u.Name" />
-                        <button type="submit" class="small">Neuer Code</button>
-                    </form>
-                    @if (u.Name != User.Identity!.Name)
-                    {
-                        <form method="post" asp-page-handler="Delete" class="inline confirm-form" data-confirm="Benutzer @u.Name löschen?">
-                            <input type="hidden" name="id" value="@u.Id" />
-                            <button type="submit" class="small danger">Löschen</button>
-                        </form>
-                    }
-                </td>
-            </tr>
-        }
-        </tbody>
-    </table>
-</section>
-<section class="card">
-    <h2>Benutzer einladen</h2>
-    <form method="post" asp-page-handler="Invite" class="row">
-        <input name="name" placeholder="Name (z. B. vorname)" required maxlength="64" pattern="[A-Za-z0-9._@@-]{2,64}" />
-        <button type="submit" class="primary">Einmal-Code erzeugen</button>
-    </form>
-    <p class="muted small">Der Code ist 24 Stunden gültig und nur einmal verwendbar. Ein neuer Code macht ältere ungültig.</p>
-</section>
+
+<div class="layout">
+    <div class="main">
+        <section class="card clip">
+            <div class="rows">
+                @foreach (var u in Model.Rows)
+                {
+                    <div class="row-item">
+                        <span class="avatar lg" aria-hidden="true">@Display.Initials(u.Name)</span>
+                        <div class="grow">
+                            <div class="row-title">@u.Name@(u.IsMe ? " (du)" : "")</div>
+                            <div class="row-meta">@u.Passkeys @(u.Passkeys == 1 ? "Passkey" : "Passkeys") · seit @Display.Time(u.CreatedAt)@(u.OpenCodeUntil is null ? "" : " · offener Code bis " + Display.Time(u.OpenCodeUntil))</div>
+                        </div>
+                        <div class="row-actions inline">
+                            <form method="post" asp-page-handler="Role" class="inline">
+                                <input type="hidden" name="id" value="@u.Id" />
+                                <label class="sr-only" for="role-@u.Id">Rolle von @u.Name</label>
+                                <select id="role-@u.Id" name="role" data-autosubmit disabled="@(u.IsMe)" title="@(u.IsMe ? "Die eigene Rolle ändert ein anderer Admin" : "Rolle")">
+                                    @foreach (var r in Roles.All)
+                                    {
+                                        <option value="@r" selected="@(r == u.Role)">@Roles.Label(r)</option>
+                                    }
+                                </select>
+                                <noscript><button type="submit" class="btn sm">Speichern</button></noscript>
+                            </form>
+                            <form method="post" asp-page-handler="Invite" class="inline">
+                                <input type="hidden" name="name" value="@u.Name" />
+                                <button type="submit" class="btn sm">Einmal-Code</button>
+                            </form>
+                            @if (!u.IsMe)
+                            {
+                                <form method="post" asp-page-handler="Delete" class="inline confirm-form" data-confirm="Benutzer @u.Name löschen?">
+                                    <input type="hidden" name="id" value="@u.Id" />
+                                    <button type="submit" class="btn sm icon danger" aria-label="@u.Name löschen">
+                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V4h6v3" /></svg>
+                                    </button>
+                                </form>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+        </section>
+
+        <section class="card pad" id="invite">
+            <h2>Benutzer einladen</h2>
+            <p class="muted small desc">Erzeugt einen Einmal-Code (24 Stunden gültig). Damit registriert die Person ihren ersten Passkey.</p>
+            <form method="post" asp-page-handler="Invite">
+                <div class="fields">
+                    <label class="field grow">Name
+                        <input name="name" placeholder="z. B. vorname" required maxlength="64" pattern="[A-Za-z0-9._@@-]{2,64}" autocomplete="off" autocapitalize="none" />
+                    </label>
+                    <label class="field">Rolle
+                        <select name="role">
+                            @foreach (var r in Roles.All)
+                            {
+                                <option value="@r" selected="@(r == Roles.Operator)">@Roles.Label(r)</option>
+                            }
+                        </select>
+                    </label>
+                </div>
+                <div class="mt-l"><button type="submit" class="btn primary">Einmal-Code erzeugen</button></div>
+            </form>
+        </section>
+    </div>
+
+    <aside class="side">
+        <section class="card pad">
+            <h2 class="mb">Rollen</h2>
+            <div class="stack-12">
+                @foreach (var r in Roles.All)
+                {
+                    <div><div class="row-title">@Roles.Label(r)</div><div class="muted small">@Roles.Describe(r)</div></div>
+                }
+            </div>
+            <p class="faint xs mt-l">Eine geänderte Rolle gilt ab der nächsten Anmeldung der Person.</p>
+        </section>
+        <section class="card pad">
+            <h2>Neues Gerät</h2>
+            <p class="muted small mt-xs">Jeder Benutzer kann unter <a href="/Account">Konto</a> selbst einen Gerätecode erzeugen (10 Minuten gültig) und damit auf einem weiteren Gerät einen Passkey anlegen. „Einmal-Code“ hier ist für verlorene Geräte.</p>
+        </section>
+    </aside>
+</div>
 @section Scripts {
     <script src="~/js/app.js" asp-append-version="true"></script>
 }

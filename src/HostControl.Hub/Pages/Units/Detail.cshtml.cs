@@ -20,6 +20,9 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
     private string UnitPath => $"v1/units/{Uri.EscapeDataString(Kind)}/{Uri.EscapeDataString(Name)}";
     private string UnitLabel => $"{Kind}/{Name}";
 
+    /// <summary>Lowest free backup slot, or null when all ten are used.</summary>
+    public int? FreeSlot => Detail is null ? null : Enumerable.Range(0, 10).Cast<int?>().FirstOrDefault(s => Detail.Backups.All(b => b.Slot != s));
+
     public bool NeedsConfirm(string action) => action == "backup-restore" || Detail?.Summary.Profile == "prd" && action is "stop" or "restart";
 
     public async Task<IActionResult> OnGetAsync(string? job)
@@ -59,6 +62,7 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
     public async Task<IActionResult> OnPostActionAsync(string action, string? confirm)
     {
         if (!await LoadServerAsync()) return NotFound();
+        if (!Roles.CanOperate(User)) return Forbid();
         if (action is not ("start" or "stop" or "restart")) return BadRequest();
         var r = await agents.SendAsync(Server!, HttpMethod.Post, $"{UnitPath}/{action}", new ActionRequest(confirm?.Trim()),
             ProtocolJson.Default.JobInfo, HttpContext.RequestAborted);
@@ -68,6 +72,7 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
     public async Task<IActionResult> OnPostBackupAsync(int slot, string op, string? confirm)
     {
         if (!await LoadServerAsync()) return NotFound();
+        if (!Roles.CanOperate(User)) return Forbid();
         if (slot is < 0 or > 9 || op is not ("save" or "restore")) return BadRequest();
         var r = await agents.SendAsync(Server!, HttpMethod.Post, $"{UnitPath}/backups/{slot}/{op}", new ActionRequest(confirm?.Trim()),
             ProtocolJson.Default.JobInfo, HttpContext.RequestAborted);
@@ -77,6 +82,7 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
     public async Task<IActionResult> OnPostDeleteBackupAsync(int slot)
     {
         if (!await LoadServerAsync()) return NotFound();
+        if (!Roles.CanOperate(User)) return Forbid();
         if (slot is < 0 or > 9) return BadRequest();
         var r = await agents.SendAsync(Server!, HttpMethod.Delete, $"{UnitPath}/backups/{slot}", null, ProtocolJson.Default.ErrorResult, HttpContext.RequestAborted);
         await audit.WriteAsync($"backup-delete {slot}", r.Ok, server: Server!.Name, unit: UnitLabel, detail: r.Ok ? r.Value?.Error : r.Error);

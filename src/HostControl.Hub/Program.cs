@@ -53,7 +53,7 @@ builder.Services.ConfigureApplicationCookie(o =>
     o.SlidingExpiration = true;
     o.LoginPath = "/Login";
     o.LogoutPath = "/Logout";
-    o.AccessDeniedPath = "/Login";
+    o.AccessDeniedPath = "/Denied";
 });
 builder.Services.AddAntiforgery(o =>
 {
@@ -90,13 +90,17 @@ builder.Services.AddScoped<AgentClient>();
 builder.Services.AddScoped<AuditService>();
 builder.Services.AddScoped<InviteService>();
 builder.Services.AddScoped<ServerService>();
+builder.Services.AddScoped<DnsService>();
+builder.Services.AddAuthorization(o => o.AddPolicy(Roles.AdminPolicy, p => p.RequireRole(Roles.Admin)));
 
 builder.Services.AddRazorPages(o =>
 {
     o.Conventions.AuthorizeFolder("/");
+    o.Conventions.AuthorizePage("/Users", Roles.AdminPolicy);
     o.Conventions.AllowAnonymousToPage("/Login");
     o.Conventions.AllowAnonymousToPage("/Enroll");
     o.Conventions.AllowAnonymousToPage("/Error");
+    o.Conventions.AllowAnonymousToPage("/Denied");
 });
 
 var app = builder.Build();
@@ -109,6 +113,7 @@ await using (var scope = app.Services.CreateAsyncScope())
         try
         {
             await db.Database.MigrateAsync();
+            await Roles.EnsureAsync(scope.ServiceProvider);
             break;
         }
         catch (Exception ex) when (attempt < 15 && ex is Npgsql.NpgsqlException or System.Net.Sockets.SocketException or TimeoutException)

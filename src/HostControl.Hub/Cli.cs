@@ -25,10 +25,17 @@ public static class Cli
     {
         if (args is ["server-add", var serverName, var agentUrl]) return await ServerAddAsync(services, serverName, agentUrl);
         if (args is ["check", var checkName]) return await CheckAsync(services, checkName);
+        var role = Roles.Admin; // the CLI runs as root on the hub host
+        if (args is ["invite", var n, "--role", var r])
+        {
+            if (!Roles.IsValid(r)) { Console.Error.WriteLine("role: admin, operator or viewer"); return 2; }
+            role = r;
+            args = ["invite", n];
+        }
         if (args is not ["invite", var name])
         {
             Console.Error.WriteLine("""
-                usage: hostcontrol admin invite <name>                 create the user if needed and print a one-time code for a passkey
+                usage: hostcontrol admin invite <name> [--role R]      create the user (role admin|operator|viewer, default admin) and print a one-time code
                        hostcontrol admin server-add <name> <agent-url>  register a server and print the agent install command
                        hostcontrol admin check <server>                 call the agent (signed) and list its units
                 """);
@@ -39,7 +46,7 @@ public static class Cli
         var options = scope.ServiceProvider.GetRequiredService<IOptions<HubOptions>>().Value;
         try
         {
-            var created = await invites.CreateAsync(name, "cli");
+            var created = await invites.CreateAsync(name, "cli", role);
             var audit = scope.ServiceProvider.GetRequiredService<AuditService>();
             await audit.WriteAsync("user-invite", true, detail: created.User.UserName, user: "cli");
             Console.WriteLine($"user:    {created.User.UserName}");

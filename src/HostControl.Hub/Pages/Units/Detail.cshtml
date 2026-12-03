@@ -4,138 +4,186 @@
     ViewData["Title"] = Model.Name;
     var d = Model.Detail;
     var u = d?.Summary;
+    var canOperate = Roles.CanOperate(User);
 }
-<p class="crumbs"><a href="/">Übersicht</a> / <a href="/Servers/@Model.Server!.Id">@Model.Server.Name</a> /</p>
-<div class="headline">
-    <h1>@Model.Name</h1>
-    @if (u is not null)
+<nav class="crumbs" aria-label="Pfad"><a href="/">Übersicht</a><span aria-hidden="true">/</span><a href="/Servers/@Model.Server!.Id">@Model.Server.Name</a><span aria-hidden="true">/</span><span class="wrap-any">@Model.Name</span></nav>
+
+<div class="page-head top">
+    <div class="minw0">
+        <div class="title-row">
+            <h1 class="wrap-any">@Model.Name</h1>
+            @if (u is not null)
+            {
+                <span class="badge lg @Display.Tone(u)"><span class="dot"></span>@Display.StateLabel(u)</span>
+                @if (u.Profile is not null) { <span class="badge lg @(u.Profile == "prd" ? "prd" : "neutral")">@u.Profile</span> }
+            }
+        </div>
+        <p class="sub">@(Model.Kind == UnitKinds.Dockerweb ? "dockerweb-Stage" : "Compose-Projekt") auf @Model.Server.Name@if (u?.Hostname is not null) { <text> · </text><a href="https://@u.Hostname" target="_blank" rel="noopener">@u.Hostname</a> }</p>
+    </div>
+    @if (d is not null && u is not null && canOperate)
     {
-        <span class="badge @Display.StateClass(u.State, u.Health)">@Display.StateLabel(u.State)@(u.Health is null ? "" : " · " + u.Health)</span>
-        @if (u.Profile == "prd") { <span class="badge prd">prd</span> }
+        <div class="toolbar actions-bar">
+            @foreach (var action in new[] { "start", "restart", "stop" }.Where(a => d.AllowedActions.Contains(a)))
+            {
+                var running = u!.State == "running";
+                var disabled = action == "start" && running || action == "stop" && u.State is "stopped" or "missing";
+                var label = action switch { "start" => "Starten", "restart" => "Neu starten", _ => "Stoppen" };
+                <form method="post" asp-page-handler="Action" class="inline">
+                    <input type="hidden" name="action" value="@action" />
+                    @if (Model.NeedsConfirm(action))
+                    {
+                        <input name="confirm" class="confirm-input" placeholder="@Model.Name" required aria-label="Unit-Name zur Bestätigung" autocomplete="off" />
+                    }
+                    <button type="submit" class="btn @(action == "stop" ? "danger" : "")" disabled="@disabled">
+                        @if (action == "start") { <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg> }
+                        else if (action == "restart") { <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5" /></svg> }
+                        else { <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5" /></svg> }
+                        @label
+                    </button>
+                </form>
+            }
+        </div>
     }
 </div>
 
 @if (Model.Error is not null)
 {
-    <div class="flash error">@Model.Error</div>
+    <div class="flash error" role="alert">@Model.Error</div>
 }
 
 @if (Model.JobId is not null)
 {
-    <section class="card" id="job" data-job-url="?handler=Job&id=@Model.JobId">
-        <h2>Auftrag <span id="job-action"></span> <span class="badge" id="job-state">läuft …</span></h2>
-        <pre class="log" id="job-output"></pre>
+    <section class="job" id="job" data-job-url="?handler=Job&id=@Model.JobId" role="status" aria-live="polite">
+        <span class="pulse-dot" aria-hidden="true"></span>
+        <div class="grow">
+            <div class="job-title" id="job-title">Auftrag läuft …</div>
+            <div class="job-line" id="job-line"></div>
+        </div>
+        <div class="progress" aria-hidden="true"><span></span></div>
+        <button type="button" class="btn sm ghost" id="job-toggle" aria-expanded="false" aria-controls="job-output">Ausgabe</button>
+        <div class="job-output" id="job-output" hidden><pre class="log" id="job-log"></pre></div>
     </section>
 }
 
 @if (d is not null && u is not null)
 {
-    <section class="card">
-        <dl class="facts">
-            <dt>Art</dt><dd>@(u.Kind == UnitKinds.Dockerweb ? "dockerweb-Stage" : "Compose-Projekt")</dd>
-            <dt>Pfad</dt><dd><code>@d.Path</code></dd>
-            <dt>systemd</dt><dd><code>@u.SystemdUnit</code> · @u.UnitActive · @u.UnitEnabled</dd>
-            @if (u.Hostname is not null) { <dt>Adresse</dt><dd><a href="https://@u.Hostname" target="_blank" rel="noopener">@u.Hostname</a></dd> }
-            <dt>Container</dt>
-            <dd>
-                @if (u.Containers.Count == 0) { <span class="muted">keiner</span> }
-                @foreach (var c in u.Containers)
-                {
-                    <div><code>@c.Name</code> · @c.State@(c.Health is null ? "" : " · " + c.Health) · <span class="muted">@c.Image</span> · seit @Display.Time(c.StartedAt)</div>
-                }
-            </dd>
-        </dl>
-        <div class="actions">
-            @foreach (var action in new[] { "start", "restart", "stop" }.Where(a => d.AllowedActions.Contains(a)))
+    <div class="layout">
+        <div class="main">
+            @if (u.Kind == UnitKinds.Dockerweb)
             {
-                var label = action switch { "start" => "Starten", "restart" => "Neu starten", _ => "Stoppen" };
-                <form method="post" asp-page-handler="Action" class="inline action-form">
-                    <input type="hidden" name="action" value="@action" />
-                    @if (Model.NeedsConfirm(action))
-                    {
-                        <input name="confirm" class="confirm" placeholder="@Model.Name" required title="Unit-Name zur Bestätigung" />
-                    }
-                    <button type="submit" class="@(action == "stop" ? "danger" : action == "start" ? "primary" : "")">@label</button>
-                </form>
-            }
-        </div>
-    </section>
-
-    @if (u.Kind == UnitKinds.Dockerweb)
-    {
-        <section class="card">
-            <h2>Backups</h2>
-            <p class="muted small">Plätze 0–9: Datenbank und Webroot über <code>dockerweb save|restore</code> im Container. Die Stage muss laufen.
-                Wiederherstellen überschreibt Datenbank und Webroot.</p>
-            <table class="table">
-                <thead><tr><th>Platz</th><th>Erstellt</th><th>Datenbank</th><th>Webroot</th><th></th></tr></thead>
-                <tbody>
-                @for (var slot = 0; slot <= 9; slot++)
-                {
-                    var b = d.Backups.FirstOrDefault(x => x.Slot == slot);
-                    <tr class="@(b is null ? "empty" : "")">
-                        <td>@slot</td>
-                        <td>@(b is null ? "–" : Display.Time(b.CreatedAt))</td>
-                        <td>@(b is { HasDatabase: true } ? Display.Bytes(b.DatabaseBytes) : "–")</td>
-                        <td>@(b is { HasWebroot: true } ? "ja" : "–")</td>
-                        <td class="right">
+                <section class="card clip" id="backups">
+                    <div class="card-head">
+                        <div>
+                            <h2>Backups</h2>
+                            <div class="sub">Datenbank und Webroot, 10 Plätze · <code>dockerweb save|restore</code> · die Stage muss laufen</div>
+                        </div>
+                        @if (canOperate && Model.FreeSlot is not null)
+                        {
                             <form method="post" asp-page-handler="Backup" class="inline">
-                                <input type="hidden" name="slot" value="@slot" /><input type="hidden" name="op" value="save" />
-                                <button type="submit" class="small">@(b is null ? "Speichern" : "Überschreiben")</button>
+                                <input type="hidden" name="slot" value="@Model.FreeSlot" /><input type="hidden" name="op" value="save" />
+                                <button type="submit" class="btn primary sm">Neues Backup (Platz @Model.FreeSlot)</button>
                             </form>
-                            @if (b is not null)
-                            {
-                                <form method="post" asp-page-handler="Backup" class="inline">
-                                    <input type="hidden" name="slot" value="@slot" /><input type="hidden" name="op" value="restore" />
-                                    <input name="confirm" class="confirm small" placeholder="@Model.Name" required title="Unit-Name zur Bestätigung" />
-                                    <button type="submit" class="small warn">Wiederherstellen</button>
-                                </form>
-                                @if (d.AllowedActions.Contains("backup-delete"))
+                        }
+                    </div>
+                    <div class="rows">
+                        @if (d.Backups.Count == 0)
+                        {
+                            <div class="row-item empty"><span class="row-title">Noch keine Backups.</span></div>
+                        }
+                        @foreach (var b in d.Backups)
+                        {
+                            <div class="row-item">
+                                <span class="slot">@b.Slot</span>
+                                <div class="grow">
+                                    <div class="row-title">@Display.Time(b.CreatedAt)</div>
+                                    <div class="row-meta">@(b.HasDatabase ? "Datenbank " + Display.Bytes(b.DatabaseBytes) : "keine Datenbank")@(b.HasWebroot ? " · Webroot" : "")</div>
+                                </div>
+                                @if (canOperate)
                                 {
-                                    <form method="post" asp-page-handler="DeleteBackup" class="inline confirm-form" data-confirm="Backup @slot löschen?">
-                                        <input type="hidden" name="slot" value="@slot" />
-                                        <button type="submit" class="small danger">Löschen</button>
-                                    </form>
+                                    <div class="row-actions inline">
+                                        <form method="post" asp-page-handler="Backup" class="inline">
+                                            <input type="hidden" name="slot" value="@b.Slot" /><input type="hidden" name="op" value="save" />
+                                            <button type="submit" class="btn sm">Überschreiben</button>
+                                        </form>
+                                        @if (d.AllowedActions.Contains("backup-delete"))
+                                        {
+                                            <form method="post" asp-page-handler="DeleteBackup" class="inline confirm-form" data-confirm="Backup @b.Slot löschen?">
+                                                <input type="hidden" name="slot" value="@b.Slot" />
+                                                <button type="submit" class="btn sm icon danger" aria-label="Backup @b.Slot löschen">
+                                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V4h6v3" /></svg>
+                                                </button>
+                                            </form>
+                                        }
+                                        <details class="restore">
+                                            <summary class="btn sm">Wiederherstellen …</summary>
+                                            <form method="post" asp-page-handler="Backup" class="restore-form">
+                                                <input type="hidden" name="slot" value="@b.Slot" /><input type="hidden" name="op" value="restore" />
+                                                <p class="xs muted">Überschreibt Datenbank und Webroot mit Backup @b.Slot. Zur Bestätigung den Unit-Namen eingeben.</p>
+                                                <div class="inline">
+                                                    <input name="confirm" class="confirm-input" placeholder="@Model.Name" required aria-label="Unit-Name zur Bestätigung für Wiederherstellen" autocomplete="off" />
+                                                    <button type="submit" class="btn sm warn">Wiederherstellen</button>
+                                                </div>
+                                            </form>
+                                        </details>
+                                    </div>
                                 }
-                            }
-                        </td>
-                    </tr>
-                }
-                </tbody>
-            </table>
-        </section>
-    }
+                            </div>
+                        }
+                    </div>
+                    <div class="card-foot">@(10 - d.Backups.Count) freie Plätze · Wiederherstellen überschreibt Datenbank und Webroot, zur Bestätigung den Unit-Namen eingeben.</div>
+                </section>
+            }
 
-    <section class="card">
-        <div class="headline">
-            <h2>Logs</h2>
-            <div class="row">
-                <select id="log-tail" aria-label="Zeilen">
-                    <option value="200">200 Zeilen</option>
-                    <option value="1000">1000 Zeilen</option>
-                    <option value="5000">5000 Zeilen</option>
-                </select>
-                <button type="button" class="small" id="log-reload">Neu laden</button>
-                <label class="check"><input type="checkbox" id="log-follow" /> mitlaufen</label>
-            </div>
+            <section class="card clip">
+                <div class="card-head">
+                    <h2>Logs</h2>
+                    <div class="inline">
+                        <label class="inline small"><input type="checkbox" id="log-follow" /> Mitlaufen</label>
+                        <select id="log-tail" aria-label="Zeilen" class="btn sm sel-sm">
+                            <option value="200">200 Zeilen</option>
+                            <option value="1000">1000 Zeilen</option>
+                            <option value="5000">5000 Zeilen</option>
+                        </select>
+                        <button type="button" class="btn sm" id="log-reload">Neu laden</button>
+                    </div>
+                </div>
+                <pre class="log" id="log" data-url="?handler=Logs" tabindex="0" aria-label="Container-Log">…</pre>
+            </section>
         </div>
-        <pre class="log" id="log" data-url="?handler=Logs">…</pre>
-    </section>
 
-    @if (d.Env.Count > 0)
-    {
-        <section class="card">
-            <details>
-                <summary>Einstellungen (.env, Geheimnisse maskiert)</summary>
-                <table class="table env">
+        <aside class="side">
+            <section class="card pad">
+                <h2 class="mb">Details</h2>
+                <dl class="facts">
+                    <div><dt>Pfad</dt><dd class="mono">@d.Path</dd></div>
+                    <div><dt>systemd</dt><dd><span class="mono">@u.SystemdUnit</span><br /><span class="@(u.UnitActive == "active" ? "" : "muted")">@u.UnitActive</span> · @u.UnitEnabled</dd></div>
+                    <div>
+                        <dt>Container</dt>
+                        <dd>
+                            @if (u.Containers.Count == 0) { <span class="muted">keiner</span> }
+                            @foreach (var c in u.Containers)
+                            {
+                                <div class="mb-4"><span class="mono">@c.Name</span><br /><span class="muted xs">@c.State@(c.Health is null ? "" : " · " + c.Health) · @c.Image · seit @Display.Time(c.StartedAt)</span></div>
+                            }
+                        </dd>
+                    </div>
+                    @if (u.Hostname is not null) { <div><dt>Adresse</dt><dd><a href="https://@u.Hostname" target="_blank" rel="noopener">@u.Hostname</a></dd></div> }
+                </dl>
+            </section>
+            @if (d.Env.Count > 0)
+            {
+                <section class="card pad">
+                    <div class="title-row between mb">
+                        <h2>Einstellungen</h2><span class="faint xs">.env · Geheimnisse maskiert</span>
+                    </div>
                     @foreach (var e in d.Env)
                     {
-                        <tr><td><code>@e.Key</code></td><td><code class="@(e.Masked ? "muted" : "")">@e.Value</code></td></tr>
+                        <div class="kv"><span>@e.Key</span><span class="@(e.Masked ? "faint" : "")">@e.Value</span></div>
                     }
-                </table>
-            </details>
-        </section>
-    }
+                </section>
+            }
+        </aside>
+    </div>
 }
 @section Scripts {
     <script src="~/js/app.js" asp-append-version="true"></script>
