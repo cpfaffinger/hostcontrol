@@ -93,6 +93,9 @@ builder.Services.AddSingleton<IHubSigningKey>(sp => sp.GetRequiredService<HubKey
 builder.Services.AddScoped<AgentClient>();
 builder.Services.AddScoped<AuditService>();
 builder.Services.AddSingleton<JobAuditTracker>();
+builder.Services.AddSingleton(new AgentBinaries());
+builder.Services.AddSingleton<AgentUpdater>();
+builder.Services.AddHostedService<AgentAutoUpdateService>();
 builder.Services.AddScoped<InviteService>();
 builder.Services.AddScoped<ServerService>();
 builder.Services.AddScoped<DnsService>();

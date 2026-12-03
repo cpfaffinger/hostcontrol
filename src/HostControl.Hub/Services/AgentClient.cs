@@ -17,15 +17,23 @@ public sealed class AgentClient(IHttpClientFactory httpFactory, IHubSigningKey k
     public const string HttpClientName = "agent";
 
     public Task<AgentResult<T>> GetAsync<T>(Server server, string path, JsonTypeInfo<T> type, CancellationToken ct) =>
-        SendAsync(server, HttpMethod.Get, path, null, type, ct);
+        SendAsync(server, HttpMethod.Get, path, (byte[]?)null, type, ct);
 
-    public async Task<AgentResult<T>> SendAsync<T>(Server server, HttpMethod method, string path, ActionRequest? body, JsonTypeInfo<T> type, CancellationToken ct)
+    public Task<AgentResult<T>> SendAsync<T>(Server server, HttpMethod method, string path, ActionRequest? body, JsonTypeInfo<T> type, CancellationToken ct) =>
+        SendAsync(server, method, path, body is null ? null : JsonSerializer.SerializeToUtf8Bytes(body, ProtocolJson.Default.ActionRequest), type, ct);
+
+    /// <summary>Orders the agent to replace itself with the program that has this SHA-256; answers with the update job.</summary>
+    public Task<AgentResult<JobInfo>> OrderUpdateAsync(Server server, string sha256, CancellationToken ct) =>
+        SendAsync(server, HttpMethod.Post, "v1/agent/update",
+            JsonSerializer.SerializeToUtf8Bytes(new UpdateRequest(sha256), ProtocolJson.Default.UpdateRequest), ProtocolJson.Default.JobInfo, ct);
+
+    private async Task<AgentResult<T>> SendAsync<T>(Server server, HttpMethod method, string path, byte[]? body, JsonTypeInfo<T> type, CancellationToken ct)
     {
         if (server.AgentPublicKeyPem is null) return AgentResult<T>.Fail(0, "server is not enrolled yet");
 
         var (hubKey, keyId) = await keys.ActiveAsync(ct);
         var uri = new Uri(new Uri(server.AgentUrl.TrimEnd('/') + "/"), path.TrimStart('/'));
-        var bytes = body is null ? [] : JsonSerializer.SerializeToUtf8Bytes(body, ProtocolJson.Default.ActionRequest);
+        var bytes = body ?? [];
         var nonce = Signing.NewNonce();
         var ts = Signing.Now();
 

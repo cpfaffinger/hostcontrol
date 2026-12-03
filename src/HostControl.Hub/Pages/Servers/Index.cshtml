@@ -31,6 +31,10 @@
                     <div class="row-title">@s.Name</div>
                     <div class="row-meta wrap-any">@s.AgentUrl · @(s.Arch ?? "–") · Agent @(s.AgentVersion ?? "–") · zuletzt erreicht @Display.Ago(s.LastSeenAt)</div>
                 </div>
+                @if (s.IsEnrolled && Model.BuildOf(s) is { State: AgentBuildState.Outdated or AgentBuildState.Updating or AgentBuildState.Failed or AgentBuildState.Unsupported } build)
+                {
+                    <span class="badge @Display.Tone(build.State)" title="@build.Text"><span class="dot"></span>@(build.State switch { AgentBuildState.Updating => "Update läuft", AgentBuildState.Failed => "Update fehlgeschlagen", AgentBuildState.Unsupported => "Agent veraltet", _ => "Update verfügbar" })</span>
+                }
                 @if (!s.IsEnrolled) { <span class="badge warn"><span class="dot"></span>wartet auf Onboarding</span> }
                 else if (s.LastError is not null) { <span class="badge bad" title="@s.LastError"><span class="dot"></span>Fehler</span> }
                 else { <span class="badge ok"><span class="dot"></span>verbunden</span> }

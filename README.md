@@ -15,7 +15,9 @@ Central web interface for the docker workloads on a group of Linux hosts: **dock
   hub creates the agent's DNS record at Cloudflare
 - Responsive UI (phone layout with a bottom tab bar), light and dark
 
-Planned: log collection, settings (`.env`) editing, creating new stages, agent self-update.
+- Agents update themselves on the hub's order, automatically after every hub update
+
+Planned: log collection, settings (`.env`) editing, creating new stages.
 
 ## Architecture
 
@@ -84,6 +86,24 @@ register a passkey. Back up `data/postgres` (or `pg_dump`) **and** `data/hub` (D
 4. *Verbindung prüfen* in the hub.
 
 Running the script again with a new token re-registers the host (new key) and updates the agent.
+
+## Agent updates
+
+The hub image carries the agent programs, so a hub update is also the agent release. The hub compares the SHA-256 of
+the program each agent runs with the one it ships. Where they differ it sends a signed order with the expected hash;
+the agent downloads the program from the hub, installs it only if the hash matches and it starts on that machine,
+and exits so that systemd starts the new one. This happens about a minute after the hub has started and then every
+`HOSTCONTROL_AGENT_UPDATE_INTERVAL_MINUTES` (30). An agent that has unit jobs running is skipped until they are done; a
+build that failed to install on a host is not ordered again automatically.
+
+- `HOSTCONTROL_AGENT_AUTO_UPDATE=false`: the hub only shows the state (*Server → Build*).
+- By hand: *Server → Jetzt aktualisieren*, or `docker compose exec hub hostcontrol admin update <server>|--all`.
+- Agents older than this feature (API 1) need the install command once more.
+
+With this the hub decides which program runs as root on the hosts, so the hub's signing key (database plus
+`data/hub`) deserves the same care as root access to them. A host that should not follow the hub gets
+`"selfUpdate": false` in `/etc/hostcontrol-agent/agent.json` (restart the agent); it is then updated with the install
+command only and shows up as "Update verschoben" in the hub.
 
 ## Development
 

@@ -108,6 +108,17 @@ else
                     <dt>System</dt><dd>@(s.Os ?? "–")</dd>
                     <dt>Architektur</dt><dd>@(s.Arch ?? "–")</dd>
                     <dt>Version</dt><dd>@(s.AgentVersion ?? "–")</dd>
+                    <dt>Build</dt>
+                    <dd>
+                        @if (Model.Build is { } build)
+                        {
+                            <span class="mono">@(build.Revision ?? "–")</span> <span class="badge @Display.Tone(build.State)" title="geprüft @Display.Time(build.At)"><span class="dot"></span>@build.Text</span>
+                        }
+                        else
+                        {
+                            <span class="muted">noch nicht geprüft</span>
+                        }
+                    </dd>
                     @if (Model.Info is { } info)
                     {
                         <dt>Docker</dt><dd>@(info.DockerVersion ?? "–")</dd>
@@ -133,7 +144,21 @@ else
         {
             <aside class="side">
                 <section class="card pad">
-                    <h2>Agent aktualisieren oder neu anbinden</h2>
+                    <h2>Agent-Update</h2>
+                    <p class="muted small desc">
+                        @if (Model.AutoUpdate)
+                        {
+                            <text>Der Hub hält den Agent von selbst auf seinem eigenen Stand: nach jedem Hub-Update und alle @Model.UpdateIntervalMinutes Minuten. Der Agent lädt das Programm vom Hub, prüft die Prüfsumme aus dem signierten Auftrag und startet neu.</text>
+                        }
+                        else
+                        {
+                            <text>Automatische Updates sind abgeschaltet (<code>HOSTCONTROL_AGENT_AUTO_UPDATE</code>). Der Hub prüft den Stand nur; aktualisiert wird mit dem Knopf.</text>
+                        }
+                    </p>
+                    <form method="post" asp-page-handler="Update" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn sm" disabled="@(Model.Build?.State is AgentBuildState.Current or AgentBuildState.Updating)">Jetzt aktualisieren</button></form>
+                </section>
+                <section class="card pad">
+                    <h2>Agent neu anbinden</h2>
                     <p class="muted small desc">Erzeugt einen neuen Installationsbefehl. Der Agent bekommt dabei einen neuen Schlüssel.</p>
                     <form method="post" asp-page-handler="Token" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn sm">Installationsbefehl erzeugen</button></form>
                 </section>

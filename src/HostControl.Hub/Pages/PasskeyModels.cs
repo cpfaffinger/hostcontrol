@@ -61,5 +61,15 @@ public static class Display
     /// <summary>Stages without containers whose unit is not active: shown collapsed.</summary>
     public static bool IsDormant(UnitSummary u) => u.State == "missing" && u.UnitActive != "active";
 
+    /// <summary>Badge tone for an agent's build state.</summary>
+    public static string Tone(HostControl.Hub.Services.AgentBuildState state) => state switch
+    {
+        HostControl.Hub.Services.AgentBuildState.Current => "ok",
+        HostControl.Hub.Services.AgentBuildState.Outdated or HostControl.Hub.Services.AgentBuildState.Updating
+            or HostControl.Hub.Services.AgentBuildState.Unsupported => "warn",
+        HostControl.Hub.Services.AgentBuildState.Failed or HostControl.Hub.Services.AgentBuildState.Unreachable => "bad",
+        _ => "neutral",
+    };
+
     public static string Initials(string? name) => string.IsNullOrEmpty(name) ? "?" : name.Length >= 2 ? name[..2] : name;
 }

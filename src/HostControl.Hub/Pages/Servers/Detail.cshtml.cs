@@ -6,8 +6,14 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace HostControl.Hub.Pages.Servers;
 
-public sealed class DetailModel(HubDbContext db, ServerService servers, AgentClient agents, DnsService dns, AuditService audit) : PageModel
+public sealed class DetailModel(HubDbContext db, ServerService servers, AgentClient agents, DnsService dns, AuditService audit,
+    AgentUpdater updater, Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
 {
+    /// <summary>What the hub last learned about the agent's build (null until the first check after a hub start).</summary>
+    public AgentBuildStatus? Build => Server is null ? null : updater.StatusOf(Server.Id);
+    public bool AutoUpdate => options.Value.AgentAutoUpdate;
+    public int UpdateIntervalMinutes => Math.Max(1, options.Value.AgentUpdateIntervalMinutes);
+
     public Server? Server { get; private set; }
     public AgentInfo? Info { get; private set; }
     public bool DnsResolves { get; private set; }
@@ -43,6 +49,7 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
             Server.AgentVersion = info.Version;
             Server.Arch = info.Arch;
             Server.Hostname = info.Hostname;
+            updater.Observe(Server, info);
             TempData["Flash"] = $"Agent antwortet: {info.Hostname}, Version {info.Version}, Uhrzeitabweichung {(info.Now - DateTimeOffset.UtcNow).TotalSeconds:0} s.";
         }
         else
@@ -53,6 +60,29 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         await db.SaveChangesAsync();
         await audit.WriteAsync("server-check", result.Ok, server: Server.Name, detail: result.Error);
         return Page();
+    }
+
+    /// <summary>Orders the agent to update itself now. The update goes on if it takes longer than this request.</summary>
+    public async Task<IActionResult> OnPostUpdateAsync(Guid id)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        if (!Server.IsEnrolled) return RedirectToPage(new { id });
+
+        var run = updater.StartUpdate(id, User.Identity?.Name);
+        if (await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(60))) != run)
+        {
+            TempData["Flash"] = "Das Update läuft noch. Der Stand steht gleich hier unter „Build“.";
+            return RedirectToPage(new { id });
+        }
+        var status = await run;
+        TempData[status.State == AgentBuildState.Current ? "Flash" : "FlashError"] = status.State switch
+        {
+            AgentBuildState.Current => $"Agent auf {Server.Name} ist aktuell (Build {status.Revision ?? "–"}).",
+            _ => $"Agent auf {Server.Name}: {status.Text}",
+        };
+        return RedirectToPage(new { id });
     }
 
     public async Task<IActionResult> OnPostDnsAsync(Guid id)
