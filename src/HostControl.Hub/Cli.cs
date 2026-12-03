@@ -24,11 +24,13 @@ public static class Cli
     public static async Task<int> AdminAsync(IServiceProvider services, string[] args)
     {
         if (args is ["server-add", var serverName, var agentUrl]) return await ServerAddAsync(services, serverName, agentUrl);
+        if (args is ["check", var checkName]) return await CheckAsync(services, checkName);
         if (args is not ["invite", var name])
         {
             Console.Error.WriteLine("""
                 usage: hostcontrol admin invite <name>                 create the user if needed and print a one-time code for a passkey
                        hostcontrol admin server-add <name> <agent-url>  register a server and print the agent install command
+                       hostcontrol admin check <server>                 call the agent (signed) and list its units
                 """);
             return 2;
         }
@@ -51,6 +53,43 @@ public static class Cli
             Console.Error.WriteLine(ex.Message);
             return 1;
         }
+    }
+
+    private static async Task<int> CheckAsync(IServiceProvider services, string name)
+    {
+        await using var scope = services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<HostControl.Hub.Data.HubDbContext>();
+        var agents = scope.ServiceProvider.GetRequiredService<AgentClient>();
+        var server = db.Servers.FirstOrDefault(s => s.Name == name);
+        if (server is null)
+        {
+            Console.Error.WriteLine($"unknown server {name}");
+            return 1;
+        }
+        var info = await agents.GetAsync(server, "v1/info", HostControl.Protocol.ProtocolJson.Default.AgentInfo, default);
+        if (!info.Ok)
+        {
+            server.LastError = info.Error;
+            await db.SaveChangesAsync();
+            Console.Error.WriteLine($"{name}: {info.Error} (HTTP {info.Status})");
+            return 1;
+        }
+        var i = info.Value!;
+        Console.WriteLine($"{name}: {i.Hostname}, agent {i.Version}, {i.Arch}, docker {i.DockerVersion}, " +
+                          $"disk {i.DiskFreeBytes / (1L << 30)} of {i.DiskTotalBytes / (1L << 30)} GB free, clock skew {(i.Now - DateTimeOffset.UtcNow).TotalSeconds:0} s");
+        var units = await agents.GetAsync(server, "v1/units", HostControl.Protocol.ProtocolJson.Default.ListUnitSummary, default);
+        if (!units.Ok)
+        {
+            Console.Error.WriteLine($"units: {units.Error}");
+            return 1;
+        }
+        foreach (var u in units.Value!.OrderBy(u => u.Kind).ThenBy(u => u.Name))
+            Console.WriteLine($"  {u.Kind,-9} {u.Name,-32} {u.State,-8} {u.Health ?? "-",-9} {u.UnitActive}/{u.UnitEnabled} {u.Profile}");
+        server.LastSeenAt = DateTimeOffset.UtcNow;
+        server.LastError = null;
+        server.AgentVersion = i.Version;
+        await db.SaveChangesAsync();
+        return 0;
     }
 
     private static async Task<int> ServerAddAsync(IServiceProvider services, string name, string agentUrl)
