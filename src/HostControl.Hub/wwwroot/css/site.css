@@ -276,7 +276,19 @@ pre.log { margin: 0; background: var(--code-bg); color: #C9D1DD; font-size: 12.5
 .progress > span { display: block; height: 100%; width: 40%; background: var(--accent); border-radius: 999px; animation: progress 1.4s ease-in-out infinite; }
 .job.ok .progress, .job.bad .progress { display: none; }
 @keyframes progress { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
-.pulse-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px var(--accent-ring); flex: none; }
+/* spinner: every wait (passkey prompt, form submit, job, onboarding, log load) shows one */
+.spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; flex: none; vertical-align: -3px; }
+.spinner.lg { width: 20px; height: 20px; border-width: 2.5px; }
+.spinner.accent { color: var(--accent); }
+@keyframes spin { to { transform: rotate(360deg); } }
+.btn[aria-busy=true] { cursor: progress; opacity: .85; }
+.status:has(.spinner), .status-line { display: flex; align-items: center; gap: 8px; }
+.job-icon { width: 20px; height: 20px; flex: none; display: flex; align-items: center; justify-content: center; }
+.job.ok .job-icon { color: var(--ok); } .job.bad .job-icon { color: var(--bad); }
+@media (prefers-reduced-motion: reduce) {
+    .spinner { animation-duration: 1.8s; }
+    .progress > span { animation: none; width: 100%; opacity: .5; }
+}
 .job-output { margin-top: 12px; width: 100%; }
 .job-output pre.log { height: auto; max-height: 280px; border-radius: 10px; }
 

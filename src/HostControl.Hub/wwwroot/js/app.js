@@ -8,11 +8,28 @@
         });
     });
 
+    // Every submit shows a spinner in the pressed button until the next page arrives.
     document.querySelectorAll("form").forEach(form => {
         form.addEventListener("submit", e => {
             if (e.defaultPrevented) return;
-            setTimeout(() => form.querySelectorAll("button[type=submit]").forEach(b => b.disabled = true), 0);
+            const pressed = e.submitter ?? form.querySelector("button[type=submit]");
+            setTimeout(() => {
+                form.querySelectorAll("button[type=submit]").forEach(b => b.disabled = true);
+                if (pressed && !pressed.querySelector(".spinner")) {
+                    pressed.setAttribute("aria-busy", "true");
+                    const s = document.createElement("span");
+                    s.className = "spinner";
+                    s.setAttribute("aria-hidden", "true");
+                    const icon = pressed.querySelector(":scope > svg");
+                    if (icon) icon.replaceWith(s); else pressed.prepend(s);
+                }
+            }, 0);
         });
+    });
+    // Pages restored from the back/forward cache must not keep busy buttons.
+    window.addEventListener("pageshow", e => {
+        if (!e.persisted) return;
+        document.querySelectorAll("button[aria-busy]").forEach(b => { b.disabled = false; b.removeAttribute("aria-busy"); b.querySelector(".spinner")?.remove(); });
     });
 
     document.querySelectorAll("select[data-autosubmit]").forEach(select => {

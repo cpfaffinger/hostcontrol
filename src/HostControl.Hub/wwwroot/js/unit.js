@@ -7,8 +7,17 @@
     const follow = document.getElementById("log-follow");
     let followTimer = null;
 
+    const reloadButton = document.getElementById("log-reload");
     async function loadLogs() {
         if (!log) return;
+        if (reloadButton && !reloadButton.querySelector(".spinner")) {
+            const s = document.createElement("span");
+            s.className = "spinner";
+            s.setAttribute("aria-hidden", "true");
+            reloadButton.prepend(s);
+            reloadButton.setAttribute("aria-busy", "true");
+        }
+        if (!log.dataset.loaded) log.textContent = "Lade Logs …";
         try {
             const r = await fetch(`${log.dataset.url}&tail=${tail?.value ?? 200}`, { credentials: "same-origin" });
             const text = await r.text();
@@ -18,12 +27,15 @@
             log.dataset.loaded = "1";
         } catch (e) {
             log.textContent = "Logs konnten nicht geladen werden: " + e;
+        } finally {
+            reloadButton?.querySelector(".spinner")?.remove();
+            reloadButton?.removeAttribute("aria-busy");
         }
     }
 
     if (log) {
         loadLogs();
-        document.getElementById("log-reload")?.addEventListener("click", loadLogs);
+        reloadButton?.addEventListener("click", loadLogs);
         tail?.addEventListener("change", loadLogs);
         follow?.addEventListener("change", () => {
             clearInterval(followTimer);
@@ -73,7 +85,10 @@
             }
             const ok = data.state === "succeeded";
             job.classList.add(ok ? "ok" : "bad");
-            job.querySelector(".pulse-dot")?.remove();
+            const icon = document.getElementById("job-icon");
+            if (icon) icon.innerHTML = ok
+                ? '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>'
+                : '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
             title.textContent = describe(data.action) + (ok ? " – fertig" : ` – fehlgeschlagen (Exit ${data.exitCode})`);
             if (!ok && output.hidden) toggle.click();
             loadLogs();

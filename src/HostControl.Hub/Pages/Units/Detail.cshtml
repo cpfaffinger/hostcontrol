@@ -54,7 +54,7 @@
 @if (Model.JobId is not null)
 {
     <section class="job" id="job" data-job-url="?handler=Job&id=@Model.JobId" role="status" aria-live="polite">
-        <span class="pulse-dot" aria-hidden="true"></span>
+        <span class="job-icon" id="job-icon" aria-hidden="true"><span class="spinner lg accent"></span></span>
         <div class="grow">
             <div class="job-title" id="job-title">Auftrag läuft …</div>
             <div class="job-line" id="job-line"></div>

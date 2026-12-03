@@ -2,10 +2,17 @@
 (() => {
     "use strict";
     const status = document.getElementById("passkey-status");
-    const say = (text, isError) => {
+    const spinner = () => Object.assign(document.createElement("span"), { className: "spinner", ariaHidden: "true" });
+    const say = (text, isError, busy) => {
         if (!status) return;
-        status.textContent = text;
+        status.replaceChildren(...(busy ? [spinner()] : []), document.createTextNode(text));
         status.classList.toggle("error", !!isError);
+    };
+    const busy = (button, on) => {
+        button.disabled = on;
+        button.toggleAttribute("aria-busy", on);
+        if (on) button.prepend(spinner());
+        else button.querySelector(":scope > .spinner")?.remove();
     };
     const token = () => document.querySelector('input[name="__RequestVerificationToken"]')?.value ?? "";
 
@@ -39,8 +46,8 @@
     if (loginButton) {
         loginButton.addEventListener("click", async () => {
             if (!supported()) return;
-            loginButton.disabled = true;
-            say("Warte auf Passkey …");
+            busy(loginButton, true);
+            say("Warte auf Passkey …", false, true);
             try {
                 const options = await post("/Login?handler=Options");
                 const credential = await navigator.credentials.get({
@@ -49,11 +56,11 @@
                 const returnUrl = loginButton.dataset.return || "/";
                 const result = await post("/Login?handler=Verify&returnUrl=" + encodeURIComponent(returnUrl),
                     { credential: JSON.stringify(credential) });
-                say("Angemeldet.");
+                say("Angemeldet, einen Moment …", false, true);
                 location.href = result?.redirect ?? "/";
             } catch (e) {
                 say(explain(e), true);
-                loginButton.disabled = false;
+                busy(loginButton, false);
             }
         });
     }
@@ -62,8 +69,8 @@
     if (registerButton) {
         registerButton.addEventListener("click", async () => {
             if (!supported()) return;
-            registerButton.disabled = true;
-            say("Warte auf Passkey …");
+            busy(registerButton, true);
+            say("Warte auf Passkey …", false, true);
             try {
                 const options = await post(registerButton.dataset.options);
                 const credential = await navigator.credentials.create({
@@ -71,11 +78,11 @@
                 });
                 const name = document.getElementById("passkey-name")?.value ?? "";
                 const result = await post(registerButton.dataset.register, { credential: JSON.stringify(credential), name });
-                say("Passkey gespeichert.");
+                say("Passkey gespeichert, einen Moment …", false, true);
                 location.href = result?.redirect ?? "/";
             } catch (e) {
                 say(explain(e), true);
-                registerButton.disabled = false;
+                busy(registerButton, false);
             }
         });
     }
