@@ -1,0 +1,3 @@
+#!/bin/sh
+# CLI inside the hub container, e.g.: docker compose exec hub hostcontrol admin invite alice
+exec dotnet /app/HostControl.Hub.dll "$@"

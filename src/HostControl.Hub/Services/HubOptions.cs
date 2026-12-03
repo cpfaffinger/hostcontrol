@@ -1,0 +1,29 @@
+namespace HostControl.Hub.Services;
+
+public sealed class HubOptions
+{
+    /// <summary>Public base URL of the hub, e.g. https://hostcontrol.example.com. Used for passkeys, links and install commands.</summary>
+    public string PublicUrl { get; set; } = "http://localhost:8080";
+
+    /// <summary>Suggested agent URL for a new server; {name} is replaced, e.g. https://{name}-agent.example.com.</summary>
+    public string AgentUrlTemplate { get; set; } = "";
+
+    /// <summary>Local port of the agent on its host (behind the host's reverse proxy).</summary>
+    public int AgentPort { get; set; } = 33041;
+
+    /// <summary>Optional TLS certificate/key paths on the agent hosts, passed to the install script for the nginx vhost.</summary>
+    public string AgentTlsCert { get; set; } = "";
+    public string AgentTlsKey { get; set; } = "";
+
+    /// <summary>Directory for Data Protection keys (must survive container updates).</summary>
+    public string DataPath { get; set; } = "/data";
+
+    public int InviteHours { get; set; } = 24;
+    public int EnrollmentTokenHours { get; set; } = 24;
+
+    public Uri PublicUri => new(PublicUrl.TrimEnd('/') + "/");
+    public string PublicBase => PublicUrl.TrimEnd('/');
+
+    public string SuggestAgentUrl(string name) =>
+        string.IsNullOrWhiteSpace(AgentUrlTemplate) ? "" : AgentUrlTemplate.Replace("{name}", name, StringComparison.Ordinal);
+}

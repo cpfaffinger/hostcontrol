@@ -1,0 +1,105 @@
+using HostControl.Hub.Data;
+using HostControl.Hub.Services;
+using HostControl.Protocol;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.RazorPages;
+
+namespace HostControl.Hub.Pages.Units;
+
+public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit) : PageModel
+{
+    [BindProperty(SupportsGet = true)] public Guid ServerId { get; set; }
+    [BindProperty(SupportsGet = true)] public string Kind { get; set; } = "";
+    [BindProperty(SupportsGet = true)] public string Name { get; set; } = "";
+
+    public Server? Server { get; private set; }
+    public UnitDetail? Detail { get; private set; }
+    public string? Error { get; private set; }
+    public string? JobId { get; private set; }
+
+    private string UnitPath => $"v1/units/{Uri.EscapeDataString(Kind)}/{Uri.EscapeDataString(Name)}";
+    private string UnitLabel => $"{Kind}/{Name}";
+
+    public bool NeedsConfirm(string action) => action == "backup-restore" || Detail?.Summary.Profile == "prd" && action is "stop" or "restart";
+
+    public async Task<IActionResult> OnGetAsync(string? job)
+    {
+        if (!await LoadServerAsync()) return NotFound();
+        JobId = job is { Length: 32 } && job.All(char.IsAsciiHexDigit) ? job : null;
+        var r = await agents.GetAsync(Server!, UnitPath, ProtocolJson.Default.UnitDetail, HttpContext.RequestAborted);
+        if (r.Ok) Detail = r.Value;
+        else Error = r.Status == 404 ? "Unit gibt es auf diesem Server nicht." : $"Agent: {r.Error}";
+        return Page();
+    }
+
+    public async Task<IActionResult> OnGetLogsAsync(int? tail)
+    {
+        if (!await LoadServerAsync()) return NotFound();
+        var t = Math.Clamp(tail ?? 200, 10, 5000);
+        var r = await agents.GetAsync(Server!, $"{UnitPath}/logs?tail={t}", ProtocolJson.Default.LogResult, HttpContext.RequestAborted);
+        return Content(r.Ok ? r.Value!.Text : $"[Fehler] {r.Error}", "text/plain; charset=utf-8");
+    }
+
+    public async Task<IActionResult> OnGetJobAsync(string id)
+    {
+        if (!await LoadServerAsync()) return NotFound();
+        if (id is not { Length: 32 } || !id.All(char.IsAsciiHexDigit)) return BadRequest();
+        var r = await agents.GetAsync(Server!, $"v1/jobs/{id}", ProtocolJson.Default.JobInfo, HttpContext.RequestAborted);
+        if (!r.Ok) return new JsonResult(new { error = r.Error }) { StatusCode = r.Status is 404 ? 404 : 502 };
+        var job = r.Value!;
+        if (job.State != JobStates.Running && TempData.Peek($"job-audited-{id}") is null)
+        {
+            TempData[$"job-audited-{id}"] = "1";
+            await audit.WriteAsync($"{job.Action}-done", job.State == JobStates.Succeeded, server: Server!.Name, unit: UnitLabel,
+                detail: $"exit {job.ExitCode}");
+        }
+        return new JsonResult(new { job.Action, job.State, job.ExitCode, job.Output, job.FinishedAt });
+    }
+
+    public async Task<IActionResult> OnPostActionAsync(string action, string? confirm)
+    {
+        if (!await LoadServerAsync()) return NotFound();
+        if (action is not ("start" or "stop" or "restart")) return BadRequest();
+        var r = await agents.SendAsync(Server!, HttpMethod.Post, $"{UnitPath}/{action}", new ActionRequest(confirm?.Trim()),
+            ProtocolJson.Default.JobInfo, HttpContext.RequestAborted);
+        return await AfterJobAsync(action, r);
+    }
+
+    public async Task<IActionResult> OnPostBackupAsync(int slot, string op, string? confirm)
+    {
+        if (!await LoadServerAsync()) return NotFound();
+        if (slot is < 0 or > 9 || op is not ("save" or "restore")) return BadRequest();
+        var r = await agents.SendAsync(Server!, HttpMethod.Post, $"{UnitPath}/backups/{slot}/{op}", new ActionRequest(confirm?.Trim()),
+            ProtocolJson.Default.JobInfo, HttpContext.RequestAborted);
+        return await AfterJobAsync($"backup-{op} {slot}", r);
+    }
+
+    public async Task<IActionResult> OnPostDeleteBackupAsync(int slot)
+    {
+        if (!await LoadServerAsync()) return NotFound();
+        if (slot is < 0 or > 9) return BadRequest();
+        var r = await agents.SendAsync(Server!, HttpMethod.Delete, $"{UnitPath}/backups/{slot}", null, ProtocolJson.Default.ErrorResult, HttpContext.RequestAborted);
+        await audit.WriteAsync($"backup-delete {slot}", r.Ok, server: Server!.Name, unit: UnitLabel, detail: r.Ok ? r.Value?.Error : r.Error);
+        if (r.Ok) TempData["Flash"] = $"Backup {slot}: {r.Value?.Error}";
+        else TempData["FlashError"] = r.Error;
+        return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name });
+    }
+
+    private async Task<IActionResult> AfterJobAsync(string action, AgentResult<JobInfo> r)
+    {
+        await audit.WriteAsync(action, r.Ok, server: Server!.Name, unit: UnitLabel, detail: r.Ok ? $"job {r.Value!.Id}" : r.Error);
+        if (!r.Ok)
+        {
+            TempData["FlashError"] = r.Error;
+            return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name });
+        }
+        return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name, job = r.Value!.Id });
+    }
+
+    private async Task<bool> LoadServerAsync()
+    {
+        if (!UnitKinds.IsValid(Kind) || Name.Length is 0 or > 128) return false;
+        Server = await db.Servers.FindAsync(ServerId);
+        return Server is not null;
+    }
+}

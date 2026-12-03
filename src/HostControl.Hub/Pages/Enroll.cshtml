@@ -1,0 +1,35 @@
+@page
+@model EnrollModel
+@{
+    ViewData["Title"] = "Einmal-Code";
+}
+<section class="auth card">
+    @if (Model.Invite is null)
+    {
+        <h1>Einmal-Code einlösen</h1>
+        <p class="muted">Den Code bekommst du von einem Admin. Damit registrierst du einen Passkey für dein Konto.</p>
+        <form method="post">
+            <label for="code">Code</label>
+            <input id="code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX" required maxlength="20" autofocus />
+            @if (Model.Error is not null)
+            {
+                <p class="error-text">@Model.Error</p>
+            }
+            <button type="submit" class="primary wide">Weiter</button>
+        </form>
+    }
+    else
+    {
+        <h1>Passkey registrieren</h1>
+        <p>Konto: <strong>@Model.Invite.User!.UserName</strong></p>
+        <p class="muted">Der Browser fragt gleich nach Gerät, Fingerabdruck, Gesicht oder Sicherheitsschlüssel.</p>
+        @Html.AntiForgeryToken()
+        <label for="passkey-name">Name für diesen Passkey</label>
+        <input id="passkey-name" maxlength="60" placeholder="z. B. Laptop, iPhone, YubiKey" />
+        <button type="button" class="primary wide" id="passkey-register" data-options="?handler=Options" data-register="?handler=Register">Passkey erstellen</button>
+        <p class="status" id="passkey-status" role="status"></p>
+    }
+</section>
+@section Scripts {
+    <script src="~/js/passkey.js" asp-append-version="true"></script>
+}

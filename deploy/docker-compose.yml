@@ -1,0 +1,53 @@
+# HostControl hub with its own PostgreSQL. Copy this file and .env.example (as .env) to the host,
+# e.g. /etc/docker/compose/hostcontrol, then: install -d -o 1654 -g 1654 data/hub && docker compose up -d
+# The hub listens on 127.0.0.1 only; put a TLS reverse proxy in front (see nginx/hub.conf.example).
+name: hostcontrol
+
+services:
+  hub:
+    image: ghcr.io/cpfaffinger/hostcontrol:${HOSTCONTROL_TAG:-latest}
+    container_name: hostcontrol
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${HOSTCONTROL_PORT:-33040}:8080"
+    environment:
+      Hub__PublicUrl: ${HOSTCONTROL_PUBLIC_URL:?set HOSTCONTROL_PUBLIC_URL in .env}
+      Hub__AgentUrlTemplate: ${HOSTCONTROL_AGENT_URL_TEMPLATE:-}
+      Hub__AgentPort: ${HOSTCONTROL_AGENT_PORT:-33041}
+      Hub__AgentTlsCert: ${HOSTCONTROL_AGENT_TLS_CERT:-}
+      Hub__AgentTlsKey: ${HOSTCONTROL_AGENT_TLS_KEY:-}
+      ConnectionStrings__Default: Host=db;Database=hostcontrol;Username=hostcontrol;Password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      TZ: ${TZ:-Europe/Vienna}
+    volumes:
+      # Data Protection keys (encrypt the hub signing key and cookies) - back this up together with the database.
+      - ./data/hub:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  db:
+    image: postgres:18-alpine
+    container_name: hostcontrol-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: hostcontrol
+      POSTGRES_USER: hostcontrol
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      TZ: ${TZ:-Europe/Vienna}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hostcontrol -d hostcontrol"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

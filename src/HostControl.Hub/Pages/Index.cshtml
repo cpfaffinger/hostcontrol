@@ -1,0 +1,59 @@
+@page
+@model IndexModel
+@{
+    ViewData["Title"] = "Übersicht";
+}
+<div class="headline">
+    <h1>Übersicht</h1>
+    <div class="filters">
+        <input type="search" id="unit-filter" placeholder="Filtern …" aria-label="Units filtern" />
+        <label class="check"><input type="checkbox" id="only-problems" /> nur Auffällige</label>
+    </div>
+</div>
+
+@if (Model.Rows.Count == 0)
+{
+    <section class="card">
+        <p>Noch kein Server angebunden. <a href="/Servers">Server hinzufügen</a></p>
+    </section>
+}
+@foreach (var row in Model.Rows)
+{
+    var s = row.Server;
+    <section class="card server">
+        <div class="server-head">
+            <h2><a href="/Servers/@s.Id">@s.Name</a></h2>
+            @if (!s.IsEnrolled) { <span class="badge warn">wartet auf Onboarding</span> }
+            else if (row.Error is not null) { <span class="badge bad">nicht erreichbar</span> <span class="muted small">@row.Error</span> }
+            else
+            {
+                var problems = row.Units!.Count(u => u.State != "running" && u.UnitActive == "active" || u.Health == "unhealthy");
+                <span class="badge ok">@row.Units!.Count Units</span>
+                @if (problems > 0) { <span class="badge bad">@problems auffällig</span> }
+            }
+        </div>
+        @if (row.Units is { Count: > 0 } units)
+        {
+            <table class="table units">
+                <thead><tr><th>Unit</th><th>Art</th><th>Zustand</th><th>systemd</th><th>Letztes Backup</th><th>Adresse</th></tr></thead>
+                <tbody>
+                @foreach (var u in units.OrderBy(u => u.Kind).ThenBy(u => u.Name))
+                {
+                    var problem = u.State != "running" && u.UnitActive == "active" || u.Health == "unhealthy";
+                    <tr data-search="@($"{s.Name} {u.Name} {u.Hostname} {u.Kind} {u.Profile}".ToLowerInvariant())" data-problem="@(problem ? "1" : "0")">
+                        <td><a href="/Units/@s.Id/@u.Kind/@u.Name">@u.Name</a></td>
+                        <td>@(u.Kind == UnitKinds.Dockerweb ? "Stage" : "Compose") @if (u.Profile == "prd") { <span class="badge prd">prd</span> }</td>
+                        <td><span class="badge @Display.StateClass(u.State, u.Health)">@Display.StateLabel(u.State)@(u.Health is null ? "" : " · " + u.Health)</span></td>
+                        <td class="muted">@u.UnitActive · @u.UnitEnabled</td>
+                        <td>@Display.Ago(u.LastBackupAt)</td>
+                        <td>@if (u.Hostname is not null) { <a href="https://@u.Hostname" rel="noopener" target="_blank">@u.Hostname</a> }</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+    </section>
+}
+@section Scripts {
+    <script src="~/js/app.js" asp-append-version="true"></script>
+}

@@ -1,0 +1,114 @@
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using HostControl.Hub.Data;
+using HostControl.Protocol;
+
+namespace HostControl.Hub.Services;
+
+public sealed record AgentResult<T>(bool Ok, int Status, T? Value, string? Error)
+{
+    public static AgentResult<T> Fail(int status, string error) => new(false, status, default, error);
+}
+
+/// <summary>Calls an agent: signs each request with the hub key and accepts only responses signed with the pinned agent key.</summary>
+public sealed class AgentClient(IHttpClientFactory httpFactory, IHubSigningKey keys, ILogger<AgentClient> log)
+{
+    public const string HttpClientName = "agent";
+
+    public Task<AgentResult<T>> GetAsync<T>(Server server, string path, JsonTypeInfo<T> type, CancellationToken ct) =>
+        SendAsync(server, HttpMethod.Get, path, null, type, ct);
+
+    public async Task<AgentResult<T>> SendAsync<T>(Server server, HttpMethod method, string path, ActionRequest? body, JsonTypeInfo<T> type, CancellationToken ct)
+    {
+        if (server.AgentPublicKeyPem is null) return AgentResult<T>.Fail(0, "server is not enrolled yet");
+
+        var (hubKey, keyId) = await keys.ActiveAsync(ct);
+        var uri = new Uri(new Uri(server.AgentUrl.TrimEnd('/') + "/"), path.TrimStart('/'));
+        var bytes = body is null ? [] : JsonSerializer.SerializeToUtf8Bytes(body, ProtocolJson.Default.ActionRequest);
+        var nonce = Signing.NewNonce();
+        var ts = Signing.Now();
+
+        using var request = new HttpRequestMessage(method, uri);
+        if (body is not null)
+        {
+            request.Content = new ByteArrayContent(bytes);
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        }
+        var canonical = Signing.CanonicalRequest(method.Method, uri.PathAndQuery, ts, nonce, server.Id.ToString(), bytes);
+        request.Headers.Add(Signing.HeaderKeyId, keyId);
+        request.Headers.Add(Signing.HeaderTimestamp, ts.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        request.Headers.Add(Signing.HeaderNonce, nonce);
+        request.Headers.Add(Signing.HeaderSignature, Signing.Sign(hubKey, canonical));
+
+        HttpResponseMessage response;
+        byte[] payload;
+        try
+        {
+            var http = httpFactory.CreateClient(HttpClientName);
+            response = await http.SendAsync(request, ct);
+            payload = await response.Content.ReadAsByteArrayAsync(ct);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            log.LogWarning("agent {Server}: {Method} {Path} failed: {Message}", server.Name, method, path, ex.Message);
+            return AgentResult<T>.Fail(0, ex is TaskCanceledException ? "agent did not answer in time" : $"agent unreachable: {ex.Message}");
+        }
+
+        var status = (int)response.StatusCode;
+        if (!VerifyResponse(server, response, nonce, payload, out var why))
+        {
+            // Unsigned answers come from the proxy or from a rejected request; show their text, never trust their data.
+            var text = TryError(payload) ?? $"HTTP {status}";
+            log.LogWarning("agent {Server}: {Method} {Path} unsigned/invalid response ({Why}): {Text}", server.Name, method, path, why, text);
+            return AgentResult<T>.Fail(status, status is >= 200 and < 300 ? $"response signature invalid ({why})" : text);
+        }
+
+        if (status is < 200 or >= 300) return AgentResult<T>.Fail(status, TryError(payload) ?? $"HTTP {status}");
+        try
+        {
+            return new AgentResult<T>(true, status, JsonSerializer.Deserialize(payload, type), null);
+        }
+        catch (JsonException ex)
+        {
+            return AgentResult<T>.Fail(status, "invalid agent response: " + ex.Message);
+        }
+    }
+
+    private static bool VerifyResponse(Server server, HttpResponseMessage response, string nonce, byte[] payload, out string why)
+    {
+        why = "";
+        if (!response.Headers.TryGetValues(Signing.HeaderSignature, out var sigs) ||
+            !response.Headers.TryGetValues(Signing.HeaderTimestamp, out var tss) ||
+            !long.TryParse(tss.FirstOrDefault(), out var ts))
+        {
+            why = "no signature";
+            return false;
+        }
+        if (!Signing.IsFresh(ts))
+        {
+            why = "stale timestamp";
+            return false;
+        }
+        using var agentKey = Signing.ImportPem(server.AgentPublicKeyPem!);
+        var canonical = Signing.CanonicalResponse((int)response.StatusCode, nonce, ts, server.Id.ToString(), payload);
+        if (!Signing.Verify(agentKey, canonical, sigs.First()))
+        {
+            why = "signature mismatch";
+            return false;
+        }
+        return true;
+    }
+
+    private static string? TryError(byte[] payload)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize(payload, ProtocolJson.Default.ErrorResult)?.Error;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+}

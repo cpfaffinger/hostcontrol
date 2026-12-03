@@ -1,0 +1,121 @@
+using System.Collections.Concurrent;
+using HostControl.Protocol;
+
+namespace HostControl.Agent;
+
+/// <summary>Remembers nonces of accepted requests for twice the allowed clock skew, so a request cannot be replayed.</summary>
+public sealed class NonceCache
+{
+    private readonly ConcurrentDictionary<string, long> _seen = new();
+    private long _lastPurge;
+
+    public bool TryAdd(string nonce)
+    {
+        var now = Signing.Now();
+        if (now - Interlocked.Read(ref _lastPurge) > 30)
+        {
+            Interlocked.Exchange(ref _lastPurge, now);
+            var limit = now - 2 * (long)Signing.MaxSkew.TotalSeconds;
+            foreach (var (key, at) in _seen)
+                if (at < limit) _seen.TryRemove(key, out _);
+        }
+        return _seen.TryAdd(nonce, now);
+    }
+}
+
+/// <summary>
+/// Verifies the hub's signature on every /v1 request and signs every /v1 response with the agent key.
+/// Requests without a valid, fresh, unused signature addressed to this server never reach an endpoint.
+/// </summary>
+public sealed class SignatureMiddleware(RequestDelegate next, AgentState state, NonceCache nonces, ILogger<SignatureMiddleware> log)
+{
+    private const int MaxBodyBytes = 1024 * 1024;
+
+    public async Task InvokeAsync(HttpContext ctx)
+    {
+        if (!ctx.Request.Path.StartsWithSegments("/v1"))
+        {
+            await next(ctx);
+            return;
+        }
+
+        var h = ctx.Request.Headers;
+        string keyId = h[Signing.HeaderKeyId].ToString(), nonce = h[Signing.HeaderNonce].ToString(), sig = h[Signing.HeaderSignature].ToString();
+        if (keyId.Length == 0 || nonce.Length is < 16 or > 64 || sig.Length == 0 || !long.TryParse(h[Signing.HeaderTimestamp], out var ts))
+        {
+            await Reject(ctx, "missing or malformed signature headers");
+            return;
+        }
+        if (!Signing.IsFresh(ts))
+        {
+            await Reject(ctx, "timestamp outside the allowed window (check the clocks)");
+            return;
+        }
+        var hubKey = state.HubKeys.FirstOrDefault(k => k.Id == keyId).Key;
+        if (hubKey is null)
+        {
+            await Reject(ctx, "unknown hub key");
+            return;
+        }
+
+        byte[] body;
+        if (ctx.Request.ContentLength is > MaxBodyBytes)
+        {
+            await Reject(ctx, "request body too large", StatusCodes.Status413PayloadTooLarge);
+            return;
+        }
+        using (var ms = new MemoryStream())
+        {
+            await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
+            body = ms.ToArray();
+        }
+        if (body.Length > MaxBodyBytes)
+        {
+            await Reject(ctx, "request body too large", StatusCodes.Status413PayloadTooLarge);
+            return;
+        }
+
+        var pathAndQuery = ctx.Request.Path.ToUriComponent() + ctx.Request.QueryString.ToUriComponent();
+        var canonical = Signing.CanonicalRequest(ctx.Request.Method, pathAndQuery, ts, nonce, state.Config.ServerId, body);
+        if (!Signing.Verify(hubKey, canonical, sig))
+        {
+            await Reject(ctx, "invalid signature");
+            return;
+        }
+        if (!nonces.TryAdd(nonce))
+        {
+            await Reject(ctx, "nonce already used");
+            return;
+        }
+
+        ctx.Request.Body = new MemoryStream(body);
+
+        var original = ctx.Response.Body;
+        using var buffer = new MemoryStream();
+        ctx.Response.Body = buffer;
+        try
+        {
+            await next(ctx);
+        }
+        finally
+        {
+            ctx.Response.Body = original;
+        }
+
+        var bytes = buffer.ToArray();
+        var rts = Signing.Now();
+        var rsig = Signing.Sign(state.AgentKey, Signing.CanonicalResponse(ctx.Response.StatusCode, nonce, rts, state.Config.ServerId, bytes));
+        ctx.Response.Headers[Signing.HeaderKeyId] = state.AgentKeyId;
+        ctx.Response.Headers[Signing.HeaderTimestamp] = rts.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        ctx.Response.Headers[Signing.HeaderSignature] = rsig;
+        ctx.Response.ContentLength = bytes.Length;
+        await original.WriteAsync(bytes, ctx.RequestAborted);
+    }
+
+    private async Task Reject(HttpContext ctx, string reason, int status = StatusCodes.Status401Unauthorized)
+    {
+        log.LogWarning("rejected {Method} {Path} from {Ip}: {Reason}", ctx.Request.Method, ctx.Request.Path, ctx.Connection.RemoteIpAddress, reason);
+        ctx.Response.StatusCode = status;
+        await ctx.Response.WriteAsJsonAsync(new ErrorResult(reason), ProtocolJson.Default.ErrorResult);
+    }
+}

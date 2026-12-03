@@ -1,0 +1,44 @@
+@page
+@model AccountModel
+@{
+    ViewData["Title"] = "Konto";
+}
+<h1>Konto @User.Identity!.Name</h1>
+<section class="card">
+    <h2>Passkeys</h2>
+    <table class="table">
+        <thead><tr><th>Name</th><th>Angelegt</th><th>Gesichert</th><th></th></tr></thead>
+        <tbody>
+        @foreach (var p in Model.Passkeys)
+        {
+            <tr>
+                <td>@p.Name</td>
+                <td>@Display.Time(p.CreatedAt)</td>
+                <td>@(p.IsBackedUp ? "synchronisiert" : "nur dieses Gerät")</td>
+                <td class="right">
+                    @if (Model.Passkeys.Count > 1)
+                    {
+                        <form method="post" asp-page-handler="Delete" class="inline">
+                            <input type="hidden" name="id" value="@Convert.ToBase64String(p.CredentialId)" />
+                            <button type="submit" class="small danger">Löschen</button>
+                        </form>
+                    }
+                </td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    <p class="muted small">Der letzte Passkey lässt sich nicht löschen. Bei Verlust erzeugt ein anderer Admin einen Einmal-Code.</p>
+</section>
+<section class="card">
+    <h2>Weiteren Passkey hinzufügen</h2>
+    @Html.AntiForgeryToken()
+    <div class="row">
+        <input id="passkey-name" maxlength="60" placeholder="Name, z. B. Handy" />
+        <button type="button" class="primary" id="passkey-register" data-options="?handler=Options" data-register="?handler=Register">Passkey hinzufügen</button>
+    </div>
+    <p class="status" id="passkey-status" role="status"></p>
+</section>
+@section Scripts {
+    <script src="~/js/passkey.js" asp-append-version="true"></script>
+}

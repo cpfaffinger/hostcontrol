@@ -1,0 +1,12 @@
+bin/
+obj/
+out/
+*.user
+*.swp
+.vs/
+.idea/
+.vscode/
+TestResults/
+deploy/.env
+deploy/data/
+/data/

@@ -1,0 +1,54 @@
+@page
+@model UsersModel
+@{
+    ViewData["Title"] = "Benutzer";
+}
+<h1>Benutzer</h1>
+@if (Model.NewCode is { } created)
+{
+    <section class="card highlight">
+        <h2>Einmal-Code für @created.User</h2>
+        <p class="code-big">@created.Code</p>
+        <p>Gültig bis @created.Until. Einlösen unter <code>@created.Url</code>. Der Code wird nur jetzt angezeigt.</p>
+    </section>
+}
+<section class="card">
+    <table class="table">
+        <thead><tr><th>Name</th><th>Passkeys</th><th>Angelegt</th><th>Offener Code</th><th></th></tr></thead>
+        <tbody>
+        @foreach (var u in Model.Rows)
+        {
+            <tr>
+                <td>@u.Name</td>
+                <td>@u.Passkeys</td>
+                <td>@Display.Time(u.CreatedAt)</td>
+                <td>@(u.OpenCodeUntil is null ? "–" : "bis " + Display.Time(u.OpenCodeUntil))</td>
+                <td class="right">
+                    <form method="post" asp-page-handler="Invite" class="inline">
+                        <input type="hidden" name="name" value="@u.Name" />
+                        <button type="submit" class="small">Neuer Code</button>
+                    </form>
+                    @if (u.Name != User.Identity!.Name)
+                    {
+                        <form method="post" asp-page-handler="Delete" class="inline confirm-form" data-confirm="Benutzer @u.Name löschen?">
+                            <input type="hidden" name="id" value="@u.Id" />
+                            <button type="submit" class="small danger">Löschen</button>
+                        </form>
+                    }
+                </td>
+            </tr>
+        }
+        </tbody>
+    </table>
+</section>
+<section class="card">
+    <h2>Benutzer einladen</h2>
+    <form method="post" asp-page-handler="Invite" class="row">
+        <input name="name" placeholder="Name (z. B. vorname)" required maxlength="64" pattern="[A-Za-z0-9._@@-]{2,64}" />
+        <button type="submit" class="primary">Einmal-Code erzeugen</button>
+    </form>
+    <p class="muted small">Der Code ist 24 Stunden gültig und nur einmal verwendbar. Ein neuer Code macht ältere ungültig.</p>
+</section>
+@section Scripts {
+    <script src="~/js/app.js" asp-append-version="true"></script>
+}

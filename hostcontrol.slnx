@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/HostControl.Agent/HostControl.Agent.csproj" />
+    <Project Path="src/HostControl.Hub/HostControl.Hub.csproj" />
+    <Project Path="src/HostControl.Protocol/HostControl.Protocol.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/HostControl.Tests/HostControl.Tests.csproj" />
+  </Folder>
+</Solution>

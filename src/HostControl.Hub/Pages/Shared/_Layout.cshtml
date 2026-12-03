@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>@(ViewData["Title"] is string t ? t + " · " : "")HostControl</title>
+    <link rel="icon" href="~/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
+</head>
+<body>
+@{
+    var signedIn = User.Identity?.IsAuthenticated == true;
+    var path = Context.Request.Path.Value ?? "/";
+    string Active(string prefix) => (prefix == "/" ? path == "/" || path.StartsWith("/Units", StringComparison.OrdinalIgnoreCase) : path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ? "active" : "";
+}
+<header class="topbar">
+    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span>HostControl</a>
+    @if (signedIn)
+    {
+        <nav class="nav">
+            <a class="@Active("/")" href="/">Übersicht</a>
+            <a class="@Active("/Servers")" href="/Servers">Server</a>
+            <a class="@Active("/Users")" href="/Users">Benutzer</a>
+            <a class="@Active("/Audit")" href="/Audit">Protokoll</a>
+        </nav>
+        <div class="who">
+            <a class="@Active("/Account")" href="/Account">@User.Identity!.Name</a>
+            <form method="post" action="/Logout" class="inline">
+                @Html.AntiForgeryToken()
+                <button type="submit" class="link">Abmelden</button>
+            </form>
+        </div>
+    }
+</header>
+<main class="page">
+    @if (TempData["Flash"] is string flash)
+    {
+        <div class="flash">@flash</div>
+    }
+    @if (TempData["FlashError"] is string flashError)
+    {
+        <div class="flash error">@flashError</div>
+    }
+    @RenderBody()
+</main>
+<footer class="footer">HostControl @ProtocolInfo.ProductVersion</footer>
+@await RenderSectionAsync("Scripts", required: false)
+</body>
+</html>

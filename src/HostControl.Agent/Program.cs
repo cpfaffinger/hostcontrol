@@ -1,0 +1,167 @@
+using System.Net;
+using System.Runtime.InteropServices;
+using HostControl.Agent;
+using HostControl.Protocol;
+
+return args.FirstOrDefault() switch
+{
+    null or "serve" => await Serve(args.Skip(1).ToArray()),
+    "enroll" => await Enroll.RunAsync(args.Skip(1).ToArray()),
+    "version" or "--version" => PrintVersion(),
+    _ => Usage(),
+};
+
+static int PrintVersion()
+{
+    Console.WriteLine($"hostcontrol-agent {ProtocolInfo.ProductVersion} (api {ProtocolInfo.ApiVersion}, {RuntimeInformation.RuntimeIdentifier})");
+    return 0;
+}
+
+static int Usage()
+{
+    Console.Error.WriteLine("""
+        usage: hostcontrol-agent [serve]                      run the agent (config in $HOSTCONTROL_AGENT_DIR or /etc/hostcontrol-agent)
+               hostcontrol-agent enroll --hub URL --token T   register this host with a hub
+               hostcontrol-agent version
+        """);
+    return 2;
+}
+
+static async Task<int> Serve(string[] args)
+{
+    var dir = AgentConfig.DefaultDir;
+    var config = AgentConfig.Load(dir);
+    if (config is null || string.IsNullOrEmpty(config.ServerId) || config.HubPublicKeysPem.Count == 0)
+    {
+        Console.Error.WriteLine($"not enrolled: {AgentConfig.ConfigPath(dir)} is missing or incomplete - run 'hostcontrol-agent enroll' first");
+        return 1;
+    }
+    var state = new AgentState(config, AgentConfig.LoadOrCreateKey(dir));
+
+    var app = AgentHost.Build(state, new ProcessRunner(), args);
+    app.Logger.LogInformation("hostcontrol-agent {Version} for server {Name} ({Id}) listening on {Listen}",
+        ProtocolInfo.ProductVersion, config.Name, config.ServerId, config.Listen);
+    await app.RunAsync();
+    return 0;
+}
+
+namespace HostControl.Agent
+{
+    public static class AgentHost
+    {
+        /// <summary>Builds the agent web app; the listen address comes from the config unless <paramref name="listenOverride"/> is given (tests).</summary>
+        public static WebApplication Build(AgentState state, IProcessRunner runner, string[] args, string? listenOverride = null)
+        {
+            var builder = WebApplication.CreateSlimBuilder(args);
+            builder.Logging.AddSimpleConsole(o =>
+            {
+                o.SingleLine = true;
+                o.TimestampFormat = null; // journald adds the time
+            });
+            builder.WebHost.ConfigureKestrel(k =>
+            {
+                k.Limits.MaxRequestBodySize = 1024 * 1024;
+                k.AddServerHeader = false;
+            });
+            builder.WebHost.UseUrls(listenOverride ?? $"http://{state.Config.Listen}");
+            builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResolverChain.Insert(0, ProtocolJson.Default));
+            builder.Services.AddSingleton(state);
+            builder.Services.AddSingleton<NonceCache>();
+            builder.Services.AddSingleton(runner);
+            builder.Services.AddSingleton<HostInventory>();
+            builder.Services.AddSingleton<JobManager>();
+            builder.Services.AddSingleton<UnitOperations>();
+
+            var app = builder.Build();
+            app.UseMiddleware<SignatureMiddleware>();
+            AgentApi.Map(app);
+            return app;
+        }
+    }
+
+    public static class AgentApi
+    {
+        private static IResult Error(string message, int status) =>
+            Results.Json(new ErrorResult(message), ProtocolJson.Default.ErrorResult, statusCode: status);
+
+        private static IResult Busy() => Error("another job for this unit is still running", StatusCodes.Status409Conflict);
+
+        public static void Map(WebApplication app)
+        {
+            // Unsigned liveness probe for the install script and monitoring; reveals nothing.
+            app.MapGet("/healthz", () => Results.Text("ok"));
+
+            var v1 = app.MapGroup("/v1");
+
+            v1.MapGet("/info", async (AgentState state, IProcessRunner runner, CancellationToken ct) =>
+            {
+                var docker = await runner.RunAsync("docker", ["version", "-f", "{{.Server.Version}}"], TimeSpan.FromSeconds(10), ct: ct);
+                var drive = new DriveInfo("/");
+                return Results.Json(new AgentInfo(state.Config.ServerId, Dns.GetHostName(), ProtocolInfo.ProductVersion, ProtocolInfo.ApiVersion,
+                    RuntimeInformation.OSDescription, RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
+                    docker.Ok ? docker.Output.Trim() : null, drive.TotalSize, drive.AvailableFreeSpace, DateTimeOffset.UtcNow),
+                    ProtocolJson.Default.AgentInfo);
+            });
+
+            v1.MapGet("/units", async (HostInventory inv, CancellationToken ct) =>
+                Results.Json(await inv.ListAsync(ct), ProtocolJson.Default.ListUnitSummary));
+
+            v1.MapGet("/units/{kind}/{name}", async (string kind, string name, HostInventory inv, CancellationToken ct) =>
+                await inv.DetailAsync(kind, name, ct) is { } detail
+                    ? Results.Json(detail, ProtocolJson.Default.UnitDetail)
+                    : Error("unit not found", StatusCodes.Status404NotFound));
+
+            v1.MapGet("/units/{kind}/{name}/logs", async (string kind, string name, int? tail, HostInventory inv, UnitOperations ops, CancellationToken ct) =>
+            {
+                if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
+                var t = tail ?? 300;
+                return Results.Json(new LogResult(kind, name, t, await ops.LogsAsync(unit, t, ct)), ProtocolJson.Default.LogResult);
+            });
+
+            v1.MapPost("/units/{kind}/{name}/{action}", async (string kind, string name, string action, HttpRequest req, HostInventory inv, UnitOperations ops) =>
+            {
+                if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
+                if (action is not ("start" or "stop" or "restart")) return Error("unknown action", StatusCodes.Status404NotFound);
+                if (await Refused(unit, action, req) is { } refused) return refused;
+                return ops.Lifecycle(unit, action) is { } job ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
+            });
+
+            v1.MapPost("/units/{kind}/{name}/backups/{slot:int}/{action}", async (string kind, string name, int slot, string action, HttpRequest req, HostInventory inv, UnitOperations ops) =>
+            {
+                if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
+                if (slot is < 0 or > 9) return Error("backup slot must be 0-9", StatusCodes.Status400BadRequest);
+                var op = action switch { "save" => "backup-save", "restore" => "backup-restore", _ => null };
+                if (op is null) return Error("unknown action", StatusCodes.Status404NotFound);
+                if (await Refused(unit, op, req) is { } refused) return refused;
+                var job = op == "backup-save" ? ops.BackupSave(unit, slot) : ops.BackupRestore(unit, slot);
+                return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
+            });
+
+            v1.MapDelete("/units/{kind}/{name}/backups/{slot:int}", async (string kind, string name, int slot, HttpRequest req, HostInventory inv) =>
+            {
+                if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
+                if (slot is < 0 or > 9) return Error("backup slot must be 0-9", StatusCodes.Status400BadRequest);
+                if (await Refused(unit, "backup-delete", req) is { } refused) return refused;
+                return Results.Json(new ErrorResult(UnitOperations.BackupDelete(unit, slot)), ProtocolJson.Default.ErrorResult);
+            });
+
+            v1.MapGet("/jobs/{id}", (string id, JobManager jobs) =>
+                jobs.Get(id) is { } job ? Results.Json(job, ProtocolJson.Default.JobInfo) : Error("job not found", StatusCodes.Status404NotFound));
+        }
+
+        /// <summary>Applies the agent's own policy; returns an error result when the action is not allowed.</summary>
+        private static async Task<IResult?> Refused(UnitDef unit, string action, HttpRequest req)
+        {
+            if (!Policy.AllowedActions(unit).Contains(action))
+                return Error($"'{action}' is not allowed for {unit.Key}" + (unit.IsProduction ? " (production)" : ""), StatusCodes.Status403Forbidden);
+            if (!Policy.NeedsConfirmation(unit, action)) return null;
+            ActionRequest? body = null;
+            if (req.ContentLength > 0)
+            {
+                try { body = await req.ReadFromJsonAsync(ProtocolJson.Default.ActionRequest); }
+                catch (System.Text.Json.JsonException) { return Error("invalid request body", StatusCodes.Status400BadRequest); }
+            }
+            return body?.Confirm == unit.Name ? null : Error($"'{action}' on {unit.Key} needs the unit name as confirmation", StatusCodes.Status428PreconditionRequired);
+        }
+    }
+}

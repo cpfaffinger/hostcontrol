@@ -1,0 +1,150 @@
+using System.Threading.RateLimiting;
+using HostControl.Hub;
+using HostControl.Hub.Data;
+using HostControl.Hub.Services;
+using HostControl.Protocol;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+
+if (args.FirstOrDefault() == "healthcheck") return await Cli.HealthcheckAsync();
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Configuration.AddEnvironmentVariables();
+
+builder.Services.Configure<HubOptions>(builder.Configuration.GetSection("Hub"));
+var hubOptions = builder.Configuration.GetSection("Hub").Get<HubOptions>() ?? new HubOptions();
+
+builder.Services.AddDbContext<HubDbContext>(o =>
+    o.UseNpgsql(builder.Configuration.GetConnectionString("Default")
+                ?? throw new InvalidOperationException("ConnectionStrings__Default is not set")));
+
+builder.Services.AddDataProtection()
+    .SetApplicationName("hostcontrol")
+    .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(hubOptions.DataPath, "keys")));
+
+builder.Services.AddIdentity<HubUser, IdentityRole>(o =>
+    {
+        o.Stores.SchemaVersion = IdentitySchemaVersions.Version3; // passkey table
+        o.User.RequireUniqueEmail = false;
+        o.SignIn.RequireConfirmedAccount = false;
+        o.Lockout.MaxFailedAccessAttempts = 10;
+    })
+    .AddEntityFrameworkStores<HubDbContext>()
+    .AddDefaultTokenProviders();
+
+builder.Services.Configure<IdentityPasskeyOptions>(o =>
+{
+    o.ServerDomain = hubOptions.PublicUri.Host;
+    o.UserVerificationRequirement = "required";
+    o.ResidentKeyRequirement = "required";
+});
+
+var secureCookies = hubOptions.PublicUri.Scheme == "https";
+builder.Services.ConfigureApplicationCookie(o =>
+{
+    o.Cookie.Name = "hc_session";
+    o.Cookie.HttpOnly = true;
+    o.Cookie.SameSite = SameSiteMode.Strict;
+    o.Cookie.SecurePolicy = secureCookies ? CookieSecurePolicy.Always : CookieSecurePolicy.SameAsRequest;
+    o.ExpireTimeSpan = TimeSpan.FromHours(8);
+    o.SlidingExpiration = true;
+    o.LoginPath = "/Login";
+    o.LogoutPath = "/Logout";
+    o.AccessDeniedPath = "/Login";
+});
+builder.Services.AddAntiforgery(o =>
+{
+    o.Cookie.Name = "hc_csrf";
+    o.Cookie.SameSite = SameSiteMode.Strict;
+    o.Cookie.SecurePolicy = secureCookies ? CookieSecurePolicy.Always : CookieSecurePolicy.SameAsRequest;
+});
+
+builder.Services.Configure<ForwardedHeadersOptions>(o =>
+{
+    // The hub listens on 127.0.0.1 only; the reverse proxy in front of it is trusted.
+    o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    o.KnownIPNetworks.Clear();
+    o.KnownProxies.Clear();
+});
+
+builder.Services.AddRateLimiter(o =>
+{
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.AddPolicy("auth", ctx => RateLimitPartition.GetFixedWindowLimiter(
+        ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(1) }));
+});
+
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddHttpClient(AgentClient.HttpClientName, c =>
+{
+    c.Timeout = TimeSpan.FromSeconds(30);
+    c.DefaultRequestHeaders.UserAgent.ParseAdd($"hostcontrol-hub/{ProtocolInfo.ProductVersion}");
+});
+builder.Services.AddSingleton<HubKeyService>();
+builder.Services.AddSingleton<IHubSigningKey>(sp => sp.GetRequiredService<HubKeyService>());
+builder.Services.AddScoped<AgentClient>();
+builder.Services.AddScoped<AuditService>();
+builder.Services.AddScoped<InviteService>();
+builder.Services.AddScoped<ServerService>();
+
+builder.Services.AddRazorPages(o =>
+{
+    o.Conventions.AuthorizeFolder("/");
+    o.Conventions.AllowAnonymousToPage("/Login");
+    o.Conventions.AllowAnonymousToPage("/Enroll");
+    o.Conventions.AllowAnonymousToPage("/Error");
+});
+
+var app = builder.Build();
+
+await using (var scope = app.Services.CreateAsyncScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+    for (var attempt = 1; ; attempt++)
+    {
+        try
+        {
+            await db.Database.MigrateAsync();
+            break;
+        }
+        catch (Exception ex) when (attempt < 15 && ex is Npgsql.NpgsqlException or System.Net.Sockets.SocketException or TimeoutException)
+        {
+            app.Logger.LogWarning("database not reachable yet ({Message}), retrying", ex.Message);
+            await Task.Delay(TimeSpan.FromSeconds(2));
+        }
+    }
+}
+
+if (args.FirstOrDefault() == "admin") return await Cli.AdminAsync(app.Services, args.Skip(1).ToArray());
+
+app.UseForwardedHeaders();
+if (!app.Environment.IsDevelopment()) app.UseExceptionHandler("/Error");
+app.Use(async (ctx, next) =>
+{
+    var h = ctx.Response.Headers;
+    h["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+                                   "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+    h["X-Content-Type-Options"] = "nosniff";
+    h["Referrer-Policy"] = "same-origin";
+    h["X-Frame-Options"] = "DENY";
+    h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+    await next();
+});
+app.UseStaticFiles();
+app.UseRouting();
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapGet("/healthz", async (HubDbContext db, CancellationToken ct) =>
+    await db.Database.CanConnectAsync(ct) ? Results.Text("ok") : Results.Text("database unreachable", statusCode: 503));
+
+InstallEndpoints.Map(app);
+app.MapRazorPages();
+
+await app.RunAsync();
+return 0;

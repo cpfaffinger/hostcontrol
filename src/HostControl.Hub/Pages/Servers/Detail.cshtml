@@ -1,0 +1,59 @@
+@page "/Servers/{id:guid}"
+@model HostControl.Hub.Pages.Servers.DetailModel
+@{
+    var s = Model.Server!;
+    ViewData["Title"] = s.Name;
+}
+<p class="crumbs"><a href="/Servers">Server</a> /</p>
+<h1>@s.Name</h1>
+
+@if (TempData["InstallCommand"] is string cmd)
+{
+    <section class="card highlight">
+        <h2>Agent installieren</h2>
+        <p>Als root auf dem Server ausführen (gültig bis @TempData["InstallUntil"], nur einmal verwendbar, wird nur jetzt angezeigt):</p>
+        <pre class="cmd" id="install-cmd">@cmd</pre>
+        <button type="button" class="small" data-copy="install-cmd">Kopieren</button>
+        <p class="muted small">Das Skript lädt den Agent vom Hub, meldet ihn an, richtet den systemd-Dienst und den nginx-vhost für
+            <code>@s.AgentUrl</code> ein. Danach hier „Verbindung prüfen“.</p>
+    </section>
+}
+
+<section class="card">
+    <dl class="facts">
+        <dt>Agent-URL</dt><dd><code>@s.AgentUrl</code></dd>
+        <dt>Status</dt>
+        <dd>
+            @if (!s.IsEnrolled) { <span class="badge warn">wartet auf Onboarding</span> }
+            else if (s.LastError is not null) { <span class="badge bad">Fehler</span> <span class="muted">@s.LastError</span> }
+            else { <span class="badge ok">verbunden</span> }
+        </dd>
+        <dt>Hostname</dt><dd>@(s.Hostname ?? "–")</dd>
+        <dt>System</dt><dd>@(s.Os ?? "–") @(s.Arch is null ? "" : "(" + s.Arch + ")")</dd>
+        <dt>Agent</dt><dd>@(s.AgentVersion ?? "–")</dd>
+        <dt>Angebunden</dt><dd>@Display.Time(s.EnrolledAt)</dd>
+        <dt>Zuletzt erreicht</dt><dd>@Display.Time(s.LastSeenAt)</dd>
+        @if (Model.Info is { } info)
+        {
+            <dt>Docker</dt><dd>@(info.DockerVersion ?? "–")</dd>
+            <dt>Platte /</dt><dd>@Display.Bytes(info.DiskFreeBytes) frei von @Display.Bytes(info.DiskTotalBytes)</dd>
+        }
+    </dl>
+    <div class="actions">
+        <form method="post" asp-page-handler="Check" class="inline"><button type="submit" class="primary">Verbindung prüfen</button></form>
+        <form method="post" asp-page-handler="Token" class="inline"><button type="submit">Neuer Installationsbefehl</button></form>
+    </div>
+</section>
+
+<section class="card danger-zone">
+    <h2>Server entfernen</h2>
+    <p class="muted small">Entfernt den Server nur aus dem Hub. Der Agent auf dem Server lehnt danach alle Anfragen ab, bis er neu angebunden wird;
+        entfernen dort mit <code>systemctl disable --now hostcontrol-agent</code>.</p>
+    <form method="post" asp-page-handler="Delete" class="row">
+        <input name="confirm" placeholder="@s.Name zur Bestätigung" required />
+        <button type="submit" class="danger">Entfernen</button>
+    </form>
+</section>
+@section Scripts {
+    <script src="~/js/app.js" asp-append-version="true"></script>
+}

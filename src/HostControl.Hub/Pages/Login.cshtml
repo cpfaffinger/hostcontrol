@@ -1,0 +1,16 @@
+@page
+@model LoginModel
+@{
+    ViewData["Title"] = "Anmelden";
+}
+<section class="auth card">
+    <h1>Anmelden</h1>
+    <p class="muted">Mit dem Passkey auf diesem Gerät oder einem Sicherheitsschlüssel.</p>
+    @Html.AntiForgeryToken()
+    <button type="button" class="primary wide" id="passkey-login" data-return="@Model.ReturnUrl">Mit Passkey anmelden</button>
+    <p class="status" id="passkey-status" role="status"></p>
+    <p class="muted small">Neu hier oder neues Gerät? <a href="/Enroll">Einmal-Code einlösen</a></p>
+</section>
+@section Scripts {
+    <script src="~/js/passkey.js" asp-append-version="true"></script>
+}

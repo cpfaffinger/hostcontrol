@@ -1,0 +1,83 @@
+using System.Diagnostics;
+using System.Text;
+
+namespace HostControl.Agent;
+
+public sealed record ProcResult(int ExitCode, string Output, bool TimedOut)
+{
+    public bool Ok => ExitCode == 0 && !TimedOut;
+}
+
+public interface IProcessRunner
+{
+    /// <summary>Runs a program with a fixed argument list (never through a shell). stdout and stderr are merged.</summary>
+    Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
+        Action<string>? onLine = null, CancellationToken ct = default);
+}
+
+public sealed class ProcessRunner : IProcessRunner
+{
+    private const int MaxOutputChars = 2 * 1024 * 1024;
+
+    public async Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
+        Action<string>? onLine = null, CancellationToken ct = default)
+    {
+        var psi = new ProcessStartInfo(file)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = true,
+            UseShellExecute = false,
+            WorkingDirectory = workDir ?? "/",
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        psi.Environment["LC_ALL"] = "C";
+        psi.Environment["NO_COLOR"] = "1";
+
+        var output = new StringBuilder();
+        var gate = new object();
+        void Append(string? line)
+        {
+            if (line is null) return;
+            lock (gate)
+            {
+                output.Append(line).Append('\n');
+                if (output.Length > MaxOutputChars) output.Remove(0, output.Length - MaxOutputChars);
+            }
+            onLine?.Invoke(line);
+        }
+
+        using var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        proc.OutputDataReceived += (_, e) => Append(e.Data);
+        proc.ErrorDataReceived += (_, e) => Append(e.Data);
+        try
+        {
+            proc.Start();
+        }
+        catch (Exception ex)
+        {
+            return new ProcResult(127, $"cannot start {file}: {ex.Message}\n", false);
+        }
+        proc.StandardInput.Close();
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        var timedOut = false;
+        try
+        {
+            await proc.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            timedOut = !ct.IsCancellationRequested;
+            try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            Append(timedOut ? $"[hostcontrol] stopped after {timeout.TotalSeconds:0} s" : "[hostcontrol] cancelled");
+        }
+        proc.WaitForExit(); // flush the async readers
+        string text;
+        lock (gate) text = output.ToString();
+        return new ProcResult(timedOut ? 124 : proc.ExitCode, text, timedOut);
+    }
+}

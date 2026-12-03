@@ -1,0 +1,50 @@
+@page
+@model HostControl.Hub.Pages.Servers.IndexModel
+@{
+    ViewData["Title"] = "Server";
+}
+<h1>Server</h1>
+<section class="card">
+    @if (Model.Servers.Count == 0)
+    {
+        <p class="muted">Noch kein Server angebunden.</p>
+    }
+    else
+    {
+        <table class="table">
+            <thead><tr><th>Name</th><th>Agent-URL</th><th>Status</th><th>Agent</th><th>Zuletzt erreicht</th></tr></thead>
+            <tbody>
+            @foreach (var s in Model.Servers)
+            {
+                <tr>
+                    <td><a href="/Servers/@s.Id">@s.Name</a></td>
+                    <td><code>@s.AgentUrl</code></td>
+                    <td>
+                        @if (!s.IsEnrolled) { <span class="badge warn">wartet auf Onboarding</span> }
+                        else if (s.LastError is not null) { <span class="badge bad" title="@s.LastError">Fehler</span> }
+                        else { <span class="badge ok">verbunden</span> }
+                    </td>
+                    <td>@(s.AgentVersion ?? "–") @(s.Arch is null ? "" : "· " + s.Arch)</td>
+                    <td>@Display.Ago(s.LastSeenAt)</td>
+                </tr>
+            }
+            </tbody>
+        </table>
+    }
+</section>
+<section class="card">
+    <h2>Server hinzufügen</h2>
+    <form method="post" class="grid-form">
+        <label for="name">Name</label>
+        <input id="name" name="name" required maxlength="63" pattern="[a-z0-9][a-z0-9-]{0,62}" placeholder="z. B. web1" data-template="@Model.AgentUrlTemplate" />
+        <label for="agentUrl">Agent-URL</label>
+        <input id="agentUrl" name="agentUrl" required maxlength="255" placeholder="https://web1-agent.example.com" />
+        <span></span>
+        <button type="submit" class="primary">Anlegen und Installationsbefehl erzeugen</button>
+    </form>
+    <p class="muted small">Die Agent-URL ist die Adresse, unter der der Hub den Agent erreicht (Reverse Proxy auf dem Server, z. B. hinter Cloudflare).
+        Der DNS-Eintrag muss existieren, bevor der Agent installiert wird.</p>
+</section>
+@section Scripts {
+    <script src="~/js/app.js" asp-append-version="true"></script>
+}

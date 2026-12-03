@@ -1,0 +1,10 @@
+@page
+@model ErrorModel
+@{
+    ViewData["Title"] = "Fehler";
+}
+<section class="card">
+    <h1>Da ist etwas schiefgegangen</h1>
+    <p class="muted">Anfrage <code>@Model.RequestId</code>. Details stehen im Log des Hubs.</p>
+    <p><a href="/">Zur Übersicht</a></p>
+</section>

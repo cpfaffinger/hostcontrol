@@ -1,0 +1,27 @@
+@page
+@model AuditModel
+@{
+    ViewData["Title"] = "Protokoll";
+}
+<h1>Protokoll</h1>
+<section class="card">
+    <table class="table audit">
+        <thead><tr><th>Zeit</th><th>Benutzer</th><th>Aktion</th><th>Server</th><th>Unit</th><th>Ergebnis</th><th>Details</th><th>IP</th></tr></thead>
+        <tbody>
+        @foreach (var e in Model.Entries)
+        {
+            <tr>
+                <td class="nowrap">@Display.Time(e.At)</td>
+                <td>@e.User</td>
+                <td><code>@e.Action</code></td>
+                <td>@e.Server</td>
+                <td>@e.Unit</td>
+                <td>@if (e.Success) { <span class="badge ok">ok</span> } else { <span class="badge bad">Fehler</span> }</td>
+                <td class="muted small">@e.Detail</td>
+                <td class="muted small">@e.Ip</td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    <p class="muted small">Die letzten 500 Einträge.</p>
+</section>
