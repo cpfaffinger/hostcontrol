@@ -38,7 +38,10 @@ host: reverse proxy ──> hostcontrol-agent (systemd, 127.0.0.1:33041)
   server id) and every response is signed by the agent with a key the hub pins at enrollment. This holds even when TLS
   is terminated by a proxy such as Cloudflare. Requests older than 60 s or with a reused nonce are rejected.
 - The agent enforces its own rules: units are only those found on disk; for stages with profile `prd` backups cannot be
-  deleted, and stop/restart/restore need the unit name as confirmation.
+  deleted, and stop/restart/restore need the unit name as confirmation. A stage counts as `dev` only when its `.env`
+  says so (`DOCKERWEB_PROFILE=dev`, or `STAGE=DEV` without a profile); everything else is `prd`, like in dockerweb.
+- Start, stop and restart go through the unit's systemd service. Where systemd and the containers disagree (containers
+  stopped or started by hand), the agent runs the service's `docker compose up -d` / `down` itself.
 - Long actions run as jobs (the hub polls them), so proxies with short timeouts are no problem.
 
 Units the agent finds:

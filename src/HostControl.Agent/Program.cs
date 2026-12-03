@@ -31,12 +31,14 @@ static async Task<int> Serve(string[] args)
 {
     var dir = AgentConfig.DefaultDir;
     var config = AgentConfig.Load(dir);
-    if (config is null || string.IsNullOrEmpty(config.ServerId) || config.HubPublicKeysPem.Count == 0)
+    // Never make up a key here: the hub only trusts the one it pinned at enrollment.
+    var key = AgentConfig.LoadKey(dir);
+    if (config is null || key is null || string.IsNullOrEmpty(config.ServerId) || config.HubPublicKeysPem.Count == 0)
     {
-        Console.Error.WriteLine($"not enrolled: {AgentConfig.ConfigPath(dir)} is missing or incomplete - run 'hostcontrol-agent enroll' first");
+        Console.Error.WriteLine($"not enrolled: {AgentConfig.ConfigPath(dir)} or {AgentConfig.KeyPath(dir)} is missing or incomplete - run 'hostcontrol-agent enroll' first");
         return 1;
     }
-    var state = new AgentState(config, AgentConfig.LoadOrCreateKey(dir));
+    var state = new AgentState(config, key);
 
     var app = AgentHost.Build(state, new ProcessRunner(), args);
     app.Logger.LogInformation("hostcontrol-agent {Version} for server {Name} ({Id}) listening on {Listen}",
@@ -58,6 +60,8 @@ namespace HostControl.Agent
                 o.SingleLine = true;
                 o.TimestampFormat = null; // journald adds the time
             });
+            // Not five journal lines per request; rejected requests and failures are logged by the agent itself.
+            builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
             builder.WebHost.ConfigureKestrel(k =>
             {
                 k.Limits.MaxRequestBodySize = 1024 * 1024;
@@ -137,11 +141,13 @@ namespace HostControl.Agent
                 return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
             });
 
-            v1.MapDelete("/units/{kind}/{name}/backups/{slot:int}", async (string kind, string name, int slot, HttpRequest req, HostInventory inv) =>
+            v1.MapDelete("/units/{kind}/{name}/backups/{slot:int}", async (string kind, string name, int slot, HttpRequest req, HostInventory inv, JobManager jobs) =>
             {
                 if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
                 if (slot is < 0 or > 9) return Error("backup slot must be 0-9", StatusCodes.Status400BadRequest);
                 if (await Refused(unit, "backup-delete", req) is { } refused) return refused;
+                // A save or restore of this stage may be reading or writing exactly these files.
+                if (jobs.IsBusy(unit)) return Busy();
                 return Results.Json(new ErrorResult(UnitOperations.BackupDelete(unit, slot)), ProtocolJson.Default.ErrorResult);
             });
 
@@ -156,7 +162,8 @@ namespace HostControl.Agent
                 return Error($"'{action}' is not allowed for {unit.Key}" + (unit.IsProduction ? " (production)" : ""), StatusCodes.Status403Forbidden);
             if (!Policy.NeedsConfirmation(unit, action)) return null;
             ActionRequest? body = null;
-            if (req.ContentLength > 0)
+            // The signature middleware has buffered the body; Content-Length is missing when a proxy re-chunks the request.
+            if (req.Body is MemoryStream { Length: > 0 } || req.ContentLength > 0)
             {
                 try { body = await req.ReadFromJsonAsync(ProtocolJson.Default.ActionRequest); }
                 catch (System.Text.Json.JsonException) { return Error("invalid request body", StatusCodes.Status400BadRequest); }

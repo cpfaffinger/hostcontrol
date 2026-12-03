@@ -117,6 +117,14 @@ if [ "$NGINX" = 1 ] && [ "$scheme" = https ] && command -v nginx >/dev/null; the
     allow="    0.0.0.0/0 1;"$'\n'"    ::/0 1;"$'\n'
   fi
 
+  # "http2 on;" exists since nginx 1.25.1; older ones (e.g. Debian 12) want it on the listen line.
+  nginx_version="$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9][0-9.]*\).*#\1#p')"
+  if [ -n "$nginx_version" ] && [ "$(printf '%s\n' 1.25.1 "$nginx_version" | sort -V | head -n1)" = 1.25.1 ]; then
+    listen_http2="" http2_line="    http2 on;"
+  else
+    listen_http2=" http2" http2_line=""
+  fi
+
   say "writing nginx vhost for $host"
   backup=""
   [ -f "$VHOST" ] && { backup="$tmp/vhost.old"; cp "$VHOST" "$backup"; }
@@ -127,9 +135,9 @@ geo \$realip_remote_addr \$hostcontrol_agent_allowed {
 $allow}
 
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;
+    listen 443 ssl$listen_http2;
+    listen [::]:443 ssl$listen_http2;
+$http2_line
     server_name $host;
 
     ssl_certificate $TLS_CERT;

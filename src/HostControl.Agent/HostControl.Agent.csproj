@@ -7,6 +7,9 @@
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <DebugType>none</DebugType>
     <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
+    <!-- A small agent next to the workloads: the web SDK's server GC keeps one heap per core and well over 100 MB. -->
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
 
   <!-- Published per runtime (linux-x64, linux-arm64) as one self-contained file; no .NET needed on the host. -->

@@ -5,8 +5,8 @@ using HostControl.Protocol;
 namespace HostControl.Agent;
 
 /// <summary>
-/// <c>hostcontrol-agent enroll --hub URL --token TOKEN</c>: creates the agent key (if missing), registers the
-/// host with the hub once, and stores the hub's public keys plus the server identity in agent.json.
+/// <c>hostcontrol-agent enroll --hub URL --token TOKEN</c>: creates a new agent key, registers the host with
+/// the hub once, and stores the key, the hub's public keys and the server identity in the config directory.
 /// Prints KEY=VALUE lines that the install script reads.
 /// </summary>
 public static class Enroll
@@ -38,7 +38,9 @@ public static class Enroll
             return 2;
         }
 
-        using var key = AgentConfig.LoadOrCreateKey(dir);
+        // Every enrollment gets a new key. It only replaces the stored one after the hub has accepted it,
+        // so a refused token leaves a working agent untouched.
+        using var key = Signing.CreateKey();
         var request = new EnrollRequest(token, System.Net.Dns.GetHostName(), RuntimeInformation.OSDescription,
             RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(), ProtocolInfo.ProductVersion, Signing.ExportPublicPem(key));
 
@@ -74,6 +76,7 @@ public static class Enroll
         config.AgentUrl = answer.AgentUrl;
         config.Listen = $"127.0.0.1:{answer.ListenPort}";
         config.HubPublicKeysPem = answer.HubPublicKeysPem.ToList();
+        AgentConfig.SaveKey(dir, key);
         config.Save(dir);
 
         Console.WriteLine($"SERVER_NAME={answer.Name}");

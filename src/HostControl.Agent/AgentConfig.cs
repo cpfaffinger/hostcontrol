@@ -29,29 +29,30 @@ public sealed class AgentConfig
         return JsonSerializer.Deserialize(File.ReadAllText(path), AgentJson.Default.AgentConfig);
     }
 
-    public void Save(string dir)
-    {
-        Directory.CreateDirectory(dir);
-        var path = ConfigPath(dir);
-        File.WriteAllText(path, JsonSerializer.Serialize(this, AgentJson.Default.AgentConfig));
-        TrySetOwnerOnly(path);
-    }
+    public void Save(string dir) => WriteOwnerOnly(ConfigPath(dir), JsonSerializer.Serialize(this, AgentJson.Default.AgentConfig));
 
-    /// <summary>Loads the agent key, or creates one (owner-only file) when missing.</summary>
-    public static ECDsa LoadOrCreateKey(string dir)
+    /// <summary>Loads the agent key written by the enrollment, or null when there is none.</summary>
+    public static ECDsa? LoadKey(string dir)
     {
         var path = KeyPath(dir);
-        if (File.Exists(path)) return Signing.ImportPem(File.ReadAllText(path));
-        Directory.CreateDirectory(dir);
-        var key = Signing.CreateKey();
-        File.WriteAllText(path, Signing.ExportPrivatePem(key));
-        TrySetOwnerOnly(path);
-        return key;
+        return File.Exists(path) ? Signing.ImportPem(File.ReadAllText(path)) : null;
     }
 
-    public static void TrySetOwnerOnly(string path)
+    public static void SaveKey(string dir, ECDsa key) => WriteOwnerOnly(KeyPath(dir), Signing.ExportPrivatePem(key));
+
+    /// <summary>
+    /// Writes the file so that it is never readable by others (not even for a moment) and replaces the old
+    /// one in a single step, so a crash cannot leave half a key or half a config behind.
+    /// </summary>
+    private static void WriteOwnerOnly(string path, string content)
     {
-        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temp = path + ".new";
+        File.Delete(temp);
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        using (var writer = new StreamWriter(temp, new System.Text.UTF8Encoding(false), options)) writer.Write(content);
+        File.Move(temp, path, overwrite: true);
     }
 
     public (System.Net.IPAddress Address, int Port) ParseListen()

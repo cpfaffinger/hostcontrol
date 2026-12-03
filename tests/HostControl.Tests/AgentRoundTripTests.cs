@@ -6,6 +6,7 @@ using HostControl.Hub.Data;
 using HostControl.Hub.Services;
 using HostControl.Protocol;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HostControl.Tests;
@@ -95,21 +96,116 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         Assert.Contains(r.Value.Backups, b => b.Slot == 3 && b.HasDatabase);
     }
 
-    [Fact]
-    public async Task Start_runs_as_job()
+    private async Task<JobInfo> RunJobAsync(string path)
     {
         var client = Client();
-        var r = await client.SendAsync(_server, HttpMethod.Post, "v1/units/dockerweb/stage01/restart", new ActionRequest(null), ProtocolJson.Default.JobInfo, default);
+        var r = await client.SendAsync(_server, HttpMethod.Post, path, new ActionRequest(null), ProtocolJson.Default.JobInfo, default);
         Assert.True(r.Ok, r.Error);
         JobInfo job = r.Value!;
-        for (var i = 0; i < 50 && job.State == JobStates.Running; i++)
+        for (var i = 0; i < 100 && job.State == JobStates.Running; i++)
         {
             await Task.Delay(50);
             job = (await client.GetAsync(_server, $"v1/jobs/{job.Id}", ProtocolJson.Default.JobInfo, default)).Value!;
         }
         Assert.Equal(JobStates.Succeeded, job.State);
+        return job;
+    }
+
+    private string[] Actions()
+    {
+        lock (_runner.Calls)
+            return _runner.Calls.Where(c => c.StartsWith("docker compose", StringComparison.Ordinal)
+                                            || c.StartsWith("systemctl", StringComparison.Ordinal)
+                                            && !c.StartsWith("systemctl show", StringComparison.Ordinal)
+                                            && !c.StartsWith("systemctl is-active", StringComparison.Ordinal)).ToArray();
+    }
+
+    [Fact]
+    public async Task Restart_runs_as_job_through_systemd()
+    {
+        var job = await RunJobAsync("v1/units/dockerweb/stage01/restart");
         Assert.Contains("systemctl restart dockerweb@stage01", job.Output);
-        Assert.Contains(_runner.Calls, c => c == "systemctl restart dockerweb@stage01.service");
+        Assert.Equal(["systemctl restart dockerweb@stage01.service"], Actions());
+    }
+
+    [Fact]
+    public async Task Start_of_an_active_unit_brings_the_containers_up_itself()
+    {
+        // systemd would do nothing: the oneshot unit is still "active" although the containers are gone.
+        var job = await RunJobAsync("v1/units/dockerweb/stage01/start");
+        Assert.Contains("docker compose up -d", job.Output);
+        Assert.Equal(["docker compose up -d --remove-orphans @stage01"], Actions());
+    }
+
+    [Fact]
+    public async Task Stop_of_an_inactive_unit_removes_containers_started_by_hand()
+    {
+        _runner.Inactive.Add("dockerweb@stage01.service");
+        await RunJobAsync("v1/units/dockerweb/stage01/stop");
+        Assert.Equal(["docker compose down @stage01"], Actions());
+    }
+
+    [Fact]
+    public async Task Start_and_stop_use_systemd_when_it_agrees_with_the_request()
+    {
+        await RunJobAsync("v1/units/dockerweb/stage01/stop");
+        _runner.Inactive.Add("dockerweb@stage01.service");
+        await RunJobAsync("v1/units/dockerweb/stage01/start");
+        Assert.Equal(["systemctl stop dockerweb@stage01.service", "systemctl start dockerweb@stage01.service"], Actions());
+    }
+
+    [Fact]
+    public async Task Restart_of_an_inactive_unit_takes_running_containers_down_first()
+    {
+        _runner.Inactive.Add("docker-compose@wiki.service");
+        await RunJobAsync("v1/units/compose/wiki/restart");
+        Assert.Equal(["docker compose down @wiki", "systemctl restart docker-compose@wiki.service"], Actions());
+    }
+
+    [Fact]
+    public async Task Failure_inside_the_agent_arrives_signed_with_its_message()
+    {
+        _runner.DockerBroken = true;
+        var r = await Client().GetAsync(_server, "v1/units", ProtocolJson.Default.ListUnitSummary, default);
+        Assert.False(r.Ok);
+        Assert.Equal(500, r.Status);
+        Assert.Contains("docker ps failed", r.Error);
+        Assert.Contains("Cannot connect to the Docker daemon", r.Error);
+    }
+
+    [Fact]
+    public async Task Stage_without_a_profile_gets_the_production_rules()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(_root, "stages", "legacy")).FullName;
+        File.WriteAllText(Path.Combine(dir, "docker-compose.yml"), "services: {}");
+        File.WriteAllText(Path.Combine(dir, ".env"), "STAGENAME=legacy\n");
+        var client = Client();
+        var detail = await client.GetAsync(_server, "v1/units/dockerweb/legacy", ProtocolJson.Default.UnitDetail, default);
+        Assert.True(detail.Ok, detail.Error);
+        Assert.Equal("prd", detail.Value!.Summary.Profile);
+        Assert.DoesNotContain("backup-delete", detail.Value.AllowedActions);
+        var stop = await client.SendAsync(_server, HttpMethod.Post, "v1/units/dockerweb/legacy/stop", new ActionRequest(null), ProtocolJson.Default.JobInfo, default);
+        Assert.Equal(428, stop.Status);
+    }
+
+    [Fact]
+    public async Task Backup_cannot_be_deleted_while_a_job_of_the_stage_runs()
+    {
+        var jobs = _agent!.Services.GetRequiredService<JobManager>();
+        var inventory = _agent.Services.GetRequiredService<HostInventory>();
+        var release = new TaskCompletionSource<int>();
+        Assert.NotNull(jobs.Start(inventory.Find("dockerweb", "stage01")!, "backup-save 3", (_, _) => release.Task));
+
+        var client = Client();
+        var busy = await client.SendAsync(_server, HttpMethod.Delete, "v1/units/dockerweb/stage01/backups/3", null, ProtocolJson.Default.ErrorResult, default);
+        Assert.Equal(409, busy.Status);
+        Assert.True(File.Exists(Path.Combine(_root, "stages", "stage01", "backups", "backup3.sql")));
+
+        release.SetResult(0);
+        for (var i = 0; i < 100 && jobs.IsBusy(inventory.Find("dockerweb", "stage01")!); i++) await Task.Delay(20);
+        var done = await client.SendAsync(_server, HttpMethod.Delete, "v1/units/dockerweb/stage01/backups/3", null, ProtocolJson.Default.ErrorResult, default);
+        Assert.True(done.Ok, done.Error);
+        Assert.False(File.Exists(Path.Combine(_root, "stages", "stage01", "backups", "backup3.sql")));
     }
 
     [Fact]
@@ -181,22 +277,34 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         public string StageDir { get; set; } = "";
         public List<string> Calls { get; } = [];
 
+        /// <summary>Units systemd reports as not active (default: all active).</summary>
+        public HashSet<string> Inactive { get; } = [];
+
+        public bool DockerBroken { get; set; }
+
         public Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
             Action<string>? onLine = null, CancellationToken ct = default)
         {
             var line = file + " " + string.Join(' ', args);
+            if (workDir is not null && file == "docker" && args[0] == "compose") line += " @" + Path.GetFileName(workDir);
             lock (Calls) Calls.Add(line);
+            if (DockerBroken && file == "docker")
+                return Task.FromResult(new ProcResult(1, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.\n", false));
+
+            // The stage directory goes through the JSON encoder: on Windows it contains backslashes.
+            var stageDir = System.Text.Json.JsonSerializer.Serialize(StageDir);
             var output = line switch
             {
                 "docker ps -aq --no-trunc" => "c1\nc2\n",
-                "docker inspect c1 c2" => """
-                    [{"Name":"/web_stage01","State":{"Status":"running","StartedAt":"2026-12-01T10:00:00Z","Health":{"Status":"healthy"}},
-                      "Config":{"Image":"dockerweb:php85","Labels":{"com.docker.compose.project.working_dir":"STAGE_DIR"}}},
-                     {"Name":"/web_shop","State":{"Status":"running","StartedAt":"2026-12-01T10:00:00Z"},"Config":{"Image":"dockerweb:php85","Labels":{}}}]
-                    """.Replace("STAGE_DIR", StageDir),
+                _ when line == $"docker inspect --format {HostInventory.InspectFormat} c1 c2" =>
+                    $$"""
+                    {"Name":"/web_stage01","State":"running","Health":"healthy","Image":"dockerweb:php85","StartedAt":"2026-12-01T10:00:00Z","WorkingDir":{{stageDir}}}
+                    {"Name":"/web_shop","State":"running","Health":null,"Image":"dockerweb:php85","StartedAt":"2026-12-01T10:00:00Z","WorkingDir":""}
+                    """,
                 _ when line.StartsWith("systemctl show", StringComparison.Ordinal) => string.Join("\n\n",
                     args.Where(a => a.EndsWith(".service", StringComparison.Ordinal))
-                        .Select(u => $"Id={u}\nActiveState=active\nUnitFileState=enabled")) + "\n",
+                        .Select(u => $"Id={u}\nActiveState={(Inactive.Contains(u) ? "inactive" : "active")}\nUnitFileState=enabled")) + "\n",
+                _ when line.StartsWith("systemctl is-active", StringComparison.Ordinal) => Inactive.Contains(args[^1]) ? "inactive\n" : "active\n",
                 _ => "",
             };
             if (onLine is not null)

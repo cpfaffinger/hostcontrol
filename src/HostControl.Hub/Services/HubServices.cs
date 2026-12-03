@@ -25,6 +25,25 @@ public sealed class AuditService(HubDbContext db, IHttpContextAccessor http)
     }
 }
 
+/// <summary>
+/// Remembers which finished agent jobs already have their audit entry. Every browser that watches a job polls
+/// it, so this must be shared by all of them (it used to be a per-browser cookie value that also grew forever).
+/// </summary>
+public sealed class JobAuditTracker
+{
+    private const int Limit = 2000;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _audited = new();
+
+    /// <summary>True for the first caller that reports this job as finished.</summary>
+    public bool TryMarkAudited(Guid serverId, string jobId)
+    {
+        if (_audited.Count >= Limit)
+            foreach (var old in _audited.OrderBy(e => e.Value).Take(Limit / 2).ToList())
+                _audited.TryRemove(old.Key, out _);
+        return _audited.TryAdd($"{serverId:n}/{jobId}", DateTimeOffset.UtcNow);
+    }
+}
+
 public sealed class InviteService(HubDbContext db, UserManager<HubUser> users, IOptions<HubOptions> options)
 {
     public sealed record Created(HubUser User, string Code, DateTimeOffset ExpiresAt);
