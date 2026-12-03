@@ -48,21 +48,71 @@ public sealed class AgentParsingTests
     }
 
     [Fact]
-    public void Docker_inspect_output_is_parsed()
+    public void Docker_inspect_lines_are_parsed_and_stderr_is_skipped()
     {
-        var list = HostInventory.ParseInspect("""
-            [{"Name":"/web_stage01","State":{"Status":"running","StartedAt":"2026-12-01T10:00:00.123Z","Health":{"Status":"healthy"}},
-              "Config":{"Image":"ghcr.io/x/dockerweb:php85","Labels":{"com.docker.compose.project.working_dir":"/home/dockerweb/stage01"}}},
-             {"Name":"/other","State":{"Status":"exited","StartedAt":"0001-01-01T00:00:00Z"},"Config":{"Image":"busybox","Labels":null}}]
+        // As printed by docker inspect --format InspectFormat; a container removed in between adds an error line.
+        var list = HostInventory.ParseContainers("""
+            {"Name":"/web_stage01","State":"running","Health":"healthy","Image":"ghcr.io/x/dockerweb:php85","StartedAt":"2026-12-01T10:00:00.123456789Z","WorkingDir":"/home/dockerweb/stage01"}
+            error: no such object: 0123abcd
+            {"Name":"/other","State":"exited","Health":null,"Image":"busybox","StartedAt":"0001-01-01T00:00:00Z","WorkingDir":""}
+            {"Name":"/cut off
             """);
         Assert.Equal(2, list.Count);
         Assert.Equal("web_stage01", list[0].Name);
+        Assert.Equal("running", list[0].State);
         Assert.Equal("healthy", list[0].Health);
         Assert.Equal("/home/dockerweb/stage01", list[0].WorkingDir);
-        Assert.NotNull(list[0].StartedAt);
+        Assert.Equal(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds(), list[0].StartedAt!.Value.ToUnixTimeSeconds());
         Assert.Null(list[1].Health);
         Assert.Null(list[1].StartedAt);
         Assert.Null(list[1].WorkingDir);
+    }
+
+    [Theory]
+    [InlineData("dev", "DEV", "dev")]
+    [InlineData("dev", null, "dev")]
+    [InlineData(null, "DEV", "dev")]
+    [InlineData("prd", "DEV", "prd")]
+    [InlineData("dev", "PRD", "prd")]
+    [InlineData(null, "PRD", "prd")]
+    [InlineData("", "", "prd")]
+    [InlineData(null, null, "prd")] // dockerweb's own default without DOCKERWEB_PROFILE is prd
+    [InlineData("staging", null, "prd")]
+    public void Stage_is_dev_only_when_it_says_so(string? profile, string? stage, string expected)
+    {
+        var env = new Dictionary<string, string>();
+        if (profile is not null) env["DOCKERWEB_PROFILE"] = profile;
+        if (stage is not null) env["STAGE"] = stage;
+        Assert.Equal(expected, HostInventory.Profile(env));
+    }
+
+    [Fact]
+    public void Agent_key_and_config_are_stored_owner_only_and_replaced_whole()
+    {
+        var dir = Directory.CreateTempSubdirectory("hc-agent").FullName;
+        try
+        {
+            Assert.Null(AgentConfig.LoadKey(dir));
+            using var first = Signing.CreateKey();
+            using var second = Signing.CreateKey();
+            AgentConfig.SaveKey(dir, first);
+            AgentConfig.SaveKey(dir, second);
+            new AgentConfig { ServerId = "id", Name = "web1" }.Save(dir);
+
+            using var loaded = AgentConfig.LoadKey(dir);
+            Assert.Equal(Signing.KeyId(second), Signing.KeyId(loaded!));
+            Assert.Equal("web1", AgentConfig.Load(dir)!.Name);
+            Assert.Equal(["agent.json", "agent.key"], Directory.GetFiles(dir).Select(Path.GetFileName).Order());
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(AgentConfig.KeyPath(dir)));
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(AgentConfig.ConfigPath(dir)));
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Theory]

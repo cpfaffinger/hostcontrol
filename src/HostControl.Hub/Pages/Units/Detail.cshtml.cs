@@ -6,7 +6,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace HostControl.Hub.Pages.Units;
 
-public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit) : PageModel
+public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited) : PageModel
 {
     [BindProperty(SupportsGet = true)] public Guid ServerId { get; set; }
     [BindProperty(SupportsGet = true)] public string Kind { get; set; } = "";
@@ -50,9 +50,8 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         var r = await agents.GetAsync(Server!, $"v1/jobs/{id}", ProtocolJson.Default.JobInfo, HttpContext.RequestAborted);
         if (!r.Ok) return new JsonResult(new { error = r.Error }) { StatusCode = r.Status is 404 ? 404 : 502 };
         var job = r.Value!;
-        if (job.State != JobStates.Running && TempData.Peek($"job-audited-{id}") is null)
+        if (job.State != JobStates.Running && audited.TryMarkAudited(ServerId, id))
         {
-            TempData[$"job-audited-{id}"] = "1";
             await audit.WriteAsync($"{job.Action}-done", job.State == JobStates.Succeeded, server: Server!.Name, unit: UnitLabel,
                 detail: $"exit {job.ExitCode}");
         }

@@ -129,18 +129,33 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
     private static bool PathEquals(string? a, string b) =>
         a is not null && string.Equals(a.TrimEnd('/'), b.TrimEnd('/'), StringComparison.Ordinal);
 
-    private static string? Profile(IReadOnlyDictionary<string, string> env)
+    /// <summary>
+    /// "dev" only when the stage says so itself. dockerweb treats a stage without DOCKERWEB_PROFILE as prd and
+    /// one without STAGE=DEV as not wipeable, so anything unclear gets the production rules here as well.
+    /// </summary>
+    public static string Profile(IReadOnlyDictionary<string, string> env)
     {
-        var raw = env.GetValueOrDefault("DOCKERWEB_PROFILE");
-        if (string.IsNullOrWhiteSpace(raw)) raw = env.GetValueOrDefault("STAGE");
-        return raw?.Trim().ToLowerInvariant() switch
-        {
-            "prd" or "prod" or "production" or "live" => "prd",
-            _ => "dev",
-        };
+        var profile = Normalize(env.GetValueOrDefault("DOCKERWEB_PROFILE"));
+        var stage = Normalize(env.GetValueOrDefault("STAGE"));
+        if (IsProductionWord(profile) || IsProductionWord(stage)) return "prd";
+        var decisive = profile.Length > 0 ? profile : stage;
+        return decisive is "dev" or "development" ? "dev" : "prd";
+
+        static string Normalize(string? value) => value?.Trim().ToLowerInvariant() ?? "";
+        static bool IsProductionWord(string value) => value is "prd" or "prod" or "production" or "live";
     }
 
     public sealed record DockerContainer(string Name, string State, string? Health, string Image, DateTimeOffset? StartedAt, string? WorkingDir);
+
+    /// <summary>
+    /// One small JSON object per container and line. The full inspect document is about 14 KB per container
+    /// (health check log, mounts, network), which no longer fits the output limit on a host with many containers.
+    /// </summary>
+    internal const string InspectFormat =
+        "{\"Name\":{{json .Name}},\"State\":{{json .State.Status}}," +
+        "\"Health\":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}," +
+        "\"Image\":{{json .Config.Image}},\"StartedAt\":{{json .State.StartedAt}}," +
+        "\"WorkingDir\":{{json (index .Config.Labels \"com.docker.compose.project.working_dir\")}}}";
 
     public async Task<IReadOnlyList<DockerContainer>> ContainersAsync(CancellationToken ct)
     {
@@ -148,33 +163,41 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         if (!ids.Ok) throw new InvalidOperationException("docker ps failed: " + ids.Output.Trim());
         var idList = ids.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (idList.Length == 0) return [];
-        var inspect = await runner.RunAsync("docker", ["inspect", .. idList], QueryTimeout, ct: ct);
+        var inspect = await runner.RunAsync("docker", ["inspect", "--format", InspectFormat, .. idList], QueryTimeout, ct: ct);
         // A container removed between ps and inspect makes inspect exit 1 but still print the others.
-        var json = inspect.Output;
-        var start = json.IndexOf('[');
-        if (start < 0) throw new InvalidOperationException("docker inspect failed: " + json.Trim());
-        return ParseInspect(json[start..(json.LastIndexOf(']') + 1)]);
+        var list = ParseContainers(inspect.Output);
+        if (list.Count == 0 && !inspect.Ok) throw new InvalidOperationException("docker inspect failed: " + inspect.Output.Trim());
+        return list;
     }
 
-    public static IReadOnlyList<DockerContainer> ParseInspect(string json)
+    /// <summary>Parses the lines written with <see cref="InspectFormat"/>; other lines (stderr) are skipped.</summary>
+    public static IReadOnlyList<DockerContainer> ParseContainers(string output)
     {
-        using var doc = JsonDocument.Parse(json);
         var list = new List<DockerContainer>();
-        foreach (var c in doc.RootElement.EnumerateArray())
+        foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            var name = c.GetProperty("Name").GetString()?.TrimStart('/') ?? "";
-            var st = c.GetProperty("State");
-            string? health = st.TryGetProperty("Health", out var h) && h.ValueKind == JsonValueKind.Object ? h.GetProperty("Status").GetString() : null;
-            DateTimeOffset? started = st.TryGetProperty("StartedAt", out var s) && DateTimeOffset.TryParse(s.GetString(), out var sa) && sa.Year > 2000 ? sa : null;
-            var cfg = c.GetProperty("Config");
-            string? wd = null;
-            if (cfg.TryGetProperty("Labels", out var labels) && labels.ValueKind == JsonValueKind.Object
-                && labels.TryGetProperty("com.docker.compose.project.working_dir", out var w))
-                wd = w.GetString();
-            list.Add(new DockerContainer(name, st.GetProperty("Status").GetString() ?? "unknown", health,
-                cfg.GetProperty("Image").GetString() ?? "", started, wd));
+            if (line[0] != '{') continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var c = doc.RootElement;
+                var name = Text(c, "Name")?.TrimStart('/');
+                if (string.IsNullOrEmpty(name)) continue;
+                DateTimeOffset? started = DateTimeOffset.TryParse(Text(c, "StartedAt"), System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal, out var sa) && sa.Year > 2000 ? sa : null;
+                var workingDir = Text(c, "WorkingDir");
+                list.Add(new DockerContainer(name, Text(c, "State") ?? "unknown", Text(c, "Health"), Text(c, "Image") ?? "",
+                    started, string.IsNullOrEmpty(workingDir) ? null : workingDir));
+            }
+            catch (JsonException)
+            {
+                // not one of our lines
+            }
         }
         return list;
+
+        static string? Text(JsonElement e, string property) =>
+            e.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     }
 
     public async Task<IReadOnlyDictionary<string, (string Active, string Enabled)>> SystemdAsync(IReadOnlyList<string> unitNames, CancellationToken ct)

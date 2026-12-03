@@ -44,13 +44,17 @@ public sealed class JobManager(ILogger<JobManager> log)
 
     public JobInfo? Get(string id) => _jobs.TryGetValue(id, out var job) ? job.ToInfo() : null;
 
+    /// <summary>True while a job for this unit is running.</summary>
+    public bool IsBusy(UnitDef unit) =>
+        _jobs.Values.Any(j => j.State == JobStates.Running && j.Kind == unit.Kind && j.Name == unit.Name);
+
     /// <summary>Starts a job, or returns null when another job for the same unit is still running.</summary>
     public JobInfo? Start(UnitDef unit, string action, Func<Action<string>, CancellationToken, Task<int>> work)
     {
         Purge();
         lock (_jobs)
         {
-            if (_jobs.Values.Any(j => j.State == JobStates.Running && j.Kind == unit.Kind && j.Name == unit.Name)) return null;
+            if (IsBusy(unit)) return null;
             var job = new Job { Id = Guid.NewGuid().ToString("n"), Kind = unit.Kind, Name = unit.Name, Action = action };
             _jobs[job.Id] = job;
             _ = Task.Run(async () =>
@@ -89,13 +93,47 @@ public sealed class UnitOperations(IProcessRunner runner, JobManager jobs)
     private static readonly TimeSpan ServiceTimeout = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan BackupTimeout = TimeSpan.FromMinutes(60);
 
+    /// <summary>
+    /// Start, stop or restart through the unit's systemd service. The services are oneshot units that stay
+    /// "active" after <c>docker compose up -d</c>, so systemd does nothing for a start on an active unit or a
+    /// stop on an inactive one - even when the containers were stopped or started by hand in between. In those
+    /// cases the same compose command the service would run is executed directly.
+    /// </summary>
     public JobInfo? Lifecycle(UnitDef unit, string verb) =>
         jobs.Start(unit, verb, async (append, ct) =>
         {
+            var service = unit.SystemdUnit + ".service";
+            var state = await runner.RunAsync("systemctl", ["is-active", service], TimeSpan.FromSeconds(20), ct: ct);
+            var active = state.Output.Trim() == "active";
+            // Not while systemd is busy with the unit ("activating", "deactivating"): then it queues the request itself.
+            var idle = state.Output.Trim() is "inactive" or "failed";
+
+            switch (verb)
+            {
+                case "start" when active:
+                    append($"[hostcontrol] {unit.SystemdUnit} is already active - bringing its containers up");
+                    return await Compose(unit, ["up", "-d", "--remove-orphans"], append, ct);
+                case "stop" when idle:
+                    append($"[hostcontrol] {unit.SystemdUnit} is not active - removing containers that run without it");
+                    return await Compose(unit, ["down"], append, ct);
+                case "restart" when idle:
+                    append($"[hostcontrol] {unit.SystemdUnit} is not active - removing containers that run without it first");
+                    var down = await Compose(unit, ["down"], append, ct);
+                    if (down != 0) return down;
+                    break;
+            }
+
             append($"$ systemctl {verb} {unit.SystemdUnit}");
-            var r = await runner.RunAsync("systemctl", [verb, unit.SystemdUnit + ".service"], ServiceTimeout, onLine: append, ct: ct);
+            var r = await runner.RunAsync("systemctl", [verb, service], ServiceTimeout, onLine: append, ct: ct);
             return r.ExitCode;
         });
+
+    private async Task<int> Compose(UnitDef unit, string[] args, Action<string> append, CancellationToken ct)
+    {
+        append($"$ docker compose {string.Join(' ', args)}  (in {unit.Path})");
+        var r = await runner.RunAsync("docker", ["compose", .. args], ServiceTimeout, workDir: unit.Path, onLine: append, ct: ct);
+        return r.ExitCode;
+    }
 
     public JobInfo? BackupSave(UnitDef unit, int slot) =>
         jobs.Start(unit, $"backup-save {slot}", (append, ct) => Dockerweb(unit, ["save", slot.ToString(System.Globalization.CultureInfo.InvariantCulture)], append, ct));

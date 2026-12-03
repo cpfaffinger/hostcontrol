@@ -97,6 +97,17 @@ public sealed class SignatureMiddleware(RequestDelegate next, AgentState state, 
         {
             await next(ctx);
         }
+        catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested)
+        {
+            // Without this the hub would get an unsigned, empty 500 from Kestrel and could only show "HTTP 500".
+            log.LogError(ex, "{Method} {Path} failed", ctx.Request.Method, ctx.Request.Path);
+            ctx.Response.Clear();
+            buffer.SetLength(0);
+            ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+            ctx.Response.ContentType = "application/json; charset=utf-8";
+            var message = ex.Message.Length > 500 ? ex.Message[..500] : ex.Message;
+            buffer.Write(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new ErrorResult(message), ProtocolJson.Default.ErrorResult));
+        }
         finally
         {
             ctx.Response.Body = original;

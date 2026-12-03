@@ -42,6 +42,10 @@ builder.Services.Configure<IdentityPasskeyOptions>(o =>
     o.ResidentKeyRequirement = "required";
 });
 
+// A user whose role was changed or who was deleted must lose the session with the next request, not after
+// Identity's default of 30 minutes (the role is part of the cookie).
+builder.Services.Configure<SecurityStampValidatorOptions>(o => o.ValidationInterval = TimeSpan.Zero);
+
 var secureCookies = hubOptions.PublicUri.Scheme == "https";
 builder.Services.ConfigureApplicationCookie(o =>
 {
@@ -88,6 +92,7 @@ builder.Services.AddSingleton<HubKeyService>();
 builder.Services.AddSingleton<IHubSigningKey>(sp => sp.GetRequiredService<HubKeyService>());
 builder.Services.AddScoped<AgentClient>();
 builder.Services.AddScoped<AuditService>();
+builder.Services.AddSingleton<JobAuditTracker>();
 builder.Services.AddScoped<InviteService>();
 builder.Services.AddScoped<ServerService>();
 builder.Services.AddScoped<DnsService>();
