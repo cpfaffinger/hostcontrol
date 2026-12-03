@@ -1,5 +1,6 @@
 # HostControl hub with its own PostgreSQL. Copy this file and .env.example (as .env) to the host,
-# e.g. /etc/docker/compose/hostcontrol, then: install -d -o 1654 -g 1654 data/hub && docker compose up -d
+# e.g. /etc/docker/compose/hostcontrol, then:
+#   install -d -m 700 -o 1654 -g 1654 data/hub && install -d -m 700 -o 70 -g 70 data/postgres && docker compose up -d
 # The hub listens on 127.0.0.1 only; put a TLS reverse proxy in front (see nginx/hub.conf.example).
 name: hostcontrol
 

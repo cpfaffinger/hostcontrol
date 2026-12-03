@@ -49,7 +49,8 @@ mkdir -p /etc/docker/compose/hostcontrol && cd /etc/docker/compose/hostcontrol
 curl -fsSLO https://raw.githubusercontent.com/cpfaffinger/hostcontrol/main/deploy/docker-compose.yml
 curl -fsSL https://raw.githubusercontent.com/cpfaffinger/hostcontrol/main/deploy/.env.example -o .env
 chmod 600 .env   # set HOSTCONTROL_PUBLIC_URL, POSTGRES_PASSWORD (openssl rand -hex 24), agent URL template
-install -d -o 1654 -g 1654 data/hub
+install -d -m 700 -o 1654 -g 1654 data/hub   # hub runs as uid 1654 (app)
+install -d -m 700 -o 70 -g 70 data/postgres   # postgres:alpine runs as uid 70
 docker compose up -d
 docker compose exec hub hostcontrol admin invite <your-name>   # prints a one-time code
 ```

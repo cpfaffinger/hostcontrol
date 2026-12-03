@@ -31,7 +31,7 @@ LABEL org.opencontainers.image.title="hostcontrol" \
 WORKDIR /app
 COPY --from=build /out/hub ./
 COPY --from=build /out/agent ./agent/
-COPY --chmod=644 install/agent.sh ./install/agent.sh
+COPY --chmod=755 install/agent.sh ./install/agent.sh
 COPY --chmod=755 docker/hostcontrol /usr/local/bin/hostcontrol
 ENV ASPNETCORE_HTTP_PORTS=8080 \
     Hub__DataPath=/data \
