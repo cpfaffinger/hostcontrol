@@ -20,7 +20,7 @@ services:
       Hub__AgentPort: ${HOSTCONTROL_AGENT_PORT:-33041}
       Hub__AgentTlsCert: ${HOSTCONTROL_AGENT_TLS_CERT:-}
       Hub__AgentTlsKey: ${HOSTCONTROL_AGENT_TLS_KEY:-}
-      ConnectionStrings__Default: Host=db;Database=hostcontrol;Username=hostcontrol;Password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      ConnectionStrings__Default: Host=db;Database=hostcontrol;Username=hostcontrol;Password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env};GSS Encryption Mode=Disable
       TZ: ${TZ:-Europe/Vienna}
     volumes:
       # Data Protection keys (encrypt the hub signing key and cookies) - back this up together with the database.
