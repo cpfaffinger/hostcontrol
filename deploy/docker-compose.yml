@@ -20,6 +20,9 @@ services:
       Hub__AgentPort: ${HOSTCONTROL_AGENT_PORT:-33041}
       Hub__AgentTlsCert: ${HOSTCONTROL_AGENT_TLS_CERT:-}
       Hub__AgentTlsKey: ${HOSTCONTROL_AGENT_TLS_KEY:-}
+      # The hub keeps the agents on its own build (after a hub update and at every interval); false: by hand only.
+      Hub__AgentAutoUpdate: ${HOSTCONTROL_AGENT_AUTO_UPDATE:-true}
+      Hub__AgentUpdateIntervalMinutes: ${HOSTCONTROL_AGENT_UPDATE_INTERVAL_MINUTES:-30}
       # Optional: create agent DNS records automatically (Cloudflare API token with DNS edit on that zone).
       Hub__Dns__CloudflareApiToken: ${HOSTCONTROL_DNS_CLOUDFLARE_TOKEN:-}
       Hub__Dns__ZoneId: ${HOSTCONTROL_DNS_ZONE_ID:-}

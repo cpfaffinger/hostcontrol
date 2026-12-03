@@ -7,10 +7,7 @@ namespace HostControl.Hub;
 /// <summary>Anonymous endpoints used by hosts: the install script, the agent binaries and the one-time enrollment.</summary>
 public static class InstallEndpoints
 {
-    private static readonly string[] Runtimes = ["linux-x64", "linux-arm64"];
-
     private static string InstallDir => Path.Combine(AppContext.BaseDirectory, "install");
-    private static string AgentDir => Path.Combine(AppContext.BaseDirectory, "agent");
 
     public static void Map(WebApplication app)
     {
@@ -20,21 +17,11 @@ public static class InstallEndpoints
             return File.Exists(path) ? Results.File(path, "text/x-shellscript; charset=utf-8") : Results.NotFound();
         });
 
-        app.MapGet("/install/agent/{rid}", (string rid) =>
-        {
-            if (!Runtimes.Contains(rid)) return Results.NotFound();
-            var path = Path.Combine(AgentDir, rid, "hostcontrol-agent");
-            return File.Exists(path) ? Results.File(path, "application/octet-stream", "hostcontrol-agent") : Results.NotFound();
-        });
+        app.MapGet("/install/agent/{rid}", (string rid, AgentBinaries binaries) =>
+            binaries.PathOf(rid) is { } path ? Results.File(path, "application/octet-stream", "hostcontrol-agent") : Results.NotFound());
 
-        app.MapGet("/install/agent/{rid}.sha256", async (string rid) =>
-        {
-            if (!Runtimes.Contains(rid)) return Results.NotFound();
-            var path = Path.Combine(AgentDir, rid, "hostcontrol-agent");
-            if (!File.Exists(path)) return Results.NotFound();
-            await using var stream = File.OpenRead(path);
-            return Results.Text(Convert.ToHexString(await SHA256.HashDataAsync(stream)).ToLowerInvariant() + "\n");
-        });
+        app.MapGet("/install/agent/{rid}.sha256", (string rid, AgentBinaries binaries) =>
+            binaries.Sha256Of(rid) is { } sha ? Results.Text(sha + "\n") : Results.NotFound());
 
         app.MapPost("/api/agent/enroll", async (HttpRequest http, ServerService servers, AuditService audit) =>
         {

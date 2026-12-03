@@ -13,6 +13,7 @@ public sealed class JobManager(ILogger<JobManager> log)
     private const int MaxOutputChars = 512 * 1024;
     private static readonly TimeSpan Keep = TimeSpan.FromHours(24);
     private readonly ConcurrentDictionary<string, Job> _jobs = new();
+    private bool _closed;
 
     private sealed class Job
     {
@@ -48,13 +49,32 @@ public sealed class JobManager(ILogger<JobManager> log)
     public bool IsBusy(UnitDef unit) =>
         _jobs.Values.Any(j => j.State == JobStates.Running && j.Kind == unit.Kind && j.Name == unit.Name);
 
+    /// <summary>Units with a running job, not counting <paramref name="except"/>.</summary>
+    public IReadOnlyList<string> RunningUnits(UnitDef except) =>
+        _jobs.Values.Where(j => j.State == JobStates.Running && !(j.Kind == except.Kind && j.Name == except.Name))
+            .Select(j => $"{j.Kind}/{j.Name}").Distinct().ToList();
+
+    /// <summary>
+    /// Stops accepting jobs before the agent restarts itself. Fails (and changes nothing) while a job other
+    /// than the one of <paramref name="except"/> is running.
+    /// </summary>
+    public bool TryClose(UnitDef except)
+    {
+        lock (_jobs)
+        {
+            if (RunningUnits(except).Count > 0) return false;
+            _closed = true;
+            return true;
+        }
+    }
+
     /// <summary>Starts a job, or returns null when another job for the same unit is still running.</summary>
     public JobInfo? Start(UnitDef unit, string action, Func<Action<string>, CancellationToken, Task<int>> work)
     {
         Purge();
         lock (_jobs)
         {
-            if (IsBusy(unit)) return null;
+            if (_closed || IsBusy(unit)) return null;
             var job = new Job { Id = Guid.NewGuid().ToString("n"), Kind = unit.Kind, Name = unit.Name, Action = action };
             _jobs[job.Id] = job;
             _ = Task.Run(async () =>

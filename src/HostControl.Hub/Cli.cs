@@ -25,6 +25,7 @@ public static class Cli
     {
         if (args is ["server-add", var serverName, var agentUrl]) return await ServerAddAsync(services, serverName, agentUrl);
         if (args is ["check", var checkName]) return await CheckAsync(services, checkName);
+        if (args is ["update", var updateName]) return await UpdateAsync(services, updateName);
         var role = Roles.Admin; // the CLI runs as root on the hub host
         if (args is ["invite", var n, "--role", var r])
         {
@@ -38,6 +39,7 @@ public static class Cli
                 usage: hostcontrol admin invite <name> [--role R]      create the user (role admin|operator|viewer, default admin) and print a one-time code
                        hostcontrol admin server-add <name> <agent-url>  register a server and print the agent install command
                        hostcontrol admin check <server>                 call the agent (signed) and list its units
+                       hostcontrol admin update <server>|--all          bring the agent to the build this hub ships and wait for it
                 """);
             return 2;
         }
@@ -84,6 +86,8 @@ public static class Cli
         var i = info.Value!;
         Console.WriteLine($"{name}: {i.Hostname}, agent {i.Version}, {i.Arch}, docker {i.DockerVersion}, " +
                           $"disk {i.DiskFreeBytes / (1L << 30)} of {i.DiskTotalBytes / (1L << 30)} GB free, clock skew {(i.Now - DateTimeOffset.UtcNow).TotalSeconds:0} s");
+        var build = scope.ServiceProvider.GetRequiredService<AgentUpdater>().Observe(server, i);
+        Console.WriteLine($"  build {i.Revision ?? "?"}, api {i.ApiVersion}: {build.Text}");
         var units = await agents.GetAsync(server, "v1/units", HostControl.Protocol.ProtocolJson.Default.ListUnitSummary, default);
         if (!units.Ok)
         {
@@ -97,6 +101,30 @@ public static class Cli
         server.AgentVersion = i.Version;
         await db.SaveChangesAsync();
         return 0;
+    }
+
+    private static async Task<int> UpdateAsync(IServiceProvider services, string name)
+    {
+        List<HostControl.Hub.Data.Server> servers;
+        await using (var scope = services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HostControl.Hub.Data.HubDbContext>();
+            servers = db.Servers.Where(s => s.AgentPublicKeyPem != null && (name == "--all" || s.Name == name)).OrderBy(s => s.Name).ToList();
+        }
+        if (servers.Count == 0)
+        {
+            Console.Error.WriteLine(name == "--all" ? "no enrolled server" : $"unknown or not enrolled server {name}");
+            return 1;
+        }
+        var updater = services.GetRequiredService<AgentUpdater>();
+        var failed = 0;
+        foreach (var server in servers)
+        {
+            var status = await updater.CheckAsync(server.Id, update: true, retryFailed: true, actor: "cli", default);
+            Console.WriteLine($"{server.Name}: {status.State.ToString().ToLowerInvariant()}, build {status.Revision ?? "?"} - {status.Text}");
+            if (status.State != AgentBuildState.Current) failed++;
+        }
+        return failed == 0 ? 0 : 1;
     }
 
     private static async Task<int> ServerAddAsync(IServiceProvider services, string name, string agentUrl)

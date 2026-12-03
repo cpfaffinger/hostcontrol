@@ -15,6 +15,15 @@ public sealed class HubOptions
     public string AgentTlsCert { get; set; } = "";
     public string AgentTlsKey { get; set; } = "";
 
+    /// <summary>
+    /// The hub keeps the agents on the build it ships: after its own update and then at every interval it orders
+    /// each agent that runs another build to update itself. Off: only by hand (server page or CLI).
+    /// </summary>
+    public bool AgentAutoUpdate { get; set; } = true;
+
+    /// <summary>Minutes between two checks of all agents.</summary>
+    public int AgentUpdateIntervalMinutes { get; set; } = 30;
+
     /// <summary>Directory for Data Protection keys (must survive container updates).</summary>
     public string DataPath { get; set; } = "/data";
 

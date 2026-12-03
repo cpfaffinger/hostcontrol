@@ -5,14 +5,23 @@ namespace HostControl.Protocol;
 
 public static class ProtocolInfo
 {
-    /// <summary>API version spoken between hub and agent. Bump on breaking changes.</summary>
-    public const int ApiVersion = 1;
+    /// <summary>API version spoken between hub and agent. 2: the agent can update itself (POST /v1/agent/update).</summary>
+    public const int ApiVersion = 2;
 
-    public static string ProductVersion =>
+    /// <summary>First API version in which the agent accepts a signed update order from the hub.</summary>
+    public const int SelfUpdateApiVersion = 2;
+
+    private static string InformationalVersion =>
         typeof(ProtocolInfo).Assembly
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
-            .FirstOrDefault()?.InformationalVersion.Split('+')[0] ?? "0.0.0";
+            .FirstOrDefault()?.InformationalVersion ?? "0.0.0";
+
+    public static string ProductVersion => InformationalVersion.Split('+')[0];
+
+    /// <summary>Short commit id of the build (the part after '+' of the informational version), or null for local builds.</summary>
+    public static string? Revision =>
+        InformationalVersion.Split('+') is [_, { Length: > 0 } rev, ..] ? rev[..Math.Min(rev.Length, 7)] : null;
 }
 
 public static class UnitKinds
@@ -43,7 +52,10 @@ public sealed record AgentInfo(
     string? DockerVersion,
     long DiskTotalBytes,
     long DiskFreeBytes,
-    DateTimeOffset Now);
+    DateTimeOffset Now,
+    // Since API 2. The hub compares the hash with the agent program it ships to decide whether to update.
+    string? Revision = null,
+    string? BinarySha256 = null);
 
 public sealed record ContainerInfo(
     string Name,
@@ -98,6 +110,12 @@ public sealed record JobInfo(
 
 public sealed record ActionRequest(string? Confirm);
 
+/// <summary>
+/// Order to replace the agent program with the one the hub ships. The hash is part of the signed request, so
+/// the download itself needs no further trust: the agent installs only a file with exactly this SHA-256 (hex).
+/// </summary>
+public sealed record UpdateRequest(string Sha256);
+
 public sealed record LogResult(string Kind, string Name, int Tail, string Text);
 
 public sealed record ErrorResult(string Error);
@@ -125,6 +143,7 @@ public sealed record EnrollResponse(
 [JsonSerializable(typeof(UnitDetail))]
 [JsonSerializable(typeof(JobInfo))]
 [JsonSerializable(typeof(ActionRequest))]
+[JsonSerializable(typeof(UpdateRequest))]
 [JsonSerializable(typeof(LogResult))]
 [JsonSerializable(typeof(ErrorResult))]
 [JsonSerializable(typeof(EnrollRequest))]

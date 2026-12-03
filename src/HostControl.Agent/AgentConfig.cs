@@ -17,6 +17,12 @@ public sealed class AgentConfig
     public string StagesRoot { get; set; } = "/home/dockerweb";
     public string ComposeRoot { get; set; } = "/etc/docker/compose";
 
+    /// <summary>
+    /// false: this host does not take update orders from the hub ("selfUpdate": false in agent.json); the agent
+    /// is then updated with the install command only.
+    /// </summary>
+    public bool SelfUpdate { get; set; } = true;
+
     public static string DefaultDir => Environment.GetEnvironmentVariable("HOSTCONTROL_AGENT_DIR") ?? "/etc/hostcontrol-agent";
 
     public static string ConfigPath(string dir) => Path.Combine(dir, "agent.json");

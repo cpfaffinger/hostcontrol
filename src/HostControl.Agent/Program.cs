@@ -13,7 +13,8 @@ return args.FirstOrDefault() switch
 
 static int PrintVersion()
 {
-    Console.WriteLine($"hostcontrol-agent {ProtocolInfo.ProductVersion} (api {ProtocolInfo.ApiVersion}, {RuntimeInformation.RuntimeIdentifier})");
+    var revision = ProtocolInfo.Revision is { } r ? "+" + r : "";
+    Console.WriteLine($"hostcontrol-agent {ProtocolInfo.ProductVersion}{revision} (api {ProtocolInfo.ApiVersion}, {RuntimeInformation.RuntimeIdentifier})");
     return 0;
 }
 
@@ -41,8 +42,8 @@ static async Task<int> Serve(string[] args)
     var state = new AgentState(config, key);
 
     var app = AgentHost.Build(state, new ProcessRunner(), args);
-    app.Logger.LogInformation("hostcontrol-agent {Version} for server {Name} ({Id}) listening on {Listen}",
-        ProtocolInfo.ProductVersion, config.Name, config.ServerId, config.Listen);
+    app.Logger.LogInformation("hostcontrol-agent {Version} ({Revision}) for server {Name} ({Id}) listening on {Listen}",
+        ProtocolInfo.ProductVersion, ProtocolInfo.Revision ?? "local build", config.Name, config.ServerId, config.Listen);
     await app.RunAsync();
     return 0;
 }
@@ -52,7 +53,8 @@ namespace HostControl.Agent
     public static class AgentHost
     {
         /// <summary>Builds the agent web app; the listen address comes from the config unless <paramref name="listenOverride"/> is given (tests).</summary>
-        public static WebApplication Build(AgentState state, IProcessRunner runner, string[] args, string? listenOverride = null)
+        public static WebApplication Build(AgentState state, IProcessRunner runner, string[] args, string? listenOverride = null,
+            SelfUpdateOptions? selfUpdate = null)
         {
             var builder = WebApplication.CreateSlimBuilder(args);
             builder.Logging.AddSimpleConsole(o =>
@@ -75,6 +77,8 @@ namespace HostControl.Agent
             builder.Services.AddSingleton<HostInventory>();
             builder.Services.AddSingleton<JobManager>();
             builder.Services.AddSingleton<UnitOperations>();
+            builder.Services.AddSingleton(selfUpdate ?? new SelfUpdateOptions());
+            builder.Services.AddSingleton<SelfUpdater>();
 
             var app = builder.Build();
             app.UseMiddleware<SignatureMiddleware>();
@@ -88,7 +92,7 @@ namespace HostControl.Agent
         private static IResult Error(string message, int status) =>
             Results.Json(new ErrorResult(message), ProtocolJson.Default.ErrorResult, statusCode: status);
 
-        private static IResult Busy() => Error("another job for this unit is still running", StatusCodes.Status409Conflict);
+        private static IResult Busy() => Error("another job for this unit is still running, or the agent is restarting after an update", StatusCodes.Status409Conflict);
 
         public static void Map(WebApplication app)
         {
@@ -97,13 +101,15 @@ namespace HostControl.Agent
 
             var v1 = app.MapGroup("/v1");
 
-            v1.MapGet("/info", async (AgentState state, IProcessRunner runner, CancellationToken ct) =>
+            v1.MapGet("/info", async (AgentState state, IProcessRunner runner, SelfUpdater updater, CancellationToken ct) =>
             {
                 var docker = await runner.RunAsync("docker", ["version", "-f", "{{.Server.Version}}"], TimeSpan.FromSeconds(10), ct: ct);
-                var drive = new DriveInfo("/");
+                // "/" on the hosts; the drive of the program when the tests run on Windows.
+                var drive = new DriveInfo(OperatingSystem.IsWindows() ? Path.GetPathRoot(AppContext.BaseDirectory)! : "/");
                 return Results.Json(new AgentInfo(state.Config.ServerId, Dns.GetHostName(), ProtocolInfo.ProductVersion, ProtocolInfo.ApiVersion,
                     RuntimeInformation.OSDescription, RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
-                    docker.Ok ? docker.Output.Trim() : null, drive.TotalSize, drive.AvailableFreeSpace, DateTimeOffset.UtcNow),
+                    docker.Ok ? docker.Output.Trim() : null, drive.TotalSize, drive.AvailableFreeSpace, DateTimeOffset.UtcNow,
+                    ProtocolInfo.Revision, updater.CurrentSha256),
                     ProtocolJson.Default.AgentInfo);
             });
 
@@ -149,6 +155,16 @@ namespace HostControl.Agent
                 // A save or restore of this stage may be reading or writing exactly these files.
                 if (jobs.IsBusy(unit)) return Busy();
                 return Results.Json(new ErrorResult(UnitOperations.BackupDelete(unit, slot)), ProtocolJson.Default.ErrorResult);
+            });
+
+            // The hub orders the agent to replace itself with the program the hub ships (see SelfUpdater).
+            v1.MapPost("/agent/update", async (HttpRequest req, SelfUpdater updater) =>
+            {
+                UpdateRequest? body;
+                try { body = await req.ReadFromJsonAsync(ProtocolJson.Default.UpdateRequest); }
+                catch (System.Text.Json.JsonException) { return Error("invalid request body", StatusCodes.Status400BadRequest); }
+                var (job, status, error) = updater.Start(body);
+                return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: status) : Error(error!, status);
             });
 
             v1.MapGet("/jobs/{id}", (string id, JobManager jobs) =>
