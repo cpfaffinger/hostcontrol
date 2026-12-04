@@ -46,6 +46,7 @@ public static class Icon
     };
 
     public static IHtmlContent Svg(string name, int size = 16) =>
+        !Paths.TryGetValue(name, out var path) ? throw new ArgumentException($"unknown icon '{name}' (see Icon.Paths)", nameof(name)) :
         new HtmlString($"<svg class=\"ic\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" " +
-                       $"stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">{Paths[name]}</svg>");
+                       $"stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">{path}</svg>");
 }

@@ -190,6 +190,10 @@ else
                 <h2 class="m0">@Icon.Svg("pulse", 18) Überwachung</h2>
                 @if (mon?.Status is { } ms) { <span class="badge @(!ms.Settings.Enabled ? "neutral" : mon.Problems > 0 ? "bad" : "ok")"><span class="dot"></span>@(!ms.Settings.Enabled ? "aus" : mon.Problems > 0 ? $"{mon.Problems} gestört" : "an")</span> }
             </div>
+            @if (mon is { Status: not null, Error: { } monError })
+            {
+                <p class="small warn-text mt-s m0">Letzter Abruf fehlgeschlagen (@monError) – angezeigt ist der vorige Stand.</p>
+            }
             @if (mon?.Status is { } st)
             {
                 var watched = st.Units.Count(u => u.Mode != "off" && u.Status != "stopped");

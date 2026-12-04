@@ -131,6 +131,8 @@ public static class Cli
 
     private static async Task<int> ServerUrlAsync(IServiceProvider services, string name, string agentUrl)
     {
+        name = ServerService.NormalizeName(name); // like server-add
+
         await using var scope = services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<HostControl.Hub.Data.HubDbContext>();
         var servers = scope.ServiceProvider.GetRequiredService<ServerService>();

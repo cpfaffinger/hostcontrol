@@ -52,7 +52,7 @@ main() {
   [ -z "$TLS_CERT$TLS_KEY" ] || { [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ]; } || die "--tls-cert and --tls-key go together"
   if [ -n "$NEW_URL" ]; then
     [ -z "$TOKEN" ] || die "--agent-url only without a token (a registration takes the address from the hub)"
-    printf '%s' "$NEW_URL" | grep -qE '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$' || die "--agent-url must be an http(s) URL without path"
+    printf '%s' "$NEW_URL" | grep -qiE '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$' || die "--agent-url must be an http(s) URL without path"
   fi
   [ "$(id -u)" -eq 0 ] || die "run as root"
   command -v curl >/dev/null || die "curl is required"

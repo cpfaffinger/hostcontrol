@@ -124,13 +124,19 @@ public sealed class ServerService(HubDbContext db, HubKeyService keys, IOptions<
         name.Length is >= 1 and <= 63 && char.IsAsciiLetterOrDigit(name[0]) && name.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c == '-');
 
     public static bool IsValidAgentUrl(string url) =>
-        Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme is "https" or "http" && u.PathAndQuery == "/" && string.IsNullOrEmpty(u.UserInfo);
+        Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme is "https" or "http" && u.PathAndQuery == "/" && string.IsNullOrEmpty(u.UserInfo)
+        && string.IsNullOrEmpty(u.Fragment);
 
     public enum AddRefusal { None, InvalidName, InvalidUrl, Exists }
 
     public static string NormalizeName(string? name) => (name ?? "").Trim().ToLowerInvariant();
 
-    public static string NormalizeAgentUrl(string? url) => (url ?? "").Trim().TrimEnd('/');
+    /// <summary>Trimmed; a valid URL in canonical form (lower-case scheme and host, no default port), as the install script expects it.</summary>
+    public static string NormalizeAgentUrl(string? url)
+    {
+        var s = (url ?? "").Trim().TrimEnd('/');
+        return IsValidAgentUrl(s + "/") && Uri.TryCreate(s, UriKind.Absolute, out var u) ? u.GetLeftPart(UriPartial.Authority) : s;
+    }
 
     /// <summary>Registers a server (not enrolled yet). Used by the add page, the CLI and the API.</summary>
     public async Task<(Server? Server, AddRefusal Refusal)> AddAsync(string? name, string? agentUrl, bool production = false)

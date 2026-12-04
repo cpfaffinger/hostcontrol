@@ -159,7 +159,7 @@ public sealed record EnrollResponse(
 [Description("Health check of one unit, run by the agent on its own host.")]
 public sealed record MonitorCheck(
     [property: Description("Unit as kind/name, e.g. dockerweb/shop.")] string Unit,
-    [property: Description("Local http(s) URL that must answer 2xx (redirects followed, certificate not checked). Null: the unit's containers must run and not be unhealthy.")] string? Url = null,
+    [property: Description("http(s) URL the agent calls from its own host, usually 127.0.0.1:<port> of the unit; must answer 2xx (redirects followed, certificate not checked). Null: the unit's containers must run and not be unhealthy.")] string? Url = null,
     [property: Description("Restart the unit when the check keeps failing (default true). False: only report and mail.")] bool AutoRestart = true,
     [property: Description("False: the unit is not watched.")] bool Enabled = true,
     [property: Description("Further local URLs checked like url (e.g. a second service of a compose project); all must answer 2xx.")] IReadOnlyList<string>? MoreUrls = null)
