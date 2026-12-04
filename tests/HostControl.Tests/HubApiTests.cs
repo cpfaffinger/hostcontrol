@@ -339,6 +339,9 @@ public sealed class HubApiTests : IAsyncLifetime
 
         Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest("https://web1-agent.example.com/path"))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest("ftp://web1"))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest("https://web1-agent.example.com/#x"))).StatusCode);
+        var canonical = await admin.PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest("HTTPS://Web1-Agent.Example.com:443/"));
+        Assert.Equal("https://web1-agent.example.com", (await canonical.Content.ReadFromJsonAsync<ApiAgentUrlChanged>())!.Server.AgentUrl);
 
         var moved = await admin.PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest("http://127.0.0.1:1/"));
         Assert.Equal(HttpStatusCode.OK, moved.StatusCode);

@@ -205,7 +205,8 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         var key = File.ReadAllText(AgentConfig.KeyPath(dir));
 
         Assert.Equal(2, Enroll.PrintIdentity(["--dir", dir, "--agent-url", "https://web9-agent.example.com/x"]));
-        Assert.Equal(0, Enroll.PrintIdentity(["--dir", dir, "--agent-url", "https://web9-agent.example.com/"]));
+        Assert.Equal(2, Enroll.PrintIdentity(["--dir", dir, "--agent-url", "https://web9-agent.example.com/#top"]));
+        Assert.Equal(0, Enroll.PrintIdentity(["--dir", dir, "--agent-url", "HTTPS://Web9-Agent.Example.com/"]));
         var config = AgentConfig.Load(dir)!;
         Assert.Equal("https://web9-agent.example.com", config.AgentUrl);
         Assert.Equal(id, config.ServerId);

@@ -104,11 +104,15 @@ public static class Enroll
                     return 2;
             }
         }
-        if (agentUrl is not null && !(Uri.TryCreate(agentUrl, UriKind.Absolute, out var u) && u.Scheme is "https" or "http"
-                                       && u.PathAndQuery == "/" && string.IsNullOrEmpty(u.UserInfo)))
+        if (agentUrl is not null)
         {
-            Console.Error.WriteLine("--agent-url must be an http(s) URL without path");
-            return 2;
+            if (!(Uri.TryCreate(agentUrl, UriKind.Absolute, out var u) && u.Scheme is "https" or "http"
+                  && u.PathAndQuery == "/" && string.IsNullOrEmpty(u.UserInfo) && string.IsNullOrEmpty(u.Fragment)))
+            {
+                Console.Error.WriteLine("--agent-url must be an http(s) URL without path");
+                return 2;
+            }
+            agentUrl = u.GetLeftPart(UriPartial.Authority); // what the install script and the nginx vhost expect
         }
         var config = AgentConfig.Load(dir);
         if (config is null || string.IsNullOrEmpty(config.ServerId) || !File.Exists(AgentConfig.KeyPath(dir)))
