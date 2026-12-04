@@ -8,6 +8,88 @@
     let followTimer = null;
 
     const reloadButton = document.getElementById("log-reload");
+    const bar = document.getElementById("log-bar");
+    const containerSelect = document.getElementById("log-container");
+    const levelButtons = bar ? [...bar.querySelectorAll("button[data-level]")] : [];
+    const shown = new Set(levelButtons.map(b => b.dataset.level));
+    let lines = [];
+
+    // Hides lines by level and container without rebuilding them.
+    function applyFilter() {
+        const container = containerSelect?.value ?? "";
+        for (const l of lines) {
+            const visible = shown.has(l.level) && (!container || l.container === container);
+            l.el.classList.toggle("hide", !visible);
+        }
+    }
+
+    function render(text) {
+        const L = window.HostControlLog;
+        if (!L) { log.textContent = text; return; }
+        lines = L.parse(text);
+        const counts = { error: 0, warn: 0, info: 0, access: 0, plain: 0 };
+        const containers = new Set();
+        const frag = document.createDocumentFragment();
+        for (const l of lines) {
+            counts[l.level]++;
+            const el = document.createElement("span");
+            el.className = "ln " + l.level;
+            if (l.time) {
+                const ts = document.createElement("span");
+                ts.className = "ts";
+                ts.textContent = L.formatTime(l.time);
+                ts.title = l.time;
+                el.append(ts);
+            }
+            if (l.container) {
+                containers.add(l.container);
+                const c = document.createElement("span");
+                c.className = "ctr";
+                c.textContent = l.container;
+                c.style.color = `hsl(${L.hueOf(l.container)} 65% 68%)`;
+                el.append(c);
+            }
+            if (l.status) {
+                // Colour only the status code inside the access line.
+                const s = String(l.status);
+                const at = l.msg.indexOf(`" ${s} `);
+                if (at >= 0) {
+                    const code = document.createElement("span");
+                    code.className = "st" + s[0];
+                    code.textContent = s;
+                    el.append(l.msg.slice(0, at + 2), code, l.msg.slice(at + 2 + s.length));
+                } else el.append(l.msg);
+            } else el.append(l.msg);
+            el.append("\n");
+            l.el = el;
+            frag.append(el);
+        }
+        log.replaceChildren(frag);
+        for (const [level, n] of Object.entries(counts)) {
+            const c = bar?.querySelector(`[data-count="${level}"]`);
+            if (c) c.textContent = n;
+        }
+        if (containerSelect) {
+            const current = containerSelect.value;
+            const names = [...containers].sort();
+            containerSelect.replaceChildren(new Option("Alle Container", ""), ...names.map(n => new Option(n, n)));
+            containerSelect.value = names.includes(current) ? current : "";
+            containerSelect.hidden = names.length < 2;
+        }
+        if (bar) bar.hidden = lines.length === 0;
+        applyFilter();
+    }
+
+    for (const b of levelButtons) {
+        b.addEventListener("click", () => {
+            const on = b.getAttribute("aria-pressed") !== "true";
+            b.setAttribute("aria-pressed", String(on));
+            if (on) shown.add(b.dataset.level); else shown.delete(b.dataset.level);
+            applyFilter();
+        });
+    }
+    containerSelect?.addEventListener("change", applyFilter);
+
     async function loadLogs() {
         if (!log) return;
         if (reloadButton && !reloadButton.querySelector(".spinner")) {
@@ -22,7 +104,11 @@
             const r = await fetch(`${log.dataset.url}&tail=${tail?.value ?? 200}`, { credentials: "same-origin" });
             const text = await r.text();
             const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
-            log.textContent = text || "(leer)";
+            if (!r.ok || !text || text.startsWith("[Fehler]")) {
+                log.textContent = text || "(leer)";
+                lines = [];
+                if (bar) bar.hidden = true;
+            } else render(text);
             if (atBottom || !log.dataset.loaded) log.scrollTop = log.scrollHeight;
             log.dataset.loaded = "1";
         } catch (e) {
