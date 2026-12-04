@@ -470,6 +470,8 @@ h2 .ic { vertical-align: -3px; margin-right: 4px; color: var(--faint); }
 .setting-block { padding: 14px 0; border-top: 1px solid var(--divider); }
 .setting-block:first-of-type { margin-top: 12px; }
 .setting-block:last-child { padding-bottom: 0; }
+.setting-block form.inline { flex-wrap: nowrap; }
+.setting-block .url-input, .setting-block .confirm-input { flex: 1 1 auto; min-width: 0; width: auto; }
 .setting-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .danger-block .setting-head strong { color: var(--bad); }
 .warn-text { color: var(--warn); }

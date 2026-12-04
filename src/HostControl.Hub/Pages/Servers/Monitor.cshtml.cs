@@ -101,7 +101,7 @@ public sealed class MonitorModel(HubDbContext db, MonitorService monitors, UnitC
             return RedirectToPage(new { id });
         }
         var (_, saveError, _) = await monitors.SaveAsync(Server, settings,
-            $"{(settings.Enabled ? "an" : "aus")}, {settings.Checks?.Count ?? 0} eigene Prüfungen, Mail an {string.Join(", ", settings.MailTo ?? [])}", HttpContext.RequestAborted);
+            $"{(settings.Enabled ? "an" : "aus")}, eigene Prüfungen: {settings.Checks?.Count ?? 0}", HttpContext.RequestAborted);
         TempData[saveError is null ? "Flash" : "FlashError"] = saveError is null
             ? settings.Enabled ? "Gespeichert. Der Agent prüft jetzt nach diesen Einstellungen." : "Gespeichert. Die Überwachung ist aus."
             : $"Nicht gespeichert: {saveError}";
@@ -148,7 +148,7 @@ public sealed class MonitorModel(HubDbContext db, MonitorService monitors, UnitC
             return RedirectToPage(new { id });
         }
         var merged = MonitorService.MergePulseservice(status.Settings, pulse);
-        var (_, saveError, _) = await monitors.SaveAsync(Server, merged, $"pulseservice übernommen: {pulse.Checks.Count} Prüfungen", HttpContext.RequestAborted);
+        var (_, saveError, _) = await monitors.SaveAsync(Server, merged, $"pulseservice übernommen: {pulse.Checks.Count} {(pulse.Checks.Count == 1 ? "Prüfung" : "Prüfungen")}", HttpContext.RequestAborted);
         TempData[saveError is null ? "Flash" : "FlashError"] = saveError is null
             ? $"{pulse.Checks.Count} {(pulse.Checks.Count == 1 ? "Prüfung" : "Prüfungen")} aus pulseservice übernommen, Überwachung ist an." + (pulse.CronActive ? " Jetzt den pulseservice-Cron abschalten, sonst starten beide neu." : "")
             : $"Nicht übernommen: {saveError}";
