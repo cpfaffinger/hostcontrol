@@ -67,13 +67,31 @@
         if (target) target.hidden = !open;
     });
 
-    // Overview: search and scope (all / problem / stopped).
+    // Overview: server cards are collapsed by default and show a summary; the user's open cards are remembered
+    // (localStorage). Search and scope open the cards with hits and collapse the others, without touching that memory.
+    const STORE = "hc.openServers";
+    const remembered = () => { try { return new Set(JSON.parse(localStorage.getItem(STORE) ?? "[]")); } catch { return new Set(); } };
+    const remember = set => { try { localStorage.setItem(STORE, JSON.stringify([...set])); } catch { /* private mode */ } };
+    const serverCards = () => [...document.querySelectorAll(".server-card[data-server]")];
+    const setOpen = (card, open) => {
+        card.classList.toggle("open", open);
+        card.querySelector(".card-toggle")?.setAttribute("aria-expanded", String(open));
+    };
+    const toggleAll = document.getElementById("toggle-all");
+    const syncToggleAll = () => {
+        if (!toggleAll) return;
+        const visible = serverCards().filter(c => !c.hidden);
+        const allOpen = visible.length > 0 && visible.every(c => c.classList.contains("open"));
+        toggleAll.dataset.open = allOpen ? "1" : "0";
+    };
+
     const filter = document.getElementById("unit-filter");
     const scope = document.getElementById("unit-scope");
     let current = "all";
+    const narrowed = () => (filter?.value ?? "").trim() !== "" || current !== "all";
     const apply = () => {
         const q = (filter?.value ?? "").trim().toLowerCase();
-        const narrowed = q !== "" || current !== "all";
+        const isNarrowed = narrowed();
         let visible = 0;
         document.querySelectorAll(".unit-row[data-search]").forEach(row => {
             const match = (!q || row.dataset.search.includes(q))
@@ -85,19 +103,56 @@
         document.querySelectorAll(".group-toggle").forEach(button => {
             const target = document.getElementById(button.getAttribute("aria-controls"));
             if (!target) return;
-            if (narrowed) { target.hidden = false; button.hidden = true; }
+            if (isNarrowed) { target.hidden = false; button.hidden = true; }
             else { button.hidden = false; target.hidden = button.getAttribute("aria-expanded") !== "true"; }
         });
-        document.querySelectorAll(".server-card").forEach(card => {
-            const rows = card.querySelectorAll(".unit-row");
-            const any = [...rows].some(r => !r.hidden);
-            card.hidden = narrowed && rows.length > 0 && !any;
+        const open = remembered();
+        serverCards().forEach(card => {
+            const hits = [...card.querySelectorAll(".unit-row")].filter(r => !r.hidden).length;
+            const chip = card.querySelector(".chip.hits");
+            if (isNarrowed) {
+                // A search for the server's own name opens it as well.
+                const nameHit = q !== "" && (card.querySelector("h2")?.textContent ?? "").toLowerCase().includes(q) && current === "all";
+                setOpen(card, hits > 0 || nameHit);
+                card.classList.toggle("no-hits", hits === 0 && !nameHit);
+                if (chip) { chip.hidden = false; chip.textContent = hits === 1 ? "1 Treffer" : `${hits} Treffer`; }
+            } else {
+                setOpen(card, open.has(card.dataset.server));
+                card.classList.remove("no-hits");
+                if (chip) chip.hidden = true;
+            }
         });
-        document.getElementById("no-match")?.classList.toggle("hidden", !narrowed || visible > 0);
+        document.getElementById("no-match")?.classList.toggle("hidden", !isNarrowed || visible > 0);
+        syncToggleAll();
     };
+
+    // Open/close one card (delegated: the cards are replaced on refresh).
+    document.addEventListener("click", e => {
+        const button = e.target.closest?.(".card-toggle");
+        const head = !button && e.target.closest?.(".server-card .server-head");
+        // A click on the head's free space toggles as well; links and buttons in it keep their own job.
+        if (!button && (!head || e.target.closest("a, button, input, select"))) return;
+        const card = (button ?? head).closest(".server-card");
+        const open = !card.classList.contains("open");
+        setOpen(card, open);
+        if (!narrowed()) {
+            const set = remembered();
+            if (open) set.add(card.dataset.server); else set.delete(card.dataset.server);
+            remember(set);
+        }
+        syncToggleAll();
+    });
+    toggleAll?.addEventListener("click", () => {
+        const open = toggleAll.dataset.open !== "1";
+        const cards = serverCards().filter(c => !c.hidden);
+        cards.forEach(c => setOpen(c, open));
+        if (!narrowed()) remember(open ? new Set(cards.map(c => c.dataset.server)) : new Set());
+        syncToggleAll();
+    });
+
     filter?.addEventListener("input", apply);
     const initial = new URLSearchParams(location.search).get("q");
-    if (filter && initial) { filter.value = initial; apply(); }
+    if (filter && initial) filter.value = initial;
     scope?.querySelectorAll("button[data-scope]").forEach(button => {
         button.addEventListener("click", () => {
             current = button.dataset.scope;
@@ -105,6 +160,7 @@
             apply();
         });
     });
+    if (serverCards().length > 0) apply();
 
     // Overview: the page shows the hub's stored lists at once; each server card that is older is reloaded on its
     // own (a slow agent delays only its card), and while the page is open every card is refreshed periodically.
@@ -144,7 +200,7 @@
                     if (toggle && target) { toggle.setAttribute("aria-expanded", "true"); target.hidden = false; }
                 }
                 card.replaceWith(fresh);
-                apply();
+                apply(); // open state and search hits for the new card
                 recount();
             } catch {
                 // offline or the hub restarts: the next round tries again

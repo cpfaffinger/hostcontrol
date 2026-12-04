@@ -1,14 +1,24 @@
 @model IndexModel.Row
+@inject HostControl.Hub.Services.MonitorCache Monitors
 @{
     var row = Model;
     var s = row.Server;
     var units = (row.Units ?? []).OrderBy(u => u.Kind).ThenBy(u => u.Name).ToList();
     var active = units.Where(u => !Display.IsDormant(u)).ToList();
     var sleeping = units.Where(Display.IsDormant).ToList();
+    // Summary for the collapsed card: running fine, needs a look, stopped/without containers.
+    var fine = units.Count(u => Display.Tone(u) == "ok");
+    var trouble = units.Count(Display.IsProblem);
+    var off = units.Count - fine - trouble;
+    var mon = Monitors.Get(s.Id);
+    var monProblems = mon is { Enabled: true } ? mon.Problems : 0;
 }
 <section class="card clip server-card" data-server="@s.Id" data-enrolled="@(s.IsEnrolled ? "1" : "0")"
-         data-refresh="@(row.Stale ? "1" : "0")" data-connected="@(row.Connected ? "1" : "0")">
+         data-refresh="@(row.Stale ? "1" : "0")" data-connected="@(row.Connected ? "1" : "0")" data-trouble="@(trouble + monProblems > 0 || row.Error is not null ? "1" : "0")">
     <div class="server-head">
+        <button type="button" class="card-toggle" aria-expanded="false" aria-controls="body-@s.Id" aria-label="@s.Name auf- oder zuklappen">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+        </button>
         <span class="server-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01" /></svg></span>
         <div class="grow1">
             <div class="title-row gap-10">
@@ -21,7 +31,7 @@
             </div>
             <div class="meta">
                 @if (row.Error is not null) { <span class="error-text">@row.Error</span> }
-                else if (!row.Loading) { <span>@DnsHost(s.AgentUrl) · @(s.Arch ?? "–") · Agent @(s.AgentVersion ?? "–") · @units.Count Units</span> }
+                else if (!row.Loading) { <span>@DnsHost(s.AgentUrl) · @(s.Arch ?? "–") · Agent @(s.AgentVersion ?? "–")</span> }
                 @if (row.Snapshot is { } snap)
                 {
                     <span class="faint" title="Stand der Unit-Liste"> · Stand @snap.FetchedAt.ToLocalTime().ToString("HH:mm:ss")</span>
@@ -29,38 +39,50 @@
                 <span class="refresh-note faint"> · wird aktualisiert …</span>
             </div>
         </div>
+        @if (units.Count > 0)
+        {
+            <div class="server-summary" aria-label="Zustand der Units">
+                <span class="chip @(fine == units.Count ? "ok" : "")" title="laufen ohne Auffälligkeit"><span class="dot"></span>@fine/@units.Count laufen</span>
+                @if (trouble > 0) { <span class="chip bad" title="unhealthy, teilweise oder ohne Container obwohl aktiv"><span class="dot"></span>@trouble/@units.Count auffällig</span> }
+                @if (off > 0) { <span class="chip neutral" title="gestoppt oder ohne Container (Unit deaktiviert)"><span class="dot"></span>@off/@units.Count deaktiviert</span> }
+                @if (monProblems > 0) { <span class="chip bad" title="die Überwachung meldet gestörte Units"><span class="dot"></span>Überwachung: @monProblems gestört</span> }
+                <span class="chip hits" hidden></span>
+            </div>
+        }
         <a class="btn sm" href="/Servers/@s.Id">Server öffnen
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg></a>
     </div>
-    @if (units.Count > 0)
-    {
-        <div class="unit-list" role="list">
-            @if (active.Count > 0) { <div class="unit-header" aria-hidden="true"><span>Unit</span><span>Art</span><span>Zustand</span><span>Letztes Backup</span><span></span></div> }
-            @foreach (var u in active) { <partial name="_UnitRow" model="(s, u)" /> }
-            @if (sleeping.Count > 0)
-            {
-                <button type="button" class="group-toggle" aria-expanded="false" aria-controls="dormant-@s.Id">
-                    <span><strong>@sleeping.Count @(sleeping.Count == 1 ? "Unit" : "Units") ohne Container</strong> <span class="faint">· Unit deaktiviert</span></span>
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
-                </button>
-                <div id="dormant-@s.Id" class="dormant" hidden>
-                    @foreach (var u in sleeping) { <partial name="_UnitRow" model="(s, u)" /> }
-                </div>
-            }
-        </div>
-    }
-    else if (row.Loading)
-    {
-        <p class="empty-state">Units werden geladen …</p>
-    }
-    else if (s.IsEnrolled && row.Error is null)
-    {
-        <p class="empty-state">Keine Stages oder Compose-Projekte gefunden.</p>
-    }
-    else if (!s.IsEnrolled)
-    {
-        <p class="empty-state"><a href="/Servers/@s.Id">Onboarding fortsetzen</a></p>
-    }
+    <div class="server-body" id="body-@s.Id">
+        @if (units.Count > 0)
+        {
+            <div class="unit-list" role="list">
+                @if (active.Count > 0) { <div class="unit-header" aria-hidden="true"><span>Unit</span><span>Art</span><span>Zustand</span><span>Letztes Backup</span><span></span></div> }
+                @foreach (var u in active) { <partial name="_UnitRow" model="(s, u)" /> }
+                @if (sleeping.Count > 0)
+                {
+                    <button type="button" class="group-toggle" aria-expanded="false" aria-controls="dormant-@s.Id">
+                        <span><strong>@sleeping.Count @(sleeping.Count == 1 ? "Unit" : "Units") ohne Container</strong> <span class="faint">· Unit deaktiviert</span></span>
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+                    </button>
+                    <div id="dormant-@s.Id" class="dormant" hidden>
+                        @foreach (var u in sleeping) { <partial name="_UnitRow" model="(s, u)" /> }
+                    </div>
+                }
+            </div>
+        }
+        else if (row.Loading)
+        {
+            <p class="empty-state">Units werden geladen …</p>
+        }
+        else if (s.IsEnrolled && row.Error is null)
+        {
+            <p class="empty-state">Keine Stages oder Compose-Projekte gefunden.</p>
+        }
+        else if (!s.IsEnrolled)
+        {
+            <p class="empty-state"><a href="/Servers/@s.Id">Onboarding fortsetzen</a></p>
+        }
+    </div>
 </section>
 @functions {
     private static string DnsHost(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : url;

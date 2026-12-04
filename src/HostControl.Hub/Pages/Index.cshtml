@@ -25,6 +25,9 @@
             <button type="button" data-scope="problem" aria-pressed="false">Auffällig<span class="count" id="count-problem">@problems</span></button>
             <button type="button" data-scope="stopped" aria-pressed="false">Gestoppt<span class="count" id="count-stopped">@stopped</span></button>
         </div>
+        <button type="button" class="btn" id="toggle-all" data-open="0">
+            <span class="when-closed">@Icon.Svg("unfold")Alle aufklappen</span><span class="when-open">@Icon.Svg("fold")Alle einklappen</span>
+        </button>
     </div>
 </div>
 
