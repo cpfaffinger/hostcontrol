@@ -188,6 +188,9 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         // Nonces of the previous process are gone after a restart; an old recording must not get through.
         var nonces = _agent!.Services.GetRequiredService<NonceCache>();
         Assert.True(nonces.IsBeforeStart(nonces.StartedAt - 1));
+        // Timestamps have whole seconds: one from the start second may come from the previous process.
+        Assert.True(nonces.IsBeforeStart(nonces.StartedAt));
+        // The agent took no request before that second was over, so every request now is signed after it.
         Assert.False(nonces.IsBeforeStart(Signing.Now()));
     }
 

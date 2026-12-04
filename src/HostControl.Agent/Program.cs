@@ -75,6 +75,8 @@ namespace HostControl.Agent
             builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResolverChain.Insert(0, ProtocolJson.Default));
             builder.Services.AddSingleton(state);
             builder.Services.AddSingleton<NonceCache>();
+            // Hosted services start before Kestrel listens.
+            builder.Services.AddHostedService<StartSecondGate>();
             builder.Services.AddSingleton(runner);
             builder.Services.AddSingleton<HostInventory>();
             builder.Services.AddSingleton<JobManager>();
