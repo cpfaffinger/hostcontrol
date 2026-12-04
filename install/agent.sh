@@ -124,6 +124,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=$BIN serve
+WorkingDirectory=$CONF_DIR
 Environment=HOSTCONTROL_AGENT_DIR=$CONF_DIR
 Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
 Restart=always
