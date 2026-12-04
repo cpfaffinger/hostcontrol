@@ -55,14 +55,15 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
     /// Saves new settings on the agent. Fills in the default recipients and sender when the monitor is on without any.
     /// <c>Refused</c>: the agent rejected the settings themselves (as opposed to not being reachable).
     /// </summary>
-    public async Task<(MonitorStatus? Status, string? Error, bool Refused)> SaveAsync(Server server, MonitorSettings settings, string auditDetail, CancellationToken ct)
+    public async Task<(MonitorStatus? Status, string? Error, bool Refused)> SaveAsync(Server server, MonitorSettings settings, string auditDetail, CancellationToken ct,
+        string? user = null)
     {
         var o = options.Value;
         if (settings.Enabled && settings.MailTo is not { Count: > 0 } && o.MonitorMailToList.Count > 0) settings = settings with { MailTo = o.MonitorMailToList };
         if (string.IsNullOrWhiteSpace(settings.MailFrom) && !string.IsNullOrWhiteSpace(o.MonitorMailFrom)) settings = settings with { MailFrom = o.MonitorMailFrom };
         var r = await agents.SetMonitorAsync(server, settings, ct);
         var mail = settings.MailTo is { Count: > 0 } to ? string.Join(", ", to) : "–";
-        await audit.WriteAsync("monitor-settings", r.Ok, server: server.Name, detail: r.Ok ? $"{auditDetail}; Mail an {mail}" : r.Error);
+        await audit.WriteAsync("monitor-settings", r.Ok, server: server.Name, detail: r.Ok ? $"{auditDetail}; Mail an {mail}" : r.Error, user: user);
         if (!r.Ok || r.Value is null) return (null, r.Error ?? "Agent nicht erreichbar", r.Status == 400);
         cache.Set(server.Id, r.Value);
         return (r.Value, null, false);
@@ -76,11 +77,43 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
         return settings with { Enabled = true, Checks = checks.OrderBy(c => c.Unit, StringComparer.Ordinal).ToList() };
     }
 
-    public async Task<(bool Ok, string Text)> SetPulseserviceCronAsync(Server server, bool enabled, CancellationToken ct)
+    /// <summary>What <see cref="TakeOverPulseserviceAsync"/> did.</summary>
+    public enum TakeOver { Done, Unmapped, SaveFailed, CronFailed }
+
+    /// <summary>
+    /// Retires pulseservice on a server: takes its checks into the monitor (switching it on), and only when that
+    /// worked switches pulseservice's cron line off. Nothing happens while an entry restarts something that is not a
+    /// unit of the host: switching pulseservice off would leave that service unwatched.
+    /// </summary>
+    public async Task<(TakeOver Result, string Text)> TakeOverPulseserviceAsync(Server server, MonitorStatus status, string user, CancellationToken ct)
+    {
+        if (status.Pulseservice is not { } pulse) return (TakeOver.Done, "no pulseservice");
+        if (pulse.Unmapped.Count > 0)
+        {
+            var text = $"pulseservice bleibt an: {pulse.Unmapped.Count} Einträge starten etwas anderes als eine Unit ({string.Join("; ", pulse.Unmapped)})";
+            await audit.WriteAsync("pulseservice-takeover", false, server: server.Name, detail: text, user: user);
+            return (TakeOver.Unmapped, text);
+        }
+        var merged = MergePulseservice(status.Settings, pulse);
+        var (_, error, _) = await SaveAsync(server, merged, $"pulseservice übernommen: {pulse.Checks.Count} {(pulse.Checks.Count == 1 ? "Prüfung" : "Prüfungen")}", ct, user);
+        if (error is not null)
+        {
+            await audit.WriteAsync("pulseservice-takeover", false, server: server.Name, detail: "Einstellungen nicht gespeichert: " + error, user: user);
+            return (TakeOver.SaveFailed, error);
+        }
+        if (!pulse.CronActive) return (TakeOver.Done, "checks taken over; the cron was already off");
+        var (ok, cron) = await SetPulseserviceCronAsync(server, enabled: false, ct, user);
+        var detail = ok ? $"{pulse.Checks.Count} Prüfungen übernommen, Überwachung an, pulseservice-Cron aus" : $"Prüfungen übernommen, Cron nicht abgeschaltet: {cron}";
+        await audit.WriteAsync("pulseservice-takeover", ok, server: server.Name, detail: detail, user: user);
+        if (ok) await GetAsync(server, ct); // the cache shows the cron as off at once
+        return (ok ? TakeOver.Done : TakeOver.CronFailed, detail);
+    }
+
+    public async Task<(bool Ok, string Text)> SetPulseserviceCronAsync(Server server, bool enabled, CancellationToken ct, string? user = null)
     {
         var r = await agents.SendAsync(server, HttpMethod.Post, $"v1/monitor/pulseservice/{(enabled ? "enable" : "disable")}", null, ProtocolJson.Default.ErrorResult, ct);
         var text = r.Ok ? r.Value?.Error ?? "" : r.Error ?? "Agent nicht erreichbar";
-        await audit.WriteAsync("pulseservice-cron", r.Ok, server: server.Name, detail: text);
+        await audit.WriteAsync("pulseservice-cron", r.Ok, server: server.Name, detail: text, user: user);
         return (r.Ok, text);
     }
 
@@ -100,6 +133,11 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
 public sealed class MonitorRefreshService(MonitorCache cache, IServiceScopeFactory scopes, IOptions<HubOptions> options, ILogger<MonitorRefreshService> log)
     : BackgroundService
 {
+    // A takeover that could not finish (entries that are no unit, agent errors) is tried again only after this
+    // long, so the audit log gets one entry per hour at most instead of one per minute.
+    private static readonly TimeSpan TakeOverRetry = TimeSpan.FromHours(1);
+    private readonly ConcurrentDictionary<Guid, DateTimeOffset> _takeOverTried = new();
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var interval = TimeSpan.FromSeconds(options.Value.MonitorRefreshSeconds);
@@ -138,9 +176,18 @@ public sealed class MonitorRefreshService(MonitorCache cache, IServiceScopeFacto
             var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
             var server = await db.Servers.FirstOrDefaultAsync(s => s.Id == id, token);
             if (server is null) return;
-            var (status, _) = await scope.ServiceProvider.GetRequiredService<MonitorService>().GetAsync(server, token);
-            if (status is null || status.Events.Count == 0) return;
-            await ImportEventsAsync(db, scope.ServiceProvider.GetRequiredService<AuditService>(), server, status.Events);
+            var monitors = scope.ServiceProvider.GetRequiredService<MonitorService>();
+            var (status, _) = await monitors.GetAsync(server, token);
+            if (status is null) return;
+            if (status.Events.Count > 0) await ImportEventsAsync(db, scope.ServiceProvider.GetRequiredService<AuditService>(), server, status.Events);
+            if (options.Value.MonitorTakeOverPulseservice && status.Pulseservice is { CronActive: true }
+                && (!_takeOverTried.TryGetValue(server.Id, out var tried) || DateTimeOffset.UtcNow - tried > TakeOverRetry))
+            {
+                var (result, text) = await monitors.TakeOverPulseserviceAsync(server, status, "auto", token);
+                if (result == MonitorService.TakeOver.Done) _takeOverTried.TryRemove(server.Id, out _);
+                else _takeOverTried[server.Id] = DateTimeOffset.UtcNow;
+                log.LogInformation("pulseservice on {Server}: {Result} - {Text}", server.Name, result, text);
+            }
         });
     }
 

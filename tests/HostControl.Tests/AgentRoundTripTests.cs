@@ -388,6 +388,9 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         /// <summary>docker is not installed: the runner cannot start it.</summary>
         public bool NoDocker { get; set; }
 
+        /// <summary>root's crontab ("crontab -l -u root" / "crontab -u root -").</summary>
+        public string Crontab { get; set; } = "";
+
         public const string Id1 = "1f0c3b9a2d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8";
         public const string Id2 = "2a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
 
@@ -395,6 +398,12 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
             Action<string>? onLine = null, CancellationToken ct = default, string? input = null)
         {
             var line = file + " " + string.Join(' ', args);
+            if (file == "crontab")
+            {
+                lock (Calls) Calls.Add(line);
+                if (args is ["-u", "root", "-"]) Crontab = input ?? "";
+                return Task.FromResult(new ProcResult(0, args[0] == "-l" ? Crontab : "", false));
+            }
             if (workDir is not null && file == "docker" && args[0] == "compose") line += " @" + Path.GetFileName(workDir);
             lock (Calls) Calls.Add(line);
             if (NoDocker && file == "docker")

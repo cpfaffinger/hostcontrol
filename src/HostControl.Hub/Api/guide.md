@@ -179,7 +179,7 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish; `detail` is `job <id>, exit <code>` |
 | `backup-delete N` | a backup was deleted |
 | `server-add`, `server-delete`, `server-token`, `server-check`, `server-production`, `server-url`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
-| `monitor-settings`, `monitor-test-mail`, `pulseservice-cron` | monitor administration |
+| `monitor-settings`, `monitor-test-mail`, `pulseservice-cron`, `pulseservice-takeover` | monitor administration (`pulseservice-takeover` by user `auto`: the hub retired the old pulseservice script) |
 | `monitor-down`, `monitor-restarted`, `monitor-restart-failed`, `monitor-suspended`, `monitor-recovered`, `monitor-mail-failed` | written by the agent's monitor (user `monitor`), with the time it happened |
 | `user-invite`, `user-role`, `user-delete`, `login`, `passkey-add`, `api-token-create`, `api-token-revoke`, ... | users and sign-in |
 
