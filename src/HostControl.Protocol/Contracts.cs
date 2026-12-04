@@ -105,7 +105,7 @@ public sealed record UnitDetail(
     [property: Description("Directory of the unit on the host.")] string Path,
     [property: Description("Filled backup slots; slots not listed are free.")] IReadOnlyList<BackupInfo> Backups,
     IReadOnlyList<EnvEntry> Env,
-    [property: Description("Actions the agent permits for this unit: start, stop, restart, backup-save, backup-restore, backup-delete.")] IReadOnlyList<string> AllowedActions);
+    [property: Description("Actions the agent permits for this unit: start, stop, restart, logs, backup-save, backup-restore, backup-delete.")] IReadOnlyList<string> AllowedActions);
 
 [Description("An action running or finished on the agent.")]
 public sealed record JobInfo(
