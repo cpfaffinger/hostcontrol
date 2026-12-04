@@ -195,6 +195,42 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Agent_accepts_connections_only_after_its_start_second()
+    {
+        // StartAsync returns after all hosted services, so the other tests cannot tell whether the server listened
+        // during the start second already. Watch the port while the agent starts.
+        var port = FreePort();
+        var config = new AgentConfig
+        {
+            ServerId = Guid.NewGuid().ToString(),
+            Name = "gate",
+            Listen = $"127.0.0.1:{port}",
+            HubPublicKeysPem = [Signing.ExportPublicPem(_hubKey)],
+            StagesRoot = _root,
+            ComposeRoot = _root,
+        };
+        await using var agent = AgentHost.Build(new AgentState(config, _agentKey), _runner, []);
+        var gate = agent.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>().OfType<StartSecondGate>().Single();
+        var starting = agent.StartAsync();
+        while (true)
+        {
+            try
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                break;
+            }
+            catch (SocketException)
+            {
+                Assert.False(starting.IsFaulted, starting.Exception?.ToString());
+                await Task.Delay(2);
+            }
+        }
+        Assert.True(gate.Passed.IsCompleted, "the agent accepted connections during its start second");
+        await starting;
+    }
+
+    [Fact]
     public async Task Stage_without_a_profile_gets_the_production_rules()
     {
         var dir = Directory.CreateDirectory(Path.Combine(_root, "stages", "legacy")).FullName;

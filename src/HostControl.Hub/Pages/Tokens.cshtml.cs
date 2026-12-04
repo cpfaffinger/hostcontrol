@@ -52,6 +52,11 @@ public sealed class TokensModel(UserManager<HubUser> users, HubDbContext db, Api
     {
         var user = await users.GetUserAsync(User);
         if (user is null) return Unauthorized();
+        if (!Lifetimes.Contains(days))
+        {
+            TempData["FlashError"] = "Ungültige Laufzeit.";
+            return RedirectToPage();
+        }
         var role = await ApiTokenService.RoleOfAsync(db, user.Id);
         var limited = servers is { Length: > 0 };
         IEnumerable<string> chosen = access switch
@@ -64,7 +69,7 @@ public sealed class TokensModel(UserManager<HubUser> users, HubDbContext db, Api
         if (limited && access is "read" or "write") chosen = chosen.Where(s => s is not (ApiScopes.UsersRead or ApiScopes.UsersWrite));
         try
         {
-            var created = await tokens.CreateAsync(user, role, name, chosen, servers ?? [], Lifetimes.Contains(days) && days > 0 ? TimeSpan.FromDays(days) : null);
+            var created = await tokens.CreateAsync(user, role, name, chosen, servers ?? [], days > 0 ? TimeSpan.FromDays(days) : null);
             await audit.WriteAsync("api-token-create", true,
                 detail: $"{created.Token.Name} ({created.Token.Prefix}…): {created.Token.Scopes}" + (limited ? $"; servers {servers!.Length}" : ""));
             TempData["NewToken"] = $"{created.Secret}|{created.Token.Name}";

@@ -18,7 +18,7 @@ public sealed record UnitSnapshot(IReadOnlyList<UnitSummary>? Units, string? Err
 /// Readers ask for a maximum age; an older list is fetched again, once per server however many readers ask at the
 /// same time (they all wait for the same call). <see cref="UnitRefreshService"/> keeps the lists warm.
 /// </summary>
-public sealed class UnitCache(IServiceScopeFactory scopes, ILogger<UnitCache> log)
+public sealed class UnitCache(IServiceScopeFactory scopes, IHostApplicationLifetime lifetime, ILogger<UnitCache> log)
 {
     /// <summary>How long one fetch waits for an agent. A dead agent behind Cloudflare can take far longer to fail.</summary>
     public static readonly TimeSpan AgentWait = TimeSpan.FromSeconds(8);
@@ -41,7 +41,8 @@ public sealed class UnitCache(IServiceScopeFactory scopes, ILogger<UnitCache> lo
         try
         {
             if (Get(serverId) is { } meanwhile && (meanwhile.Age <= maxAge || meanwhile.FetchedAt >= asked)) return meanwhile;
-            // Not bound to the reader: a fetch that has started finishes for those who wait behind it.
+            // Not bound to the reader: a fetch that has started finishes for those who wait behind it. It ends
+            // after AgentWait at the latest, or when the hub shuts down.
             return await FetchAsync(serverId);
         }
         finally
@@ -57,15 +58,22 @@ public sealed class UnitCache(IServiceScopeFactory scopes, ILogger<UnitCache> lo
             _snapshots.TryUpdate(serverId, known with { FetchedAt = DateTimeOffset.MinValue }, known);
     }
 
-    public void Forget(Guid serverId) => _snapshots.TryRemove(serverId, out _);
+    public void Forget(Guid serverId)
+    {
+        _snapshots.TryRemove(serverId, out _);
+        // A fetch that holds the gate keeps its own reference; later readers of a re-added server get a new one.
+        _gates.TryRemove(serverId, out _);
+    }
 
     private async Task<UnitSnapshot> FetchAsync(Guid serverId)
     {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
+        timeout.CancelAfter(AgentWait);
         try
         {
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
-            var server = await db.Servers.FirstOrDefaultAsync(s => s.Id == serverId);
+            var server = await db.Servers.FirstOrDefaultAsync(s => s.Id == serverId, timeout.Token);
             if (server is null)
             {
                 Forget(serverId);
@@ -73,7 +81,6 @@ public sealed class UnitCache(IServiceScopeFactory scopes, ILogger<UnitCache> lo
             }
             if (!server.IsEnrolled) return Store(serverId, new UnitSnapshot(null, "not enrolled yet", DateTimeOffset.UtcNow));
 
-            using var timeout = new CancellationTokenSource(AgentWait);
             var agents = scope.ServiceProvider.GetRequiredService<AgentClient>();
             var r = await agents.GetAsync(server, "v1/units", ProtocolJson.Default.ListUnitSummary, timeout.Token);
             var now = DateTimeOffset.UtcNow;
@@ -84,7 +91,8 @@ public sealed class UnitCache(IServiceScopeFactory scopes, ILogger<UnitCache> lo
             if (snapshot.Error is null) server.LastSeenAt = now;
             try
             {
-                await db.SaveChangesAsync();
+                // Not cut short by the agent's timeout: the answer is in, only the bookkeeping is left.
+                await db.SaveChangesAsync(lifetime.ApplicationStopping);
             }
             catch (DbUpdateConcurrencyException)
             {
@@ -92,10 +100,15 @@ public sealed class UnitCache(IServiceScopeFactory scopes, ILogger<UnitCache> lo
             }
             return Store(serverId, snapshot);
         }
+        catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+        {
+            return new UnitSnapshot(Get(serverId)?.Units, "hub is shutting down", DateTimeOffset.UtcNow);
+        }
         catch (Exception ex)
         {
+            // Details only in the log: exception texts can contain internals (connection strings, paths).
             log.LogWarning(ex, "unit list of server {Server} failed", serverId);
-            return Store(serverId, new UnitSnapshot(null, "hub error: " + ex.Message, DateTimeOffset.UtcNow));
+            return Store(serverId, new UnitSnapshot(null, "the hub could not read the unit list (see the hub log)", DateTimeOffset.UtcNow));
         }
     }
 

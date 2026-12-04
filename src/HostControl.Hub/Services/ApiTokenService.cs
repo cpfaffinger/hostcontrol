@@ -41,6 +41,9 @@ public sealed class ApiTokenService(HubDbContext db)
     {
         name = (name ?? "").Trim();
         if (name.Length is < 1 or > 60) throw new ArgumentException("Name: 1-60 Zeichen.");
+        // The name appears in the audit log as "user [name]" and on pages: no control characters or brackets.
+        if (name.Any(c => char.IsControl(c) || c is '[' or ']' or '|' or '<' or '>'))
+            throw new ArgumentException("Name: keine Steuerzeichen und keines von [ ] | < >.");
         var list = scopes.Distinct().ToList();
         if (list.Count == 0) throw new ArgumentException("Mindestens eine Berechtigung auswählen.");
         if (list.FirstOrDefault(s => ApiScopes.Find(s) is null) is { } unknown) throw new ArgumentException($"Unbekannte Berechtigung {unknown}.");

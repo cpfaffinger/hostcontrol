@@ -60,7 +60,8 @@ public static class ApiOpenApi
             {
                 op.Extensions ??= new Dictionary<string, IOpenApiExtension>();
                 op.Extensions["x-required-scope"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(scope.Scope));
-                op.Extensions["x-minimum-role"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(ApiScopes.Find(scope.Scope)!.Role));
+                if (ApiScopes.Find(scope.Scope) is { } known)
+                    op.Extensions["x-minimum-role"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(known.Role));
                 op.Extensions["x-all-servers-only"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(scope.Unrestricted));
                 if (scope.Production)
                     op.Extensions["x-production-scope"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(ApiScopes.ProductionControl));

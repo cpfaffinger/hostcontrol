@@ -37,10 +37,16 @@ public sealed class NonceCache
 /// <summary>Holds back the server start until the second in which the nonce cache started is over.</summary>
 public sealed class StartSecondGate(NonceCache nonces) : IHostedService
 {
+    private readonly TaskCompletionSource _passed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes once the start second is over.</summary>
+    public Task Passed => _passed.Task;
+
     public async Task StartAsync(CancellationToken ct)
     {
         while (Signing.Now() <= nonces.StartedAt)
             await Task.Delay(50, ct);
+        _passed.TrySetResult();
     }
 
     public Task StopAsync(CancellationToken ct) => Task.CompletedTask;

@@ -64,7 +64,9 @@ public sealed class ApiTokenAuthenticationHandler(
         var message = Context.Items[FailureKey] as string ?? "authentication required";
         var docs = hub.Value.PublicBase + HubApi.Prefix;
         Response.StatusCode = StatusCodes.Status401Unauthorized;
-        Response.Headers.WWWAuthenticate = $"Bearer realm=\"hostcontrol\", error=\"invalid_token\", error_description=\"{message}\"";
+        // A quoted-string: keep only characters that cannot end it or the header (the body has the full text).
+        var description = new string(message.Where(c => c >= ' ' && c != '"' && c != '\\' && c < 127).ToArray());
+        Response.Headers.WWWAuthenticate = $"Bearer realm=\"hostcontrol\", error=\"invalid_token\", error_description=\"{description}\"";
         // RFC 8631: where a client finds the description of this API.
         Response.Headers.Link = $"<{docs}/openapi.json>; rel=\"service-desc\", <{docs}/guide.md>; rel=\"service-doc\"";
         await Response.WriteAsJsonAsync(new ErrorResult($"{message}; API documentation: {docs}/guide.md"), ProtocolJson.Default.ErrorResult);
