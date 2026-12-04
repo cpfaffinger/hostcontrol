@@ -24,6 +24,7 @@ public static class Cli
     public static async Task<int> AdminAsync(IServiceProvider services, string[] args)
     {
         if (args is ["server-add", var serverName, var agentUrl]) return await ServerAddAsync(services, serverName, agentUrl);
+        if (args is ["server-url", var urlName, var newUrl]) return await ServerUrlAsync(services, urlName, newUrl);
         if (args is ["check", var checkName]) return await CheckAsync(services, checkName);
         if (args is ["update", var updateName]) return await UpdateAsync(services, updateName);
         var role = Roles.Admin; // the CLI runs as root on the hub host
@@ -38,6 +39,7 @@ public static class Cli
             Console.Error.WriteLine("""
                 usage: hostcontrol admin invite <name> [--role R]      create the user (role admin|operator|viewer, default admin) and print a one-time code
                        hostcontrol admin server-add <name> <agent-url>  register a server and print the agent install command
+                       hostcontrol admin server-url <name> <agent-url>  change the agent URL and print the command for the host
                        hostcontrol admin check <server>                 call the agent (signed) and list its units
                        hostcontrol admin update <server>|--all          bring the agent to the build this hub ships and wait for it
                 """);
@@ -125,6 +127,35 @@ public static class Cli
             if (status.State != AgentBuildState.Current) failed++;
         }
         return failed == 0 ? 0 : 1;
+    }
+
+    private static async Task<int> ServerUrlAsync(IServiceProvider services, string name, string agentUrl)
+    {
+        await using var scope = services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<HostControl.Hub.Data.HubDbContext>();
+        var servers = scope.ServiceProvider.GetRequiredService<ServerService>();
+        var server = db.Servers.FirstOrDefault(s => s.Name == name);
+        if (server is null)
+        {
+            Console.Error.WriteLine($"unknown server {name}");
+            return 1;
+        }
+        var old = server.AgentUrl;
+        if (!await servers.SetAgentUrlAsync(server, agentUrl))
+        {
+            Console.Error.WriteLine("agent-url: http(s) URL without path");
+            return 2;
+        }
+        // The running hub reads the URL from the database at every agent call.
+        if (server.AgentUrl != old)
+            await scope.ServiceProvider.GetRequiredService<AuditService>().WriteAsync("server-url", true, server: name, detail: $"{old} → {server.AgentUrl}", user: "cli");
+        Console.WriteLine($"{name}: agent url {server.AgentUrl}");
+        if (server.IsEnrolled)
+        {
+            Console.WriteLine("run as root on the server (keeps the registration, rewrites the nginx vhost):");
+            Console.WriteLine(servers.AgentUrlCommand(server));
+        }
+        return 0;
     }
 
     private static async Task<int> ServerAddAsync(IServiceProvider services, string name, string agentUrl)

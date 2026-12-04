@@ -297,6 +297,26 @@ public static class HubApi
                 "Removing the mark also needs production:control.")
             .Produces<ApiServer>().Errors(403, 404);
 
+        api.MapPut("/servers/{server}/agent-url", async ([Description("Server name or id.")] string server, ApiAgentUrlRequest body, HttpContext ctx,
+                HubDbContext db, ServerService servers, AuditService audit, UnitCache cache, AgentUpdater updater) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                var old = s.AgentUrl;
+                if (!await servers.SetAgentUrlAsync(s, body.AgentUrl))
+                    return Error(400, "agentUrl must be an http(s) URL without path, e.g. https://web1-agent.example.com");
+                if (s.AgentUrl != old)
+                {
+                    cache.Invalidate(s.Id);
+                    await audit.WriteAsync("server-url", true, server: s.Name, detail: $"{old} → {s.AgentUrl}");
+                }
+                return Results.Ok(new ApiAgentUrlChanged(ToApi(s, updater), s.IsEnrolled ? servers.AgentUrlCommand(s) : null));
+            })
+            .Scope(ApiScopes.ServersWrite)
+            .Doc("setAgentUrl", TagServers, "Change the agent URL",
+                "Changes the URL under which the hub calls the agent. The host must serve the new name too: run hostCommand there as root " +
+                "(the agent keeps its key), and point the DNS name at the host. Until both are done the agent is unreachable.")
+            .Produces<ApiAgentUrlChanged>().Errors(400, 404);
+
         api.MapGet("/servers/{server}/agent", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, AgentClient agents, AgentUpdater updater) =>
             {
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);

@@ -321,6 +321,32 @@ public sealed class HubApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Agent_url_can_be_moved_and_the_host_gets_a_command_without_secret()
+    {
+        var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite, ApiScopes.AuditRead]));
+        var original = (await admin.GetFromJsonAsync<ApiServer>("servers/web1"))!.AgentUrl;
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest("https://web1-agent.example.com/path"))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest("ftp://web1"))).StatusCode);
+
+        var moved = await admin.PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest("http://127.0.0.1:1/"));
+        Assert.Equal(HttpStatusCode.OK, moved.StatusCode);
+        var changed = (await moved.Content.ReadFromJsonAsync<ApiAgentUrlChanged>())!;
+        Assert.Equal("http://127.0.0.1:1", changed.Server.AgentUrl);
+        Assert.Contains("--agent-url http://127.0.0.1:1", changed.HostCommand);
+        Assert.DoesNotContain("TOKEN", changed.HostCommand);
+        // The hub calls the new address at once.
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await admin.GetAsync("servers/web1/agent")).StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest(original))).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.GetAsync("servers/web1/agent")).StatusCode);
+        var audit = await admin.GetStringAsync("audit?action=server-url");
+        Assert.Contains("http://127.0.0.1:1", audit);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await Client(await TokenAsync("alice", [ApiScopes.ServersRead])).PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest(original))).StatusCode);
+    }
+
+    [Fact]
     public async Task Demoted_owner_takes_the_write_scopes_of_the_token_along()
     {
         var token = await TokenAsync("olga", [ApiScopes.UnitsRead, ApiScopes.UnitsControl]);

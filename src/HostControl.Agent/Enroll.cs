@@ -87,15 +87,39 @@ public static class Enroll
     /// <summary>
     /// <c>hostcontrol-agent identity</c>: prints the stored registration in the same form as <c>enroll</c>, so the
     /// install script can update an enrolled host without a new token. Exit code 1 when the host is not enrolled.
+    /// <c>--agent-url URL</c> first stores a new address (after it was changed in the hub).
     /// </summary>
     public static int PrintIdentity(string[] args)
     {
-        var dir = args is ["--dir", var d] ? d : AgentConfig.DefaultDir;
+        var dir = AgentConfig.DefaultDir;
+        string? agentUrl = null;
+        for (var i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--dir" when i + 1 < args.Length: dir = args[++i]; break;
+                case "--agent-url" when i + 1 < args.Length: agentUrl = args[++i].TrimEnd('/'); break;
+                default:
+                    Console.Error.WriteLine("usage: hostcontrol-agent identity [--dir DIR] [--agent-url URL]");
+                    return 2;
+            }
+        }
+        if (agentUrl is not null && !(Uri.TryCreate(agentUrl, UriKind.Absolute, out var u) && u.Scheme is "https" or "http"
+                                       && u.PathAndQuery == "/" && string.IsNullOrEmpty(u.UserInfo)))
+        {
+            Console.Error.WriteLine("--agent-url must be an http(s) URL without path");
+            return 2;
+        }
         var config = AgentConfig.Load(dir);
         if (config is null || string.IsNullOrEmpty(config.ServerId) || !File.Exists(AgentConfig.KeyPath(dir)))
         {
             Console.Error.WriteLine($"not enrolled ({AgentConfig.ConfigPath(dir)})");
             return 1;
+        }
+        if (agentUrl is not null && config.AgentUrl != agentUrl)
+        {
+            config.AgentUrl = agentUrl;
+            config.Save(dir);
         }
         Print(config);
         return 0;

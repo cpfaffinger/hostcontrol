@@ -200,6 +200,7 @@ input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); }
 .search input { width: 300px; padding-left: 36px; }
 .code-input { font-family: var(--mono); font-size: 22px; letter-spacing: .14em; text-align: center; height: 52px; width: 100%; text-transform: uppercase; }
 .confirm-input { width: 12rem; }
+.url-input { width: min(100%, 26rem); }
 
 .segmented { display: flex; background: var(--track); border-radius: var(--radius-sm); padding: 3px; }
 .segmented button { height: 32px; padding: 0 14px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font: inherit; font-weight: 500; cursor: pointer; white-space: nowrap; }

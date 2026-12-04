@@ -196,6 +196,23 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
     }
 
     [Fact]
+    public void Identity_stores_a_new_agent_url_and_keeps_the_registration()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(_root, "agent-conf")).FullName;
+        var id = Guid.NewGuid().ToString();
+        new AgentConfig { ServerId = id, Name = "web9", AgentUrl = "https://web9-agent.old.example", Listen = "127.0.0.1:33041" }.Save(dir);
+        AgentConfig.SaveKey(dir, _agentKey);
+        var key = File.ReadAllText(AgentConfig.KeyPath(dir));
+
+        Assert.Equal(2, Enroll.PrintIdentity(["--dir", dir, "--agent-url", "https://web9-agent.example.com/x"]));
+        Assert.Equal(0, Enroll.PrintIdentity(["--dir", dir, "--agent-url", "https://web9-agent.example.com/"]));
+        var config = AgentConfig.Load(dir)!;
+        Assert.Equal("https://web9-agent.example.com", config.AgentUrl);
+        Assert.Equal(id, config.ServerId);
+        Assert.Equal(key, File.ReadAllText(AgentConfig.KeyPath(dir)));
+    }
+
+    [Fact]
     public async Task Agent_watches_no_files()
     {
         // A config file watch in the working directory "/" costs one inotify watch per directory of the host.

@@ -8,6 +8,8 @@
 #   --token TOKEN                    one-time token from the hub; better passed as $HOSTCONTROL_ENROLL_TOKEN, which
 #                                    other users cannot see in "ps". Registers the host again with a new key. Without a
 #                                    token an already registered host is updated.
+#   --agent-url URL                  new address of the agent (after it was changed in the hub); only without a token,
+#                                    which brings the hub's address anyway. Rewrites the vhost for the new name.
 #   --tls-cert PATH --tls-key PATH   certificate for the agent's nginx vhost (default: guessed, see below)
 #   --allow-from cloudflare|any      who may connect to the vhost (default cloudflare: the agent URL is proxied by
 #                                    Cloudflare; use "any" when the hub connects to this host directly)
@@ -32,11 +34,12 @@ say() { echo "==> $*"; }
 note() { echo "note: $*" >&2; }
 
 main() {
-  local HUB="" TOKEN="${HOSTCONTROL_ENROLL_TOKEN:-}" TLS_CERT="" TLS_KEY="" NGINX=1 ALLOW_FROM=cloudflare
+  local HUB="" TOKEN="${HOSTCONTROL_ENROLL_TOKEN:-}" NEW_URL="" TLS_CERT="" TLS_KEY="" NGINX=1 ALLOW_FROM=cloudflare
   while [ $# -gt 0 ]; do
     case "$1" in
       --hub) HUB="${2%/}"; shift 2 ;;
       --token) TOKEN="$2"; shift 2 ;;
+      --agent-url) NEW_URL="${2%/}"; shift 2 ;;
       --tls-cert) TLS_CERT="$2"; shift 2 ;;
       --tls-key) TLS_KEY="$2"; shift 2 ;;
       --allow-from) ALLOW_FROM="$2"; shift 2 ;;
@@ -44,9 +47,13 @@ main() {
       *) die "unknown option $1" ;;
     esac
   done
-  [ -n "$HUB" ] || die "usage: agent.sh --hub URL [--token TOKEN] [--tls-cert PATH --tls-key PATH] [--allow-from cloudflare|any] [--no-nginx]"
+  [ -n "$HUB" ] || die "usage: agent.sh --hub URL [--token TOKEN] [--agent-url URL] [--tls-cert PATH --tls-key PATH] [--allow-from cloudflare|any] [--no-nginx]"
   case "$ALLOW_FROM" in cloudflare|any) ;; *) die "--allow-from must be cloudflare or any" ;; esac
   [ -z "$TLS_CERT$TLS_KEY" ] || { [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ]; } || die "--tls-cert and --tls-key go together"
+  if [ -n "$NEW_URL" ]; then
+    [ -z "$TOKEN" ] || die "--agent-url only without a token (a registration takes the address from the hub)"
+    printf '%s' "$NEW_URL" | grep -qE '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$' || die "--agent-url must be an http(s) URL without path"
+  fi
   [ "$(id -u)" -eq 0 ] || die "run as root"
   command -v curl >/dev/null || die "curl is required"
   command -v docker >/dev/null || echo "warning: docker not found - the agent will report no containers" >&2
@@ -103,7 +110,7 @@ main() {
     out="$(HOSTCONTROL_ENROLL_TOKEN="$TOKEN" "$BIN" enroll --hub "$HUB" --dir "$CONF_DIR")" || die "enrollment failed"
   else
     say "already registered - keeping the registration (a token registers it again)"
-    out="$("$BIN" identity --dir "$CONF_DIR")" || die "cannot read the registration in $CONF_DIR - use a new install command from the hub"
+    out="$("$BIN" identity --dir "$CONF_DIR" ${NEW_URL:+--agent-url "$NEW_URL"})" || die "cannot read the registration in $CONF_DIR - use a new install command from the hub"
   fi
   local AGENT_URL PORT NAME
   AGENT_URL="$(printf '%s\n' "$out" | sed -n 's/^AGENT_URL=//p')"

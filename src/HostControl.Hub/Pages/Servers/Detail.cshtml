@@ -7,6 +7,7 @@
     var isAdmin = Roles.IsAdmin(User);
     var command = TempData["InstallCommand"] as string;
     var until = TempData["InstallUntil"] as string;
+    var urlCommand = TempData["AgentUrlCommand"] as string;
 }
 <nav class="crumbs" aria-label="Pfad"><a href="/Servers">Server</a><span aria-hidden="true">/</span><span>@s.Name</span></nav>
 
@@ -21,7 +22,17 @@
     <ol class="steps">
         <li class="step done">
             <span class="step-num" aria-label="erledigt"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7" /></svg></span>
-            <div class="step-body"><h2>Name und Agent-Adresse</h2><p class="wrap-any m0"><strong>@s.Name</strong> · <code>@s.AgentUrl</code></p></div>
+            <div class="step-body">
+                <h2>Name und Agent-Adresse</h2>
+                <p class="wrap-any m0"><strong>@s.Name</strong> · <code>@s.AgentUrl</code></p>
+                @if (isAdmin)
+                {
+                    <form method="post" asp-page-handler="AgentUrl" asp-route-id="@s.Id" class="inline mt-s">
+                        <input name="agentUrl" class="url-input" value="@s.AgentUrl" required aria-label="Agent-Adresse" autocomplete="off" spellcheck="false" />
+                        <button type="submit" class="btn sm">Adresse ändern</button>
+                    </form>
+                }
+            </div>
         </li>
         <li class="step @(Model.DnsResolves ? "done" : "current")">
             <span class="step-num">@if (Model.DnsResolves) { <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-label="erledigt"><path d="M5 12.5l4.5 4.5L19 7" /></svg> } else { <text>2</text> }</span>
@@ -129,6 +140,17 @@ else
                     <dt>Zuletzt erreicht</dt><dd>@Display.Time(s.LastSeenAt)</dd>
                 </dl>
             </section>
+            @if (urlCommand is not null)
+            {
+                <section class="card pad focus">
+                    <h2>Neue Adresse auf dem Server einrichten</h2>
+                    <p class="muted desc">Als root auf dem Server ausführen: Der Agent übernimmt <code>@s.AgentUrl</code> und nginx bekommt den vhost für den neuen Namen. Schlüssel und Anmeldung bleiben. Bis dahin ist der Agent unter der neuen Adresse nicht erreichbar; der DNS-Eintrag muss auch auf den Server zeigen.</p>
+                    <div class="code-block">
+                        <code id="url-cmd"><span class="prompt">$ </span>@urlCommand</code>
+                        <button type="button" class="btn sm" data-copy="url-cmd"><span>Kopieren</span></button>
+                    </div>
+                </section>
+            }
             @if (command is not null)
             {
                 <section class="card pad focus">
@@ -173,6 +195,14 @@ else
                     <form method="post" asp-page-handler="Production" asp-route-id="@s.Id" class="inline">
                         <input type="hidden" name="production" value="@(s.Production ? "false" : "true")" />
                         <button type="submit" class="btn sm @(s.Production ? "" : "danger")">@(s.Production ? "Markierung aufheben" : "Als Produktion markieren")</button>
+                    </form>
+                </section>
+                <section class="card pad">
+                    <h2>Agent-Adresse</h2>
+                    <p class="muted small desc">Unter dieser Adresse ruft der Hub den Agent. Nach dem Ändern zeigt die Seite den Befehl, der den Server auf die neue Adresse umstellt.</p>
+                    <form method="post" asp-page-handler="AgentUrl" asp-route-id="@s.Id" class="inline">
+                        <input name="agentUrl" class="url-input" value="@s.AgentUrl" required aria-label="Agent-Adresse" autocomplete="off" spellcheck="false" />
+                        <button type="submit" class="btn sm">Adresse ändern</button>
                     </form>
                 </section>
                 <section class="card pad">

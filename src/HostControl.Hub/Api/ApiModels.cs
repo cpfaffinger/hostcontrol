@@ -61,6 +61,14 @@ public sealed record ApiAddServerRequest(
 
 public sealed record ApiProductionRequest([property: Description("True: production server. Removing the mark also needs scope production:control.")] bool Production);
 
+public sealed record ApiAgentUrlRequest([property: Description("New http(s) URL of the agent without path, e.g. https://web1-agent.example.com.")] string AgentUrl);
+
+[Description("The server with its new agent URL and what the host needs for it.")]
+public sealed record ApiAgentUrlChanged(
+    ApiServer Server,
+    [property: Description("Run as root on the enrolled host: stores the new URL in the agent config and rewrites its nginx vhost. " +
+        "No secret; null for a server that is not enrolled yet (its install command already uses the new URL).")] string? HostCommand);
+
 [Description("A new server and the command that installs and enrolls its agent.")]
 public sealed record ApiServerCreated(
     ApiServer Server,
