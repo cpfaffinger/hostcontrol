@@ -80,10 +80,16 @@ public static class HubApi
 
     private static IResult NotEnrolled(Server s) => Error(409, $"server {s.Name} is not enrolled yet (run its install command)");
 
-    /// <summary>Errors the agent decided on keep their status; transport and signature problems become 502.</summary>
+    /// <summary>
+    /// Errors the agent decided on keep their status; transport and signature problems become 503. Not 502:
+    /// Cloudflare replaces a 502 from the origin with its own plain-text page, and the caller loses the JSON error.
+    /// </summary>
     private static IResult AgentError<T>(AgentResult<T> r) => r.Status is 400 or 403 or 404 or 409 or 428
         ? Error(r.Status, r.Error ?? $"agent answered {r.Status}")
-        : Error(502, "agent: " + (r.Error ?? $"HTTP {r.Status}"));
+        : Error(AgentUnavailable, "agent: " + (r.Error ?? $"HTTP {r.Status}"));
+
+    /// <summary>The agent (or Cloudflare for DNS) could not be reached or failed; retry after a few seconds.</summary>
+    private const int AgentUnavailable = StatusCodes.Status503ServiceUnavailable;
 
     private static bool ValidUnit(string kind, string name) => UnitKinds.IsValid(kind) && name.Length is > 0 and <= 128;
 
@@ -224,7 +230,9 @@ public static class HubApi
         api.MapGet("/servers/{server}", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, AgentUpdater updater) =>
                 await FindServerAsync(db, ctx, server) is { } s ? Results.Ok(ToApi(s, updater)) : ServerNotFound(server))
             .Scope(ApiScopes.ServersRead)
-            .Doc("getServer", TagServers, "Get a server", "Stored data of one server. Does not contact the agent; see getAgentStatus for a live check.")
+            .Doc("getServer", TagServers, "Get a server",
+                "Stored data of one server. Does not contact the agent: build is what the hub last learned (see build.checkedAt; the hub checks " +
+                "every agent at its start and every 30 minutes, and after updates). getAgentStatus asks the agent live.")
             .Produces<ApiServer>().Errors(404);
 
         api.MapDelete("/servers/{server}", async ([Description("Server name or id.")] string server,
@@ -260,12 +268,13 @@ public static class HubApi
                 s.Hostname = info.Hostname;
                 await db.SaveChangesAsync();
                 var build = updater.Observe(s, info);
-                return Results.Ok(new ApiAgentStatus(info, Build(build)!, Math.Round((info.Now - DateTimeOffset.UtcNow).TotalSeconds, 1)));
+                // + 0.0 turns a rounded -0 into 0.
+                return Results.Ok(new ApiAgentStatus(info, Build(build)!, Math.Round((info.Now - DateTimeOffset.UtcNow).TotalSeconds, 1) + 0.0));
             })
             .Scope(ApiScopes.ServersRead)
             .Doc("getAgentStatus", TagServers, "Check the agent live",
                 "Calls the agent: host name, versions, docker, disk space, clock skew and whether its build is current.")
-            .Produces<ApiAgentStatus>().Errors(404, 409, 502);
+            .Produces<ApiAgentStatus>().Errors(404, 409, 503);
 
         api.MapPost("/servers/{server}/agent/update", async ([Description("Server name or id.")] string server,
                 [Description("Seconds to wait for the update to finish (0-120, default 0)."), Range(0, 120)] int? wait, HttpContext ctx, HubDbContext db, AgentUpdater updater) =>
@@ -305,11 +314,11 @@ public static class HubApi
                 var host = DnsService.HostOf(s.AgentUrl);
                 var error = await dns.CreateCnameAsync(host, target, ctx.RequestAborted);
                 await audit.WriteAsync("dns-create", error is null, server: s.Name, detail: error ?? $"{host} → {target}");
-                return error is null ? Results.Ok(new ApiMessage($"created {host} → {target}")) : Error(502, "DNS: " + error);
+                return error is null ? Results.Ok(new ApiMessage($"created {host} → {target}")) : Error(AgentUnavailable, "DNS: " + error);
             })
             .Scope(ApiScopes.ServersWrite)
             .Doc("createDnsRecord", TagServers, "Create the agent DNS record", "Creates the proxied CNAME of the agent host name at Cloudflare.")
-            .Produces<ApiMessage>().Errors(404, 409, 502);
+            .Produces<ApiMessage>().Errors(404, 409, 503);
     }
 
     private static void MapUnits(RouteGroupBuilder api)
@@ -343,7 +352,7 @@ public static class HubApi
             })
             .Scope(ApiScopes.UnitsRead)
             .Doc("listUnits", TagUnits, "List units of a server", "Dockerweb stages and compose projects on the server with state, health and containers.")
-            .Produces<List<UnitSummary>>().Errors(404, 409, 502);
+            .Produces<List<UnitSummary>>().Errors(404, 409, 503);
 
         api.MapGet("/servers/{server}/units/{kind}/{name}", async ([Description("Server name or id.")] string server,
                 [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, HttpContext ctx, HubDbContext db, AgentClient agents) =>
@@ -358,7 +367,7 @@ public static class HubApi
             .Doc("getUnit", TagUnits, "Get a unit",
                 "State, containers, backups (slots 0-9), environment (secrets masked) and allowedActions: the actions the agent permits for this unit. " +
                 "Production units (profile prd) refuse backup deletion and need confirmation for stop, restart and restore.")
-            .Produces<UnitDetail>().Errors(404, 409, 502);
+            .Produces<UnitDetail>().Errors(404, 409, 503);
 
         api.MapGet("/servers/{server}/units/{kind}/{name}/logs", async ([Description("Server name or id.")] string server,
                 [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name,
@@ -373,7 +382,7 @@ public static class HubApi
             })
             .Scope(ApiScopes.LogsRead)
             .Doc("getUnitLogs", TagUnits, "Read container logs", "The last lines of the unit's container logs (docker compose logs), as one text.")
-            .Produces<LogResult>().Errors(404, 409, 502);
+            .Produces<LogResult>().Errors(404, 409, 503);
 
         foreach (var action in new[] { "start", "stop", "restart" })
         {
@@ -394,7 +403,7 @@ public static class HubApi
                     "On production units stop and restart need {\"confirm\": \"<unit name>\"} in the body, otherwise 428. " +
                     "409: another job of the unit is still running.")
                 .Accepts<ActionRequest>(isOptional: true, "application/json")
-                .Produces<JobInfo>(202).Errors(403, 404, 409, 428, 502);
+                .Produces<JobInfo>(202).Errors(403, 404, 409, 428, 503);
         }
     }
 
@@ -423,7 +432,7 @@ public static class HubApi
                 .Doc(op == "save" ? "saveBackup" : "restoreBackup", TagBackups, op == "save" ? "Save a backup" : "Restore a backup",
                     doc + " Dockerweb stages only. Answers 202 with the job; follow it with getJob. 409: another job of the unit is still running.")
                 .Accepts<ActionRequest>(isOptional: true, "application/json")
-                .Produces<JobInfo>(202).Errors(400, 403, 404, 409, 428, 502);
+                .Produces<JobInfo>(202).Errors(400, 403, 404, 409, 428, 503);
         }
 
         api.MapDelete("/servers/{server}/units/{kind}/{name}/backups/{slot:int}", async ([Description("Server name or id.")] string server,
@@ -441,7 +450,7 @@ public static class HubApi
             .Scope(ApiScopes.BackupsWrite)
             .Doc("deleteBackup", TagBackups, "Delete a backup",
                 "Deletes the files of the slot. Refused (403) on production units and (409) while a job of the unit runs.")
-            .Produces<ApiMessage>().Errors(400, 403, 404, 409, 502);
+            .Produces<ApiMessage>().Errors(400, 403, 404, 409, 503);
 
         api.MapGet("/servers/{server}/jobs/{jobId}", async ([Description("Server name or id.")] string server,
                 [Description("Job id from the 202 answer of an action.")] string jobId,
@@ -460,7 +469,7 @@ public static class HubApi
                     {
                         if (audited.TryMarkAudited(s.Id, jobId))
                             await audit.WriteAsync($"{job.Action}-done", job.State == JobStates.Succeeded, server: s.Name, unit: $"{job.Kind}/{job.Name}",
-                                detail: $"exit {job.ExitCode}");
+                                detail: $"job {job.Id}, exit {job.ExitCode}");
                         return Results.Ok(job);
                     }
                     if (DateTimeOffset.UtcNow >= deadline) return Results.Ok(job);
@@ -470,7 +479,7 @@ public static class HubApi
             .Scope(ApiScopes.UnitsRead)
             .Doc("getJob", TagJobs, "Get a job",
                 "State (running, succeeded, failed), exit code and output of a job. Finished jobs are kept for 24 h; a job is gone (404) after an agent restart.")
-            .Produces<JobInfo>().Errors(400, 404, 409, 502);
+            .Produces<JobInfo>().Errors(400, 404, 409, 503);
     }
 
     private static async Task<IResult> JobStartedAsync(AuditService audit, Server s, string kind, string name, string action, AgentResult<JobInfo> r)

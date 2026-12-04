@@ -63,10 +63,38 @@ Missing scope: `403` with a message naming the scope.
   containers then still need time. Afterwards poll `getUnit` every few seconds until `summary.state` is `running`
   and `summary.health` is `healthy` (or null, when the unit has no health check). This usually takes 5-60 s;
   `unhealthy` or no change after a few minutes means something is wrong: read the logs.
-- **States** of a unit: `running`, `partial` (some containers down), `stopped`, `missing` (no containers).
-  `health`: `healthy`, `unhealthy`, `starting` or null.
+- **States** of a unit: `running`, `partial` (some containers down), `stopped` (containers exist, none runs),
+  `missing` (no containers). Stopping removes the containers, so a stopped unit normally shows `state: missing`
+  with `unitActive: inactive`. `health`: `healthy`, `unhealthy`, `starting` or null (no health check).
+- **Logs** (`.../logs?tail=N`): the last N lines of each container of the unit, since the container was created.
+  Right after a start there are only a few lines.
+
+## Agents and their updates
+
+Each server's agent runs the build the hub ships. The hub checks every agent when it starts and every 30 minutes
+and **updates outdated agents by itself** (audit user `auto`); admins can also order it with
+`POST /servers/{server}/agent/update`. The hub never updates an agent while a job of one of its units runs. During
+an update the agent restarts and is unreachable for up to a minute: calls for that server then answer `503`.
+Wait a few seconds and retry. Results of finished jobs are lost with the restart.
+
+`GET /servers/{server}/agent` asks the agent live (host, Docker version, disk space, clock skew, build).
+`GET /servers/{server}` shows what the hub last learned (`build.checkedAt`). `build.state`:
+
+| State | Meaning | What to do |
+|---|---|---|
+| `current` | runs the hub's build | nothing |
+| `outdated` | an update is due | nothing, the hub orders it (or `agent/update`) |
+| `updating` | update in progress | wait up to a minute |
+| `failed` | the last update failed, see `build.detail` | tell an admin; `agent/update` retries |
+| `unsupported` | too old to be updated remotely | an admin runs the install command once |
+| `unreachable` | the agent did not answer | check again later; tell an admin if it lasts |
+| `unknown` | not checked since the hub started | call `GET /servers/{server}/agent` |
+
+Compare builds by `info.revision` (commit id); `info.version` changes only with releases.
 
 ## Typical workflows
+
+In the workflows, paths are relative to `/api/v1`.
 
 **Overview**: `GET /units` lists the units of all servers in one call (agents that do not answer within 8 s show
 `units: null` and an `error`). Lists are never paged. To look at one unit you know by name, call `getUnit`
@@ -91,8 +119,9 @@ GET /api/v1/servers/web1/units/dockerweb/shop      # repeat until healthy
 **Back up before a risky change**: `getUnit` → pick a free slot (a number 0-9 not in `backups`) →
 `POST .../backups/{slot}/save` (no body) → wait for the job → `getUnit` shows the slot in `backups`.
 
-**Investigate a problem**: `getUnit` (state, health, containers) → `getUnitLogs?tail=300` → `listAudit?server=web1`
-for recent changes.
+**Investigate a problem**: `GET /servers/web1/units/dockerweb/shop` (state, health, containers) →
+`GET /servers/web1/units/dockerweb/shop/logs?tail=300` → `GET /audit?server=web1&unit=dockerweb/shop` for recent
+changes.
 
 **Add a server** (admin): `POST /servers {"name": "web2", "agentUrl": "https://web2-agent.example.com"}` → run the
 returned `installCommand` as root on the host → poll `GET /servers/web2` until `enrolled` is true.
@@ -113,13 +142,14 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | Action | Written when |
 |---|---|
 | `start`, `stop`, `restart`, `backup-save N`, `backup-restore N` | the action was sent to the agent (`success` false: refused) |
-| the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish (when someone polled it); `detail` has the exit code |
+| the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish; `detail` is `job <id>, exit <code>` |
 | `backup-delete N` | a backup was deleted |
 | `server-add`, `server-delete`, `server-token`, `server-check`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
 | `user-invite`, `user-role`, `user-delete`, `login`, `passkey-add`, `api-token-create`, `api-token-revoke`, ... | users and sign-in |
 
 The `action` filter matches the start of the name: `action=backup-restore` finds restores and their `-done`
-entries.
+entries. A `-done` entry is written when the job's end is observed, through `getJob` or the web UI showing the
+job; poll your jobs to the end so the log is complete.
 
 ## Errors
 
@@ -134,7 +164,10 @@ Every error is JSON `{"error": "message"}`.
 | 409 | server not enrolled, another job of the unit is running, or a rule like "at least one admin" |
 | 428 | confirmation needed (see above) |
 | 429 | rate limit: wait and retry |
-| 502 | the agent could not be reached or answered with an error |
+| 503 | the agent could not be reached (e.g. it is updating) or failed: retry after a few seconds |
+
+A `502` or `504` with a plain-text or HTML body does not come from the API but from the proxy in front of the hub
+(the hub is restarting): retry after a few seconds.
 
 ## Rules for automated callers
 

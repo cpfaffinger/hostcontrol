@@ -33,7 +33,7 @@ public sealed record ApiServer(
 
 [Description("Whether the agent runs the build the hub ships.")]
 public sealed record ApiBuild(
-    [property: Description("unknown, current, outdated, updating, failed, unsupported (needs the install command once) or unreachable.")] AgentBuildState State,
+    [property: Description("current: runs the hub's build. outdated: an update is due (the hub orders it itself). updating: in progress, the agent is unreachable for up to a minute. failed: the last update failed (see detail). unsupported: too old for remote updates, run the install command once. unreachable: the agent did not answer. unknown: not checked yet.")] AgentBuildState State,
     [property: Description("What the state means.")] string Text,
     [property: Description("The hub's own message, with the reason when an update failed or the agent was unreachable (German).")] string? Detail,
     [property: Description("Short commit id of the agent build.")] string? Revision,
@@ -69,7 +69,16 @@ public sealed record ApiInstallCommand(
 
 public sealed record ApiMessage(string Message);
 
-public sealed record ApiAuditEntry(long Id, DateTimeOffset At, string? User, string Action, string? Server, string? Unit, string? Detail, bool Success);
+[Description("One entry of the audit log.")]
+public sealed record ApiAuditEntry(
+    [property: Description("Increasing id; use it with ?before= to page back.")] long Id,
+    [property: Description("When the hub wrote the entry. For -done entries: when the hub saw the job finished, not the job's finishedAt.")] DateTimeOffset At,
+    [property: Description("Who: user name, with the token name in brackets for API calls (\"alice [deploy-bot]\"); \"auto\" for the hub itself, \"agent\" for enrollments, \"cli\" for the command line.")] string? User,
+    [property: Description("What, e.g. restart, restart-done, backup-save 3, server-add; see the guide for the list.")] string Action,
+    [property: Description("Server name.")] string? Server,
+    [property: Description("Unit as kind/name.")] string? Unit,
+    [property: Description("Details: \"job <id>\" for started actions, \"job <id>, exit <code>\" for -done entries, else the reason or the change.")] string? Detail,
+    [property: Description("False when the action was refused or failed.")] bool Success);
 
 public sealed record ApiUser(
     string Id,

@@ -53,7 +53,7 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         if (job.State != JobStates.Running && audited.TryMarkAudited(ServerId, id))
         {
             await audit.WriteAsync($"{job.Action}-done", job.State == JobStates.Succeeded, server: Server!.Name, unit: UnitLabel,
-                detail: $"exit {job.ExitCode}");
+                detail: $"job {id}, exit {job.ExitCode}");
         }
         return new JsonResult(new { job.Action, job.State, job.ExitCode, job.Output, job.FinishedAt });
     }

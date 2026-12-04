@@ -155,6 +155,9 @@ app.Use(async (ctx, next) =>
     h["Referrer-Policy"] = "same-origin";
     h["X-Frame-Options"] = "DENY";
     h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+    // RFC 8631: a client that starts at any URL of the hub (even the redirect of "/") finds the API description.
+    if (!ctx.Request.Path.StartsWithSegments(HubApi.Prefix))
+        h["Link"] = $"<{HubApi.Prefix}/openapi.json>; rel=\"service-desc\", <{HubApi.Prefix}/guide.md>; rel=\"service-doc\"";
     await next();
 });
 app.UseStaticFiles();
