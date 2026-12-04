@@ -249,7 +249,7 @@ public static class HubApi
             {
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
-                var run = updater.StartUpdate(s.Id, ctx.User.Identity?.Name);
+                var run = updater.StartUpdate(s.Id, $"{ctx.User.Identity?.Name} [{Caller(ctx).TokenName}]");
                 var seconds = Math.Clamp(wait ?? 0, 0, 120);
                 if (await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(seconds), ctx.RequestAborted)) == run)
                     return Results.Ok(Build(await run));
