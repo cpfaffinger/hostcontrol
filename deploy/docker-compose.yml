@@ -27,6 +27,10 @@ services:
       Hub__AgentProductionUpdateDelayMinutes: ${HOSTCONTROL_AGENT_PRODUCTION_UPDATE_DELAY_MINUTES:-60}
       # The hub refreshes the unit lists of all servers this often, so the overview opens at once (0: off).
       Hub__UnitRefreshSeconds: ${HOSTCONTROL_UNIT_REFRESH_SECONDS:-60}
+      # Monitor of the agents: default mail recipients and sender ({host} = host name) for servers where it is switched on.
+      Hub__MonitorMailTo: ${HOSTCONTROL_MONITOR_MAIL_TO:-}
+      Hub__MonitorMailFrom: ${HOSTCONTROL_MONITOR_MAIL_FROM:-}
+      Hub__MonitorRefreshSeconds: ${HOSTCONTROL_MONITOR_REFRESH_SECONDS:-60}
       # Optional: create agent DNS records automatically (Cloudflare API token with DNS edit on that zone).
       Hub__Dns__CloudflareApiToken: ${HOSTCONTROL_DNS_CLOUDFLARE_TOKEN:-}
       Hub__Dns__ZoneId: ${HOSTCONTROL_DNS_ZONE_ID:-}

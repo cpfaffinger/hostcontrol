@@ -54,7 +54,7 @@ public sealed class HubApiTests : IAsyncLifetime
             StagesRoot = stages,
             ComposeRoot = compose,
         };
-        _agent = AgentHost.Build(new AgentState(config, _agentKey), _runner, []);
+        _agent = AgentHost.Build(new AgentState(config, _agentKey), _runner, [], monitor: new MonitorOptions(Directory.CreateDirectory(Path.Combine(_root, "monitor")).FullName));
         await _agent.StartAsync();
 
         var hubPort = AgentRoundTripTests.FreePort();
@@ -64,7 +64,12 @@ public sealed class HubApiTests : IAsyncLifetime
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.WebHost.UseUrls(_base);
         var s = builder.Services;
-        s.Configure<HubOptions>(o => o.PublicUrl = _base);
+        s.Configure<HubOptions>(o =>
+        {
+            o.PublicUrl = _base;
+            o.MonitorMailTo = "ops@example.com";
+            o.MonitorMailFrom = "{host}@example.com";
+        });
         s.AddDbContext<HubDbContext>(o => o.UseInMemoryDatabase("api-" + _web1));
         s.AddIdentityCore<HubUser>(o => o.Stores.SchemaVersion = IdentitySchemaVersions.Version3)
             .AddRoles<IdentityRole>().AddEntityFrameworkStores<HubDbContext>();
@@ -82,6 +87,8 @@ public sealed class HubApiTests : IAsyncLifetime
         s.AddSingleton(new AgentBinaries(Path.Combine(_root, "shipped")));
         s.AddSingleton<AgentUpdater>();
         s.AddSingleton<UnitCache>();
+        s.AddSingleton<MonitorCache>();
+        s.AddScoped<MonitorService>();
         s.AddHubApi(options);
         _hub = builder.Build();
         _hub.UseRouting();
@@ -344,6 +351,52 @@ public sealed class HubApiTests : IAsyncLifetime
         Assert.Contains("http://127.0.0.1:1", audit);
         Assert.Equal(HttpStatusCode.Forbidden,
             (await Client(await TokenAsync("alice", [ApiScopes.ServersRead])).PutAsJsonAsync("servers/web1/agent-url", new ApiAgentUrlRequest(original))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Monitor_settings_go_to_the_agent_and_its_events_into_the_audit_log()
+    {
+        var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite, ApiScopes.AuditRead]));
+        var status = await admin.GetFromJsonAsync<MonitorStatus>("servers/web1/monitor");
+        Assert.False(status!.Settings.Enabled);
+        Assert.Null(status.Pulseservice);
+
+        var refused = await admin.PutAsJsonAsync("servers/web1/monitor", new MonitorSettings(Enabled: true, IntervalSeconds: 5));
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        Assert.Contains("intervalSeconds", await ErrorOf(refused));
+
+        var saved = await admin.PutAsJsonAsync("servers/web1/monitor",
+            new MonitorSettings(Enabled: true, Checks: [new MonitorCheck("dockerweb/shop", "http://127.0.0.1:1/health", AutoRestart: false)]));
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+        var settings = (await saved.Content.ReadFromJsonAsync<MonitorStatus>())!.Settings;
+        Assert.True(settings.Enabled);
+        Assert.Equal(["ops@example.com"], settings.MailTo); // the hub's default recipients
+        Assert.Equal("{host}@example.com", settings.MailFrom);
+        Assert.Equal("http://127.0.0.1:1/health", Assert.Single(settings.Checks!).Url);
+        Assert.True((await admin.GetFromJsonAsync<MonitorStatus>("servers/web1/monitor"))!.Settings.Enabled);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await admin.GetAsync("servers/down/monitor")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.GetAsync("servers/web2/monitor")).StatusCode);
+        var viewer = Client(await TokenAsync("vic", [ApiScopes.ServersRead]));
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("servers/web1/monitor")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PutAsJsonAsync("servers/web1/monitor", settings)).StatusCode);
+
+        // The monitor's events reach the audit log once each, with the time they happened.
+        var at = DateTimeOffset.UtcNow.AddMinutes(-3);
+        MonitorEvent[] events = [new(1, at, "dockerweb/shop", "restarted", "HTTP 502 - neu gestartet, läuft wieder"), new(2, at.AddMinutes(1), "dockerweb/shop", "recovered", "läuft wieder")];
+        await using (var scope = _hub!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+            var audit = scope.ServiceProvider.GetRequiredService<AuditService>();
+            var server = await db.Servers.FindAsync(_web1);
+            await MonitorRefreshService.ImportEventsAsync(db, audit, server!, events);
+            await MonitorRefreshService.ImportEventsAsync(db, audit, server!, events);
+            Assert.Equal(2, server!.MonitorEventId);
+        }
+        var entries = await admin.GetFromJsonAsync<List<ApiAuditEntry>>("audit?action=monitor-");
+        Assert.Equal(["monitor-recovered", "monitor-restarted", "monitor-settings", "monitor-settings"], entries!.Select(e => e.Action));
+        Assert.Equal("monitor", entries[1].User);
+        Assert.Equal("dockerweb/shop", entries[1].Unit);
     }
 
     [Fact]

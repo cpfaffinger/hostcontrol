@@ -102,6 +102,28 @@ name must point at the host. Until both are done, calls for that server answer `
 
 Compare builds by `info.revision` (commit id); `info.version` changes only with releases.
 
+## Monitoring
+
+Every agent watches the units of its host itself, also while the hub is down (`GET /servers/{server}/monitor`).
+A unit is checked by a local `url` (must answer 2xx) or, without one, by its containers (running, not
+`unhealthy`). After `attempts` failures in a row the agent restarts it through its systemd service, at most
+`maxRestarts` times per `restartWindowMinutes`, and mails `mailTo`. `units[].status`:
+
+| Status | Meaning |
+|---|---|
+| `ok` | healthy |
+| `failing` | down and not restarted (autoRestart off, or the restart failed) |
+| `restarted` | restarted by the monitor, not healthy yet |
+| `suspended` | restart limit reached; the agent waits for a person |
+| `stopped` | its systemd service is not active: stopped on purpose, not checked |
+| `busy` | a job of the unit or an agent update runs; skipped this round |
+| `off`, `pending` | not watched / not checked yet |
+
+A unit in `failing` or `suspended` needs a person: look at its logs and recent changes (see **Investigate a
+problem**) instead of restarting it in a loop. To change the settings, `GET` them, change the fields and `PUT`
+the whole `settings` object back (`PUT /servers/{server}/monitor`, scope `servers:write`). The monitor's own
+events (restarts, recoveries) are in the audit log as user `monitor`.
+
 ## Typical workflows
 
 In the workflows, paths are relative to `/api/v1`.
@@ -157,6 +179,8 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish; `detail` is `job <id>, exit <code>` |
 | `backup-delete N` | a backup was deleted |
 | `server-add`, `server-delete`, `server-token`, `server-check`, `server-production`, `server-url`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
+| `monitor-settings`, `monitor-test-mail`, `pulseservice-cron` | monitor administration |
+| `monitor-down`, `monitor-restarted`, `monitor-restart-failed`, `monitor-suspended`, `monitor-recovered`, `monitor-mail-failed` | written by the agent's monitor (user `monitor`), with the time it happened |
 | `user-invite`, `user-role`, `user-delete`, `login`, `passkey-add`, `api-token-create`, `api-token-revoke`, ... | users and sign-in |
 
 The `action` filter matches the start of the name: `action=backup-restore` finds restores and their `-done`

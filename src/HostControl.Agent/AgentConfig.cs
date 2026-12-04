@@ -50,7 +50,7 @@ public sealed class AgentConfig
     /// Writes the file so that it is never readable by others (not even for a moment) and replaces the old
     /// one in a single step, so a crash cannot leave half a key or half a config behind.
     /// </summary>
-    private static void WriteOwnerOnly(string path, string content)
+    internal static void WriteOwnerOnly(string path, string content)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = path + ".new";

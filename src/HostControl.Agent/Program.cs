@@ -43,7 +43,7 @@ static async Task<int> Serve(string[] args)
     }
     var state = new AgentState(config, key);
 
-    var app = AgentHost.Build(state, new ProcessRunner(), args);
+    var app = AgentHost.Build(state, new ProcessRunner(), args, monitor: new MonitorOptions(dir));
     app.Logger.LogInformation("hostcontrol-agent {Version} ({Revision}) for server {Name} ({Id}) listening on {Listen}",
         ProtocolInfo.ProductVersion, ProtocolInfo.Revision ?? "local build", config.Name, config.ServerId, config.Listen);
     await app.RunAsync();
@@ -56,7 +56,7 @@ namespace HostControl.Agent
     {
         /// <summary>Builds the agent web app; the listen address comes from the config unless <paramref name="listenOverride"/> is given (tests).</summary>
         public static WebApplication Build(AgentState state, IProcessRunner runner, string[] args, string? listenOverride = null,
-            SelfUpdateOptions? selfUpdate = null)
+            SelfUpdateOptions? selfUpdate = null, MonitorOptions? monitor = null)
         {
             // systemd starts the agent in "/". Watching appsettings.json there makes .NET put an inotify watch on
             // every directory of the host (all root watches on a web server with many sites), so the content root
@@ -91,6 +91,11 @@ namespace HostControl.Agent
             builder.Services.AddSingleton<UnitOperations>();
             builder.Services.AddSingleton(selfUpdate ?? new SelfUpdateOptions());
             builder.Services.AddSingleton<SelfUpdater>();
+            // Without options (tests) the monitor keeps its files in a temporary directory, never in the real config directory.
+            builder.Services.AddSingleton(monitor ?? new MonitorOptions(Directory.CreateTempSubdirectory("hostcontrol-monitor").FullName));
+            builder.Services.AddSingleton<UnitMonitor>();
+            builder.Services.AddHostedService(sp => sp.GetRequiredService<UnitMonitor>());
+            builder.Services.AddSingleton<Pulseservice>();
 
             var app = builder.Build();
             app.UseMiddleware<SignatureMiddleware>();
@@ -178,6 +183,44 @@ namespace HostControl.Agent
                 catch (System.Text.Json.JsonException) { return Error("invalid request body", StatusCodes.Status400BadRequest); }
                 var (job, status, error) = updater.Start(body);
                 return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: status) : Error(error!, status);
+            });
+
+            // The monitor runs on the host itself (see UnitMonitor); the hub reads and changes its settings here.
+            v1.MapGet("/monitor", async (UnitMonitor monitor, Pulseservice pulse, CancellationToken ct) =>
+                Results.Json(monitor.Status(await pulse.ReadAsync(ct)), ProtocolJson.Default.MonitorStatus));
+
+            v1.MapPut("/monitor", async (HttpRequest req, UnitMonitor monitor, Pulseservice pulse, CancellationToken ct) =>
+            {
+                MonitorSettings? body;
+                try { body = await req.ReadFromJsonAsync(ProtocolJson.Default.MonitorSettings, ct); }
+                catch (System.Text.Json.JsonException) { return Error("invalid request body", StatusCodes.Status400BadRequest); }
+                var (settings, error) = UnitMonitor.Normalize(body);
+                if (settings is null) return Error(error!, StatusCodes.Status400BadRequest);
+                monitor.Apply(settings);
+                return Results.Json(monitor.Status(await pulse.ReadAsync(ct)), ProtocolJson.Default.MonitorStatus);
+            });
+
+            v1.MapPost("/monitor/test-mail", async (HttpRequest req, UnitMonitor monitor, AgentState state, CancellationToken ct) =>
+            {
+                MailTestRequest? body = null;
+                if (req.Body is MemoryStream { Length: > 0 } || req.ContentLength > 0)
+                {
+                    try { body = await req.ReadFromJsonAsync(ProtocolJson.Default.MailTestRequest, ct); }
+                    catch (System.Text.Json.JsonException) { return Error("invalid request body", StatusCodes.Status400BadRequest); }
+                }
+                var to = string.IsNullOrWhiteSpace(body?.To) ? monitor.Settings.MailTo ?? [] : [body!.To!.Trim()];
+                if (to.Count == 0) return Error("no recipient: set mailTo first or pass one", StatusCodes.Status400BadRequest);
+                var (ok, err) = await monitor.SendMailAsync(monitor.Settings, to, $"[HostControl] {state.Config.Name}: Testmail der Überwachung",
+                    $"Diese Testmail hat der HostControl-Agent auf {state.Config.Name} ({Dns.GetHostName()}) über das lokale sendmail verschickt.\n" +
+                    "So kommen auch die Meldungen der Überwachung an.", null, ct);
+                return ok ? Results.Json(new ErrorResult("sent to " + string.Join(", ", to)), ProtocolJson.Default.ErrorResult) : Error(err!, StatusCodes.Status502BadGateway);
+            });
+
+            v1.MapPost("/monitor/pulseservice/{action}", async (string action, Pulseservice pulse, CancellationToken ct) =>
+            {
+                if (action is not ("disable" or "enable")) return Error("unknown action", StatusCodes.Status404NotFound);
+                var (ok, text) = await pulse.SetCronAsync(action == "enable", ct);
+                return ok ? Results.Json(new ErrorResult(text), ProtocolJson.Default.ErrorResult) : Error(text, StatusCodes.Status500InternalServerError);
             });
 
             v1.MapGet("/jobs/{id}", (string id, JobManager jobs) =>

@@ -301,7 +301,7 @@ public sealed class AgentUpdateTests : IAsyncLifetime
     private sealed class VersionRunner : IProcessRunner
     {
         public Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
-            Action<string>? onLine = null, CancellationToken ct = default) =>
+            Action<string>? onLine = null, CancellationToken ct = default, string? input = null) =>
             Task.FromResult(new ProcResult(0, args is ["version", ..] ? "hostcontrol-agent 9.9.9 (api 2, linux-x64)\n" : "", false));
     }
 

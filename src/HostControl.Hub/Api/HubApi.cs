@@ -268,6 +268,7 @@ public static class HubApi
                 db.Servers.Remove(s);
                 await db.SaveChangesAsync();
                 cache.Forget(s.Id);
+                ctx.RequestServices.GetRequiredService<MonitorCache>().Forget(s.Id);
                 await audit.WriteAsync("server-delete", true, server: s.Name);
                 return Results.Ok(new ApiMessage($"server {s.Name} removed from the hub (the agent on the host keeps running until uninstalled)"));
             })
@@ -296,6 +297,45 @@ public static class HubApi
                 "API actions on its units need scope production:control, and automatic agent updates reach it only after the other servers. " +
                 "Removing the mark also needs production:control.")
             .Produces<ApiServer>().Errors(403, 404);
+
+        api.MapGet("/servers/{server}/monitor", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, MonitorService monitors) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var (status, error) = await monitors.GetAsync(s, ctx.RequestAborted);
+                return status is not null ? Results.Ok(status) : Error(503, error!);
+            })
+            .Scope(ApiScopes.ServersRead)
+            .Doc("getMonitor", TagServers, "Monitor settings and state",
+                "The agent watches the units of its host itself (also while the hub is down): settings, per unit its check and status " +
+                "(ok, failing, restarted, suspended, stopped, busy, off, pending), the latest events, and the old pulseservice script if present.")
+            .Produces<MonitorStatus>().Errors(404, 409, 503);
+
+        api.MapPut("/servers/{server}/monitor", async ([Description("Server name or id.")] string server, MonitorSettings body, HttpContext ctx, HubDbContext db, MonitorService monitors) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var (status, error, refused) = await monitors.SaveAsync(s, body, $"{(body.Enabled ? "on" : "off")}, {body.Checks?.Count ?? 0} checks", ctx.RequestAborted);
+                return status is not null ? Results.Ok(status) : Error(refused ? 400 : 503, error!);
+            })
+            .Scope(ApiScopes.ServersWrite)
+            .Doc("setMonitor", TagServers, "Change the monitor settings",
+                "Replaces all settings (read them with getMonitor first and send them back changed). A unit without its own entry in checks is watched " +
+                "by its containers when watchAll is true. When enabled without mailTo, the hub's default recipients are filled in.")
+            .Produces<MonitorStatus>().Errors(400, 404, 409, 503);
+
+        api.MapPost("/servers/{server}/monitor/test-mail", async ([Description("Server name or id.")] string server,
+                [Description("Recipient; default: the monitor's mailTo.")] string? to, HttpContext ctx, HubDbContext db, MonitorService monitors) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var (ok, text) = await monitors.TestMailAsync(s, to, ctx.RequestAborted);
+                return ok ? Results.Ok(new ApiMessage(text)) : Error(503, text);
+            })
+            .Scope(ApiScopes.ServersWrite)
+            .Doc("testMonitorMail", TagServers, "Send a test mail from the agent",
+                "The agent sends it through the host's sendmail, the same way as its alert mails.")
+            .Produces<ApiMessage>().Errors(404, 409, 503);
 
         api.MapPut("/servers/{server}/agent-url", async ([Description("Server name or id.")] string server, ApiAgentUrlRequest body, HttpContext ctx,
                 HubDbContext db, ServerService servers, AuditService audit, UnitCache cache, AgentUpdater updater) =>

@@ -441,3 +441,13 @@ pre.log .st4 { color: #F2C063; font-weight: 600; } pre.log .st5 { color: #FF8F86
 /* ---------- overview: cards reload one by one ---------- */
 .server-card .refresh-note { display: none; }
 .server-card.refreshing .refresh-note { display: inline; }
+
+/* Monitor page */
+fieldset.bare { border: 0; padding: 0; margin: 0; min-width: 0; }
+.card-title-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.plain-list { margin: 6px 0 0; padding-left: 18px; }
+.kpi-value.small-value { font-size: 20px; }
+.monitor-table .url-input { width: 100%; min-width: 16rem; }
+.monitor-table .url-input.dim { opacity: .45; }
+.monitor-table td { vertical-align: top; }
+.unit-row .mon-badge { margin-left: 6px; }

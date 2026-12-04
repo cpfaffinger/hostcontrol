@@ -86,7 +86,7 @@ public sealed record ApiMessage(string Message);
 public sealed record ApiAuditEntry(
     [property: Description("Increasing id; use it with ?before= to page back.")] long Id,
     [property: Description("When the hub wrote the entry. For -done entries: when the hub saw the job finished, not the job's finishedAt.")] DateTimeOffset At,
-    [property: Description("Who: user name, with the token name in brackets for API calls (\"alice [deploy-bot]\"); \"auto\" for the hub itself, \"agent\" for enrollments, \"cli\" for the command line.")] string? User,
+    [property: Description("Who: user name, with the token name in brackets for API calls (\"alice [deploy-bot]\"); \"auto\" for the hub itself, \"agent\" for enrollments, \"monitor\" for the agents' monitor, \"cli\" for the command line.")] string? User,
     [property: Description("What, e.g. restart, restart-done, backup-save 3, server-add; see the guide for the list.")] string Action,
     [property: Description("Server name.")] string? Server,
     [property: Description("Unit as kind/name.")] string? Unit,

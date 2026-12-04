@@ -10,9 +10,12 @@ public sealed record ProcResult(int ExitCode, string Output, bool TimedOut)
 
 public interface IProcessRunner
 {
-    /// <summary>Runs a program with a fixed argument list (never through a shell). stdout and stderr are merged.</summary>
+    /// <summary>
+    /// Runs a program with a fixed argument list (never through a shell). stdout and stderr are merged;
+    /// <paramref name="input"/> is written to its stdin (closed right away without).
+    /// </summary>
     Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
-        Action<string>? onLine = null, CancellationToken ct = default);
+        Action<string>? onLine = null, CancellationToken ct = default, string? input = null);
 }
 
 public sealed class ProcessRunner : IProcessRunner
@@ -23,7 +26,7 @@ public sealed class ProcessRunner : IProcessRunner
     public const int CannotStart = 127;
 
     public async Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
-        Action<string>? onLine = null, CancellationToken ct = default)
+        Action<string>? onLine = null, CancellationToken ct = default, string? input = null)
     {
         var psi = new ProcessStartInfo(file)
         {
@@ -61,6 +64,11 @@ public sealed class ProcessRunner : IProcessRunner
         catch (Exception ex)
         {
             return new ProcResult(CannotStart, $"cannot start {file}: {ex.Message}\n", false);
+        }
+        if (input is not null)
+        {
+            try { await proc.StandardInput.WriteAsync(input); }
+            catch (IOException) { /* the program exited without reading it all */ }
         }
         proc.StandardInput.Close();
         proc.BeginOutputReadLine();

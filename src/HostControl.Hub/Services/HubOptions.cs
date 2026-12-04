@@ -36,6 +36,21 @@ public sealed class HubOptions
     /// </summary>
     public int UnitRefreshSeconds { get; set; } = 60;
 
+    /// <summary>
+    /// Seconds between two fetches of every agent's monitor state; new monitor events go into the audit log.
+    /// 0: not fetched in the background.
+    /// </summary>
+    public int MonitorRefreshSeconds { get; set; } = 60;
+
+    /// <summary>Recipients (comma separated) put into the monitor settings of a server when its monitor is switched on without any.</summary>
+    public string MonitorMailTo { get; set; } = "";
+
+    /// <summary>Sender of the monitor mails, {host} becomes the host name (e.g. {host}@example.com); empty: hostcontrol@{host}.</summary>
+    public string MonitorMailFrom { get; set; } = "";
+
+    public IReadOnlyList<string> MonitorMailToList =>
+        MonitorMailTo.Split([',', ';', ' ', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
     /// <summary>Directory for Data Protection keys (must survive container updates).</summary>
     public string DataPath { get; set; } = "/data";
 

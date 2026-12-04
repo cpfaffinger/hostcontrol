@@ -27,6 +27,16 @@ public sealed class AgentClient(IHttpClientFactory httpFactory, IHubSigningKey k
         SendAsync(server, HttpMethod.Post, "v1/agent/update",
             JsonSerializer.SerializeToUtf8Bytes(new UpdateRequest(sha256), ProtocolJson.Default.UpdateRequest), ProtocolJson.Default.JobInfo, ct);
 
+    /// <summary>Replaces the monitor settings of the agent; answers with its new status (400 when the agent refuses them).</summary>
+    public Task<AgentResult<MonitorStatus>> SetMonitorAsync(Server server, MonitorSettings settings, CancellationToken ct) =>
+        SendAsync(server, HttpMethod.Put, "v1/monitor",
+            JsonSerializer.SerializeToUtf8Bytes(settings, ProtocolJson.Default.MonitorSettings), ProtocolJson.Default.MonitorStatus, ct);
+
+    /// <summary>Lets the agent send a test mail through its sendmail (to the configured recipients, or <paramref name="to"/>).</summary>
+    public Task<AgentResult<ErrorResult>> TestMailAsync(Server server, string? to, CancellationToken ct) =>
+        SendAsync(server, HttpMethod.Post, "v1/monitor/test-mail",
+            JsonSerializer.SerializeToUtf8Bytes(new MailTestRequest(to), ProtocolJson.Default.MailTestRequest), ProtocolJson.Default.ErrorResult, ct);
+
     private async Task<AgentResult<T>> SendAsync<T>(Server server, HttpMethod method, string path, byte[]? body, JsonTypeInfo<T> type, CancellationToken ct)
     {
         if (server.AgentPublicKeyPem is null) return AgentResult<T>.Fail(0, "server is not enrolled yet");

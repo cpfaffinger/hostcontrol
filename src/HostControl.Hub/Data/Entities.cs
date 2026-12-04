@@ -43,6 +43,9 @@ public sealed class Server
     /// </summary>
     public bool Production { get; set; }
 
+    /// <summary>Id of the newest monitor event of the agent that is in the audit log (see MonitorRefreshService).</summary>
+    public long? MonitorEventId { get; set; }
+
     public bool IsEnrolled => AgentPublicKeyPem is not null;
 }
 

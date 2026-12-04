@@ -392,7 +392,7 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         public const string Id2 = "2a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
 
         public Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
-            Action<string>? onLine = null, CancellationToken ct = default)
+            Action<string>? onLine = null, CancellationToken ct = default, string? input = null)
         {
             var line = file + " " + string.Join(' ', args);
             if (workDir is not null && file == "docker" && args[0] == "compose") line += " @" + Path.GetFileName(workDir);
