@@ -12,11 +12,13 @@ public sealed class NonceCache
     /// <summary>
     /// The cache starts empty with every process. Requests signed before this moment may have been seen by the
     /// previous process, so they are refused: a request recorded shortly before a restart (every update restarts
-    /// the agent) could otherwise be sent again while its timestamp is still fresh.
+    /// the agent) could otherwise be sent again while its timestamp is still fresh. Timestamps have whole seconds,
+    /// so the start second itself counts as "before": <see cref="StartSecondGate"/> keeps the agent from taking
+    /// requests until that second is over, so no request signed after the start is refused.
     /// </summary>
     public long StartedAt { get; init; } = Signing.Now();
 
-    public bool IsBeforeStart(long timestamp) => timestamp < StartedAt;
+    public bool IsBeforeStart(long timestamp) => timestamp <= StartedAt;
 
     public bool TryAdd(string nonce)
     {
@@ -30,6 +32,18 @@ public sealed class NonceCache
         }
         return _seen.TryAdd(nonce, now);
     }
+}
+
+/// <summary>Holds back the server start until the second in which the nonce cache started is over.</summary>
+public sealed class StartSecondGate(NonceCache nonces) : IHostedService
+{
+    public async Task StartAsync(CancellationToken ct)
+    {
+        while (Signing.Now() <= nonces.StartedAt)
+            await Task.Delay(50, ct);
+    }
+
+    public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>
