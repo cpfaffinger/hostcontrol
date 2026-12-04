@@ -24,7 +24,7 @@
     {
         <form method="post" asp-page="/Tokens" asp-page-handler="Revoke" class="inline confirm-form" data-confirm="Token @t.Name widerrufen? Werkzeuge, die ihn benutzen, verlieren sofort den Zugriff.">
             <input type="hidden" name="id" value="@t.Id" />
-            <button type="submit" class="btn sm danger">Widerrufen</button>
+            <button type="submit" class="btn sm danger">@Icon.Svg("ban")Widerrufen</button>
         </form>
     }
 </div>

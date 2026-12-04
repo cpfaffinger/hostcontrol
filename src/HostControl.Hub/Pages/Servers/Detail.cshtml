@@ -1,6 +1,7 @@
 @page "/Servers/{id:guid}"
 @model HostControl.Hub.Pages.Servers.DetailModel
 @inject HostControl.Hub.Services.MonitorCache Monitors
+@inject HostControl.Hub.Services.UnitCache UnitLists
 @{
     var s = Model.Server!;
     ViewData["Title"] = s.Name;
@@ -30,7 +31,7 @@
                 {
                     <form method="post" asp-page-handler="AgentUrl" asp-route-id="@s.Id" class="inline mt-s">
                         <input name="agentUrl" class="url-input" value="@s.AgentUrl" required aria-label="Agent-Adresse" autocomplete="off" spellcheck="false" />
-                        <button type="submit" class="btn sm">Adresse ändern</button>
+                        <button type="submit" class="btn sm">@Icon.Svg("pencil")Adresse ändern</button>
                     </form>
                 }
             </div>
@@ -49,9 +50,9 @@
                     <div class="inline">
                         @if (isAdmin && Model.DnsAutomatic)
                         {
-                            <form method="post" asp-page-handler="Dns" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary sm">DNS-Eintrag anlegen</button></form>
+                            <form method="post" asp-page-handler="Dns" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary sm">@Icon.Svg("globe")DNS-Eintrag anlegen</button></form>
                         }
-                        <a class="btn sm" href="/Servers/@s.Id">Erneut prüfen</a>
+                        <a class="btn sm" href="/Servers/@s.Id">@Icon.Svg("refresh")Erneut prüfen</a>
                     </div>
                 }
             </div>
@@ -69,7 +70,7 @@
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5a1 1 0 0 1 1-1h10" /></svg><span>Kopieren</span></button>
                     </div>
                     <div class="inline mt-s">
-                        <button type="button" class="btn sm" data-share="install-cmd">Teilen …</button>
+                        <button type="button" class="btn sm" data-share="install-cmd">@Icon.Svg("share")Teilen …</button>
                     </div>
                 }
                 else
@@ -77,7 +78,7 @@
                     <p>Der Befehl enthält ein Einmal-Token und wird nur direkt nach dem Erzeugen angezeigt.</p>
                     @if (isAdmin)
                     {
-                        <form method="post" asp-page-handler="Token" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary sm">Installationsbefehl erzeugen</button></form>
+                        <form method="post" asp-page-handler="Token" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary sm">@Icon.Svg("terminal")Installationsbefehl erzeugen</button></form>
                     }
                 }
                 <div class="status-line" data-enroll-status="/Servers/@s.Id?handler=Status" role="status">
@@ -93,6 +94,8 @@
 }
 else
 {
+    var mon = Monitors.Get(s.Id);
+    var unitList = UnitLists.Get(s.Id)?.Units;
     <div class="page-head">
         <div>
             <div class="title-row">
@@ -104,133 +107,195 @@ else
             <p class="sub wrap-any">@s.AgentUrl</p>
         </div>
         <div class="toolbar">
-            <form method="post" asp-page-handler="Check" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary">Verbindung prüfen</button></form>
-            <a class="btn" href="/?q=@s.Name">Units ansehen</a>
+            <a class="btn" href="/?q=@s.Name">@Icon.Svg("list")Units</a>
+            <a class="btn" href="/Servers/@s.Id/Monitor">@Icon.Svg("pulse")Überwachung</a>
+            <form method="post" asp-page-handler="Check" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary">@Icon.Svg("activity")Verbindung prüfen</button></form>
         </div>
     </div>
     @if (s.LastError is not null)
     {
         <div class="flash error" role="alert">@s.LastError</div>
     }
-    <div class="layout">
-        <div class="main">
-            <section class="card pad">
-                <h2 class="mb">Agent</h2>
-                <dl class="facts two">
-                    <dt>Hostname</dt><dd>@(s.Hostname ?? "–")</dd>
-                    <dt>System</dt><dd>@(s.Os ?? "–")</dd>
-                    <dt>Architektur</dt><dd>@(s.Arch ?? "–")</dd>
-                    <dt>Version</dt><dd>@(s.AgentVersion ?? "–")</dd>
-                    <dt>Build</dt>
-                    <dd>
-                        @if (Model.Build is { } build)
-                        {
-                            <span class="mono">@(build.Revision ?? "–")</span> <span class="badge @Display.Tone(build.State)" title="geprüft @Display.Time(build.At)"><span class="dot"></span>@build.Text</span>
-                        }
-                        else
-                        {
-                            <span class="muted">noch nicht geprüft</span>
-                        }
-                    </dd>
-                    @if (Model.Info is { } info)
+    @if (urlCommand is not null)
+    {
+        <section class="card pad focus">
+            <h2>Neue Adresse auf dem Server einrichten</h2>
+            <p class="muted desc">Als root auf dem Server ausführen: Der Agent übernimmt <code>@s.AgentUrl</code> und nginx bekommt den vhost für den neuen Namen. Schlüssel und Anmeldung bleiben. Bis dahin ist der Agent unter der neuen Adresse nicht erreichbar; der DNS-Eintrag muss auch auf den Server zeigen.</p>
+            <div class="code-block">
+                <code id="url-cmd"><span class="prompt">$ </span>@urlCommand</code>
+                <button type="button" class="btn sm" data-copy="url-cmd">@Icon.Svg("copy")<span>Kopieren</span></button>
+            </div>
+        </section>
+    }
+    @if (command is not null)
+    {
+        <section class="card pad focus">
+            <h2>Agent neu installieren</h2>
+            <p class="muted desc">Als root auf dem Server ausführen. Einmal verwendbar, gültig bis @until; ersetzt Schlüssel und Agent-Version.</p>
+            <div class="code-block">
+                <code id="install-cmd"><span class="prompt">$ </span>@command</code>
+                <button type="button" class="btn sm" data-copy="install-cmd">@Icon.Svg("copy")<span>Kopieren</span></button>
+            </div>
+        </section>
+    }
+
+    <div class="server-grid">
+        <div class="col">
+        <section class="card pad">
+            <div class="card-title-row">
+                <h2 class="m0">@Icon.Svg("server", 18) Agent</h2>
+                @if (isAdmin)
+                {
+                    <form method="post" asp-page-handler="Update" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn sm" disabled="@(Model.Build?.State is AgentBuildState.Current or AgentBuildState.Updating)">@Icon.Svg("download")Jetzt aktualisieren</button></form>
+                }
+            </div>
+            <dl class="facts two mt">
+                <dt>Hostname</dt><dd>@(s.Hostname ?? "–")</dd>
+                <dt>System</dt><dd>@(s.Os ?? "–")</dd>
+                <dt>Architektur</dt><dd>@(s.Arch ?? "–")</dd>
+                <dt>Version</dt><dd>@(s.AgentVersion ?? "–")</dd>
+                <dt>Build</dt>
+                <dd>
+                    @if (Model.Build is { } build)
                     {
-                        <dt>Docker</dt><dd>@(info.DockerVersion ?? "–")</dd>
-                        <dt>Platte /</dt><dd>@Display.Bytes(info.DiskFreeBytes) frei von @Display.Bytes(info.DiskTotalBytes)</dd>
+                        <span class="mono">@(build.Revision ?? "–")</span> <span class="badge @Display.Tone(build.State)" title="geprüft @Display.Time(build.At)"><span class="dot"></span>@build.Text</span>
                     }
-                    <dt>Angebunden</dt><dd>@Display.Time(s.EnrolledAt)</dd>
-                    <dt>Zuletzt erreicht</dt><dd>@Display.Time(s.LastSeenAt)</dd>
-                </dl>
-            </section>
-            @if (urlCommand is not null)
+                    else
+                    {
+                        <span class="muted">noch nicht geprüft</span>
+                    }
+                </dd>
+                @if (Model.Info is { } info)
+                {
+                    <dt>Docker</dt><dd>@(info.DockerVersion ?? "–")</dd>
+                    <dt>Platte /</dt><dd>@Display.Bytes(info.DiskFreeBytes) frei von @Display.Bytes(info.DiskTotalBytes)</dd>
+                }
+                <dt>Angebunden</dt><dd>@Display.Time(s.EnrolledAt)</dd>
+                <dt>Zuletzt erreicht</dt><dd>@Display.Time(s.LastSeenAt)</dd>
+            </dl>
+            <p class="muted xs mt m0">
+                @if (Model.AutoUpdate)
+                {
+                    <text>Updates kommen automatisch nach jedem Hub-Update und alle @Model.UpdateIntervalMinutes Minuten@(s.Production ? $", als Produktionsserver erst nach {Model.ProductionUpdateDelayMinutes} Minuten Bewährung auf den anderen" : "").</text>
+                }
+                else
+                {
+                    <text>Automatische Updates sind aus (<code>HOSTCONTROL_AGENT_AUTO_UPDATE</code>); aktualisiert wird nur mit dem Knopf.</text>
+                }
+            </p>
+        </section>
+
+        <section class="card pad">
+            <div class="card-title-row">
+                <h2 class="m0">@Icon.Svg("pulse", 18) Überwachung</h2>
+                @if (mon?.Status is { } ms) { <span class="badge @(!ms.Settings.Enabled ? "neutral" : mon.Problems > 0 ? "bad" : "ok")"><span class="dot"></span>@(!ms.Settings.Enabled ? "aus" : mon.Problems > 0 ? $"{mon.Problems} gestört" : "an")</span> }
+            </div>
+            @if (mon?.Status is { } st)
             {
-                <section class="card pad focus">
-                    <h2>Neue Adresse auf dem Server einrichten</h2>
-                    <p class="muted desc">Als root auf dem Server ausführen: Der Agent übernimmt <code>@s.AgentUrl</code> und nginx bekommt den vhost für den neuen Namen. Schlüssel und Anmeldung bleiben. Bis dahin ist der Agent unter der neuen Adresse nicht erreichbar; der DNS-Eintrag muss auch auf den Server zeigen.</p>
-                    <div class="code-block">
-                        <code id="url-cmd"><span class="prompt">$ </span>@urlCommand</code>
-                        <button type="button" class="btn sm" data-copy="url-cmd"><span>Kopieren</span></button>
-                    </div>
-                </section>
+                var watched = st.Units.Count(u => u.Mode != "off" && u.Status != "stopped");
+                <div class="mini-kpis mt">
+                    <div><span>Überwacht</span><strong>@watched</strong></div>
+                    <div><span>Gestört</span><strong class="@(mon.Problems > 0 ? "bad" : "")">@mon.Problems</strong></div>
+                    <div><span>Neustarts (Fenster)</span><strong>@st.Units.Sum(u => u.Restarts)</strong></div>
+                    <div><span>Letzte Runde</span><strong class="sm-text">@(st.LastRunAt is null ? "–" : Display.Ago(st.LastRunAt))</strong></div>
+                </div>
+                var trouble = st.Units.Where(u => Display.IsMonitorProblem(u.Status)).ToList();
+                @if (trouble.Count > 0)
+                {
+                    <ul class="plain-list small mt-s">
+                        @foreach (var u in trouble) { <li><code>@u.Unit</code> – @Display.Monitor(u.Status).Text@(u.Detail is null ? "" : ": " + u.Detail)</li> }
+                    </ul>
+                }
+                @if (st.Pulseservice is { CronActive: true })
+                {
+                    <p class="small warn-text mt-s m0">Auf diesem Server läuft noch pulseservice – in der Überwachung übernehmen und abschalten.</p>
+                }
+                else if (!st.Settings.Enabled)
+                {
+                    <p class="muted small mt-s m0">Der Agent kann seine Units selbst prüfen, gestörte neu starten und Mails schicken.</p>
+                }
             }
-            @if (command is not null)
+            else
             {
-                <section class="card pad focus">
-                    <h2>Agent neu installieren</h2>
-                    <p class="muted desc">Als root auf dem Server ausführen. Einmal verwendbar, gültig bis @until; ersetzt Schlüssel und Agent-Version.</p>
-                    <div class="code-block">
-                        <code id="install-cmd"><span class="prompt">$ </span>@command</code>
-                        <button type="button" class="btn sm" data-copy="install-cmd"><span>Kopieren</span></button>
-                    </div>
-                </section>
+                <p class="muted small mt-s">@(mon?.Error ?? "Noch kein Stand – öffne die Überwachung.")</p>
             }
+            <a class="btn sm mt" href="/Servers/@s.Id/Monitor">@Icon.Svg("arrow-right")Überwachung öffnen</a>
+        </section>
+
         </div>
+        <div class="col">
+        <section class="card pad">
+            <div class="card-title-row">
+                <h2 class="m0">@Icon.Svg("list", 18) Units</h2>
+                <a class="small" href="/?q=@s.Name">alle ansehen</a>
+            </div>
+            @if (unitList is { } ul)
+            {
+                var problemUnits = ul.Where(Display.IsProblem).ToList();
+                <div class="mini-kpis mt">
+                    <div><span>Units</span><strong>@ul.Count</strong></div>
+                    <div><span>Laufen</span><strong class="ok">@ul.Count(u => u.State == "running")</strong></div>
+                    <div><span>Ohne Container</span><strong>@ul.Count(Display.IsDormant)</strong></div>
+                    <div><span>Auffällig</span><strong class="@(problemUnits.Count > 0 ? "bad" : "")">@problemUnits.Count</strong></div>
+                </div>
+                @if (problemUnits.Count > 0)
+                {
+                    <ul class="plain-list small mt-s">
+                        @foreach (var u in problemUnits) { <li><a href="/Units/@s.Id/@u.Kind/@u.Name">@u.Name</a> – @Display.StateLabel(u)</li> }
+                    </ul>
+                }
+            }
+            else
+            {
+                <p class="muted small mt-s m0">Die Liste wird geladen, sobald die Übersicht den Server abgefragt hat.</p>
+            }
+        </section>
+
         @if (isAdmin)
         {
-            <aside class="side">
-                @{
-                    var mon = Monitors.Get(s.Id);
-                }
-                <section class="card pad">
-                    <div class="card-title-row"><h2 class="m0">Überwachung</h2>
-                        @if (mon?.Status is { } ms) { <span class="badge @(!ms.Settings.Enabled ? "neutral" : mon.Problems > 0 ? "bad" : "ok")"><span class="dot"></span>@(!ms.Settings.Enabled ? "aus" : mon.Problems > 0 ? $"{mon.Problems} gestört" : "an")</span> }
-                    </div>
-                    <p class="muted small desc mt-s">Der Agent prüft seine Units selbst, startet gestörte neu und mailt. Löst pulseservice ab@(mon?.Status?.Pulseservice is { CronActive: true } ? " – hier läuft pulseservice noch" : "").</p>
-                    <a class="btn sm" href="/Servers/@s.Id/Monitor">Überwachung öffnen</a>
-                </section>
-                <section class="card pad">
-                    <h2>Agent-Update</h2>
-                    <p class="muted small desc">
-                        @if (Model.AutoUpdate)
-                        {
-                            <text>Der Hub hält den Agent von selbst auf seinem eigenen Stand: nach jedem Hub-Update und alle @Model.UpdateIntervalMinutes Minuten. Der Agent lädt das Programm vom Hub, prüft die Prüfsumme aus dem signierten Auftrag und startet neu.</text>
-                        }
-                        else
-                        {
-                            <text>Automatische Updates sind abgeschaltet (<code>HOSTCONTROL_AGENT_AUTO_UPDATE</code>). Der Hub prüft den Stand nur; aktualisiert wird mit dem Knopf.</text>
-                        }
-                    </p>
-                    <form method="post" asp-page-handler="Update" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn sm" disabled="@(Model.Build?.State is AgentBuildState.Current or AgentBuildState.Updating)">Jetzt aktualisieren</button></form>
-                </section>
-                <section class="card pad">
-                    <h2>Produktionsserver</h2>
-                    <p class="muted small desc">
+            <section class="card pad">
+                <h2 class="m0">@Icon.Svg("shield", 18) Einstellungen</h2>
+                <div class="setting-block">
+                    <div class="setting-head"><strong>Produktionsserver</strong>@if (s.Production) { <span class="badge prd">Produktion</span> }</div>
+                    <p class="muted xs m0">
                         @if (s.Production)
                         {
-                            <text>Alle Units hier gelten als Produktion: Stoppen, Neustart und Wiederherstellen brauchen den Unit-Namen als Bestätigung, Backups werden nicht gelöscht, API-Token brauchen zusätzlich <code>production:control</code>. Agent-Updates kommen erst nach @Model.ProductionUpdateDelayMinutes Minuten Bewährung auf den anderen Servern.</text>
+                            <text>Stoppen, Neustart und Wiederherstellen brauchen den Unit-Namen, Backups werden nicht gelöscht, API-Token brauchen <code>production:control</code>, Agent-Updates kommen zuletzt.</text>
                         }
                         else
                         {
-                            <text>Nicht als Produktion markiert. Geschützt sind hier nur dockerweb-Stages mit Profil prd.</text>
+                            <text>Nicht markiert: geschützt sind nur dockerweb-Stages mit Profil prd.</text>
                         }
                     </p>
-                    <form method="post" asp-page-handler="Production" asp-route-id="@s.Id" class="inline">
+                    <form method="post" asp-page-handler="Production" asp-route-id="@s.Id" class="inline mt-s">
                         <input type="hidden" name="production" value="@(s.Production ? "false" : "true")" />
-                        <button type="submit" class="btn sm @(s.Production ? "" : "danger")">@(s.Production ? "Markierung aufheben" : "Als Produktion markieren")</button>
+                        <button type="submit" class="btn sm @(s.Production ? "" : "danger")">@Icon.Svg(s.Production ? "shield-off" : "shield")@(s.Production ? "Markierung aufheben" : "Als Produktion markieren")</button>
                     </form>
-                </section>
-                <section class="card pad">
-                    <h2>Agent-Adresse</h2>
-                    <p class="muted small desc">Unter dieser Adresse ruft der Hub den Agent. Nach dem Ändern zeigt die Seite den Befehl, der den Server auf die neue Adresse umstellt.</p>
-                    <form method="post" asp-page-handler="AgentUrl" asp-route-id="@s.Id" class="inline">
+                </div>
+                <div class="setting-block">
+                    <div class="setting-head"><strong>Agent-Adresse</strong></div>
+                    <p class="muted xs m0">Danach zeigt die Seite den Befehl, der den Server auf die neue Adresse umstellt.</p>
+                    <form method="post" asp-page-handler="AgentUrl" asp-route-id="@s.Id" class="inline mt-s">
                         <input name="agentUrl" class="url-input" value="@s.AgentUrl" required aria-label="Agent-Adresse" autocomplete="off" spellcheck="false" />
-                        <button type="submit" class="btn sm">Adresse ändern</button>
+                        <button type="submit" class="btn sm">@Icon.Svg("pencil")Ändern</button>
                     </form>
-                </section>
-                <section class="card pad">
-                    <h2>Agent neu anbinden</h2>
-                    <p class="muted small desc">Erzeugt einen neuen Installationsbefehl. Der Agent bekommt dabei einen neuen Schlüssel.</p>
-                    <form method="post" asp-page-handler="Token" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn sm">Installationsbefehl erzeugen</button></form>
-                </section>
-                <section class="card pad warn-zone">
-                    <h2>Server entfernen</h2>
-                    <p class="muted small desc">Nur aus dem Hub. Auf dem Server danach <code>systemctl disable --now hostcontrol-agent</code>.</p>
-                    <form method="post" asp-page-handler="Delete" asp-route-id="@s.Id" class="inline">
+                </div>
+                <div class="setting-block">
+                    <div class="setting-head"><strong>Agent neu anbinden</strong></div>
+                    <p class="muted xs m0">Neuer Installationsbefehl; der Agent bekommt einen neuen Schlüssel.</p>
+                    <form method="post" asp-page-handler="Token" asp-route-id="@s.Id" class="inline mt-s"><button type="submit" class="btn sm">@Icon.Svg("terminal")Installationsbefehl erzeugen</button></form>
+                </div>
+                <div class="setting-block danger-block">
+                    <div class="setting-head"><strong>Server entfernen</strong></div>
+                    <p class="muted xs m0">Nur aus dem Hub. Auf dem Server danach <code>systemctl disable --now hostcontrol-agent</code>.</p>
+                    <form method="post" asp-page-handler="Delete" asp-route-id="@s.Id" class="inline mt-s">
                         <input name="confirm" class="confirm-input" placeholder="@s.Name" required aria-label="Servername zur Bestätigung" autocomplete="off" />
-                        <button type="submit" class="btn sm danger">Entfernen</button>
+                        <button type="submit" class="btn sm danger">@Icon.Svg("trash")Entfernen</button>
                     </form>
-                </section>
-            </aside>
+                </div>
+            </section>
         }
+        </div>
     </div>
 }
 @section Scripts {

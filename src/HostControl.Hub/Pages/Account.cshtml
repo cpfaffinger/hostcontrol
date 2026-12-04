@@ -10,7 +10,7 @@
     </div>
     <form method="post" action="/Logout" class="inline only-phone">
         @Html.AntiForgeryToken()
-        <button type="submit" class="btn wide">Abmelden</button>
+        <button type="submit" class="btn wide">@Icon.Svg("logout")Abmelden</button>
     </form>
 </div>
 
@@ -48,7 +48,7 @@
             @Html.AntiForgeryToken()
             <div class="fields align-end">
                 <label class="field grow">Name<input id="passkey-name" maxlength="60" placeholder="z. B. Laptop Büro, YubiKey" /></label>
-                <button type="button" class="btn primary" id="passkey-register" data-options="?handler=Options" data-register="?handler=Register">Passkey hinzufügen</button>
+                <button type="button" class="btn primary" id="passkey-register" data-options="?handler=Options" data-register="?handler=Register">@Icon.Svg("plus")Passkey hinzufügen</button>
             </div>
             <p class="status" id="passkey-status" role="status"></p>
         </section>
@@ -58,7 +58,7 @@
         <section class="card pad">
             <h2>API-Token</h2>
             <p class="muted small mt-xs">Zugriff für Skripte und KI-Agenten in deinem Namen.</p>
-            <a class="btn wide mt" href="/Tokens">API-Token verwalten</a>
+            <a class="btn wide mt" href="/Tokens">@Icon.Svg("key")API-Token verwalten</a>
         </section>
         <section class="card pad @(Model.DeviceCode is null ? "" : "focus")" id="device">
             <h2>Neues Gerät anmelden</h2>
@@ -74,7 +74,7 @@
             else
             {
                 <p class="muted small desc">Für ein Gerät ohne Passkey: Code erzeugen (10 Minuten gültig, einmal verwendbar) und auf dem neuen Gerät eingeben.</p>
-                <form method="post" asp-page-handler="DeviceCode"><button type="submit" class="btn primary wide">Gerätecode erzeugen</button></form>
+                <form method="post" asp-page-handler="DeviceCode"><button type="submit" class="btn primary wide">@Icon.Svg("hash")Gerätecode erzeugen</button></form>
                 <p class="faint xs mt">Alternativ: Auf dem neuen Gerät „Mit Passkey anmelden“ wählen und den QR-Code mit dem Handy scannen, auf dem dein Passkey liegt. Danach hier einen Passkey hinzufügen.</p>
             }
         </section>

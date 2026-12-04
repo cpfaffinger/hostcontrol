@@ -451,3 +451,29 @@ fieldset.bare { border: 0; padding: 0; margin: 0; min-width: 0; }
 .monitor-table .url-input.dim { opacity: .45; }
 .monitor-table td { vertical-align: top; }
 .unit-row .mon-badge { margin-left: 6px; }
+
+/* Icons in buttons and headings */
+.btn .ic { flex: none; }
+.btn.sm .ic { width: 15px; height: 15px; }
+h2 .ic { vertical-align: -3px; margin-right: 4px; color: var(--faint); }
+
+/* Server page: two balanced columns */
+.server-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+.server-grid > .col { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.server-grid .card { margin: 0; }
+.mini-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.mini-kpis > div { background: var(--subtle); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mini-kpis span { color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mini-kpis strong { font-size: 20px; font-weight: 650; }
+.mini-kpis strong.sm-text { font-size: 14px; font-weight: 600; padding-top: 4px; }
+.mini-kpis strong.ok { color: var(--ok); } .mini-kpis strong.bad { color: var(--bad); }
+.setting-block { padding: 14px 0; border-top: 1px solid var(--divider); }
+.setting-block:first-of-type { margin-top: 12px; }
+.setting-block:last-child { padding-bottom: 0; }
+.setting-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.danger-block .setting-head strong { color: var(--bad); }
+.warn-text { color: var(--warn); }
+@media (max-width: 900px) {
+    .server-grid { grid-template-columns: minmax(0, 1fr); }
+    .mini-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

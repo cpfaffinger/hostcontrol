@@ -42,7 +42,7 @@
         <p class="muted desc">Ein Befehl auf dem Server installiert den Agent und meldet ihn hier an.</p>
         @if (Roles.IsAdmin(User))
         {
-            <a class="btn primary" href="/Servers/Add">Server hinzufügen</a>
+            <a class="btn primary" href="/Servers/Add">@Icon.Svg("plus")Server hinzufügen</a>
         }
     </section>
 }

@@ -18,7 +18,7 @@
         <h2>Einmal-Code für @created.User</h2>
         <p class="muted small desc">Auf dem Gerät <a href="@created.Url">@created.Url</a> öffnen und den Code eingeben. Gültig bis @created.Until, nur einmal verwendbar, wird nur jetzt angezeigt.</p>
         <div class="code-big" id="new-code">@created.Code</div>
-        <div class="inline mt-s"><button type="button" class="btn sm" data-copy="new-code"><span>Kopieren</span></button></div>
+        <div class="inline mt-s"><button type="button" class="btn sm" data-copy="new-code">@Icon.Svg("copy")<span>Kopieren</span></button></div>
     </section>
 }
 
@@ -44,11 +44,11 @@
                                         <option value="@r" selected="@(r == u.Role)">@Roles.Label(r)</option>
                                     }
                                 </select>
-                                <noscript><button type="submit" class="btn sm">Speichern</button></noscript>
+                                <noscript><button type="submit" class="btn sm">@Icon.Svg("check")Speichern</button></noscript>
                             </form>
                             <form method="post" asp-page-handler="Invite" class="inline">
                                 <input type="hidden" name="name" value="@u.Name" />
-                                <button type="submit" class="btn sm">Einmal-Code</button>
+                                <button type="submit" class="btn sm">@Icon.Svg("hash")Einmal-Code</button>
                             </form>
                             @if (!u.IsMe)
                             {
@@ -82,7 +82,7 @@
                         </select>
                     </label>
                 </div>
-                <div class="mt-l"><button type="submit" class="btn primary">Einmal-Code erzeugen</button></div>
+                <div class="mt-l"><button type="submit" class="btn primary">@Icon.Svg("hash")Einmal-Code erzeugen</button></div>
             </form>
         </section>
     </div>
