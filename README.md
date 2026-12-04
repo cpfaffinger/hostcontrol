@@ -81,11 +81,23 @@ register a passkey. Back up `data/postgres` (or `pg_dump`) **and** `data/hub` (D
    ```
 
    It installs `/usr/local/bin/hostcontrol-agent`, registers the host (config and key in `/etc/hostcontrol-agent`),
-   starts `hostcontrol-agent.service` and writes an nginx vhost for the agent URL that only accepts Cloudflare
-   addresses. Use `--tls-cert/--tls-key` for the certificate, or `--no-nginx` to proxy it yourself.
+   starts `hostcontrol-agent.service` and writes an nginx vhost for the agent URL (`sites-available`, or `conf.d`
+   for nginx.org packages) that only accepts Cloudflare addresses. Options:
+   - `--tls-cert PATH --tls-key PATH`: certificate for the vhost. Default: a Cloudflare origin certificate
+     `/etc/ssl/cloudflare/<zone>/<zone>.crt|.key` of any parent domain of the agent name.
+   - `--allow-from any`: the agent name is not proxied by Cloudflare and the hub connects directly.
+   - `--no-nginx`: proxy `https://<agent url>` to `127.0.0.1:33041` yourself. Without a running nginx (Apache or
+     Caddy on 443) the script writes no vhost either and says so.
+
+   nginx and the certificate options are checked before the token is used. Should the vhost still fail afterwards,
+   the agent is registered and running: fix the cause and run the command again **without** `--token`.
 4. *Verbindung prüfen* in the hub.
 
-Running the script again with a new token re-registers the host (new key) and updates the agent.
+Running the script without `--token` on a registered host updates the program, the systemd unit and the vhost and
+keeps the registration. With a new token it registers the host again (new key).
+
+The agent manages compose projects with `docker compose` (Compose v2 plugin), just like the `dockerweb@` and
+`docker-compose@` systemd units do.
 
 ## Agent updates
 
@@ -98,7 +110,7 @@ build that failed to install on a host is not ordered again automatically.
 
 - `HOSTCONTROL_AGENT_AUTO_UPDATE=false`: the hub only shows the state (*Server → Build*).
 - By hand: *Server → Jetzt aktualisieren*, or `docker compose exec hub hostcontrol admin update <server>|--all`.
-- Agents older than this feature (API 1) need the install command once more.
+- Agents older than this feature (API 1) need the install command once more (no token needed).
 
 With this the hub decides which program runs as root on the hosts, so the hub's signing key (database plus
 `data/hub`) deserves the same care as root access to them. A host that should not follow the hub gets

@@ -92,7 +92,7 @@ public sealed class AgentUpdater(IServiceScopeFactory scopes, AgentBinaries bina
         if (expected is null) return Set(server.Id, AgentBuildState.Unknown, $"Der Hub liefert kein Agent-Programm für {info.Arch} aus", info.Revision);
         if (info.BinarySha256 == expected) return Set(server.Id, AgentBuildState.Current, "aktuell", info.Revision);
         if (info.ApiVersion < ProtocolInfo.SelfUpdateApiVersion || info.BinarySha256 is null)
-            return Set(server.Id, AgentBuildState.Unsupported, "zu alt für die Fernaktualisierung – einmal mit dem Installationsbefehl aktualisieren", info.Revision);
+            return Set(server.Id, AgentBuildState.Unsupported, "zu alt für die Fernaktualisierung – einmal den Installationsbefehl ohne --token ausführen", info.Revision);
         return Set(server.Id, AgentBuildState.Outdated, "Update verfügbar", info.Revision);
     }
 
@@ -237,16 +237,20 @@ public sealed class AgentAutoUpdateService(AgentUpdater updater, IServiceScopeFa
             var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
             ids = await db.Servers.Where(s => s.AgentPublicKeyPem != null).OrderBy(s => s.Name).Select(s => s.Id).ToListAsync(ct);
         }
-        foreach (var id in ids)
+        // A few at a time: one dead agent (30 s timeout) or one slow update (minutes) must not hold up the rest,
+        // and not every agent of the fleet should restart in the same moment.
+        await Parallel.ForEachAsync(ids, new ParallelOptions { MaxDegreeOfParallelism = Concurrency, CancellationToken = ct }, async (id, token) =>
         {
             try
             {
-                await updater.CheckAsync(id, update, retryFailed: false, actor: "auto", ct);
+                await updater.CheckAsync(id, update, retryFailed: false, actor: "auto", token);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 log.LogError(ex, "agent update check of server {Server} failed", id);
             }
-        }
+        });
     }
+
+    private const int Concurrency = 4;
 }

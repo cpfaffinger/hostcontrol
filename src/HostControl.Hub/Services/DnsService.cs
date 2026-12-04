@@ -54,11 +54,14 @@ public sealed class DnsService(IHttpClientFactory httpFactory, IOptions<HubOptio
             Content = JsonContent.Create(new CfRecord("CNAME", host, target, true, 1, "hostcontrol")),
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Dns.CloudflareApiToken);
+        // Well below the hub proxy's timeout: the server is already saved, the page must still show its command.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
         try
         {
-            using var response = await http.SendAsync(request, ct);
+            using var response = await http.SendAsync(request, timeout.Token);
             if (response.IsSuccessStatusCode) return null;
-            var body = await response.Content.ReadAsStringAsync(ct);
+            var body = await response.Content.ReadAsStringAsync(timeout.Token);
             log.LogWarning("cloudflare dns create {Host} failed: {Status} {Body}", host, (int)response.StatusCode, body);
             return body.Contains("already exists", StringComparison.OrdinalIgnoreCase) || body.Contains("81053", StringComparison.Ordinal)
                 ? "Eintrag existiert schon"
@@ -67,6 +70,10 @@ public sealed class DnsService(IHttpClientFactory httpFactory, IOptions<HubOptio
         catch (HttpRequestException ex)
         {
             return "Cloudflare nicht erreichbar: " + ex.Message;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return "Cloudflare antwortet nicht (Zeitüberschreitung)";
         }
     }
 

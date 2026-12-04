@@ -121,7 +121,16 @@ public sealed class SelfUpdater(
                 append("[hostcontrol] a job has started in the meantime - nothing installed, the hub will try again");
                 return 1;
             }
-            File.Move(temp, options.BinaryPath, overwrite: true);
+            try
+            {
+                File.Move(temp, options.BinaryPath, overwrite: true);
+            }
+            catch
+            {
+                // No restart is coming: without this every later start, stop or backup would be refused as busy.
+                jobs.Reopen();
+                throw;
+            }
             append($"[hostcontrol] installed {options.BinaryPath}, restarting");
             log.LogInformation("updated to build {Sha}, restarting", expected);
 

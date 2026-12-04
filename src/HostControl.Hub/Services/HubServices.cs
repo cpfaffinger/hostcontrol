@@ -103,10 +103,12 @@ public sealed class InviteService(HubDbContext db, UserManager<HubUser> users, I
         return await db.InviteCodes.Include(i => i.User).FirstOrDefaultAsync(i => i.Id == id && i.UsedAt == null && i.ExpiresAt > now);
     }
 
-    public async Task MarkUsedAsync(InviteCode invite)
+    /// <summary>Uses up the code; false when another request was faster (one code, one passkey).</summary>
+    public async Task<bool> TryMarkUsedAsync(InviteCode invite)
     {
-        invite.UsedAt = DateTimeOffset.UtcNow;
-        await db.SaveChangesAsync();
+        var now = DateTimeOffset.UtcNow;
+        return await db.InviteCodes.Where(i => i.Id == invite.Id && i.UsedAt == null)
+            .ExecuteUpdateAsync(s => s.SetProperty(i => i.UsedAt, now)) == 1;
     }
 }
 
@@ -153,7 +155,11 @@ public sealed class ServerService(HubDbContext db, HubKeyService keys, IOptions<
         // Validate the key before accepting it.
         using (var key = Signing.ImportPem(request.AgentPublicKeyPem)) _ = Signing.KeyId(key);
 
-        token.UsedAt = now;
+        // Claim the token in one statement: of two hosts running the same command at once, only one gets it
+        // (otherwise both would believe they are this server and the later key would lock out the other).
+        if (await db.EnrollmentTokens.Where(t => t.Id == token.Id && t.UsedAt == null)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAt, now)) != 1)
+            return null;
         server.AgentPublicKeyPem = request.AgentPublicKeyPem;
         server.Hostname = Trim(request.Hostname, 255);
         server.Os = Trim(request.Os, 255);

@@ -27,7 +27,21 @@ public sealed class AgentParsingTests
         Assert.True(EnvFile.IsSecret("DB_PASSWORD"));
         Assert.True(EnvFile.IsSecret("api_key"));
         Assert.False(EnvFile.IsSecret("STAGE_HOSTNAME"));
+        Assert.True(EnvFile.IsSecret("SMTP_PW"));
+        Assert.True(EnvFile.IsSecret("DATABASE_DSN"));
+        Assert.False(EnvFile.IsSecret("UPWARD_LIMIT"));
+        Assert.True(EnvFile.IsSecret("DATABASE_URL", "mysql://shop:geheim@db:3306/shop"));
+        Assert.False(EnvFile.IsSecret("PUBLIC_URL", "https://shop.example.com/path"));
         File.Delete(path);
+    }
+
+    [Fact]
+    public void Extreme_timestamps_are_not_fresh_and_do_not_throw()
+    {
+        Assert.True(Signing.IsFresh(Signing.Now()));
+        Assert.False(Signing.IsFresh(long.MinValue));
+        Assert.False(Signing.IsFresh(long.MaxValue));
+        Assert.False(Signing.IsFresh(Signing.Now() - 120));
     }
 
     [Fact]

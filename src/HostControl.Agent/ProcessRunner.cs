@@ -19,6 +19,9 @@ public sealed class ProcessRunner : IProcessRunner
 {
     private const int MaxOutputChars = 2 * 1024 * 1024;
 
+    /// <summary>Exit code reported when the program could not be started at all (not installed).</summary>
+    public const int CannotStart = 127;
+
     public async Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
         Action<string>? onLine = null, CancellationToken ct = default)
     {
@@ -42,7 +45,8 @@ public sealed class ProcessRunner : IProcessRunner
             lock (gate)
             {
                 output.Append(line).Append('\n');
-                if (output.Length > MaxOutputChars) output.Remove(0, output.Length - MaxOutputChars);
+                // Trim in larger steps: removing from the front on every line copies megabytes per line.
+                if (output.Length > MaxOutputChars + MaxOutputChars / 4) output.Remove(0, output.Length - MaxOutputChars);
             }
             onLine?.Invoke(line);
         }
@@ -56,7 +60,7 @@ public sealed class ProcessRunner : IProcessRunner
         }
         catch (Exception ex)
         {
-            return new ProcResult(127, $"cannot start {file}: {ex.Message}\n", false);
+            return new ProcResult(CannotStart, $"cannot start {file}: {ex.Message}\n", false);
         }
         proc.StandardInput.Close();
         proc.BeginOutputReadLine();

@@ -43,7 +43,13 @@ public static class Signing
 
     public static long Now() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-    public static bool IsFresh(long timestamp) => Math.Abs(Now() - timestamp) <= (long)MaxSkew.TotalSeconds;
+    // Compared as a range: "now - timestamp" overflows for extreme values a client can send.
+    public static bool IsFresh(long timestamp)
+    {
+        var now = Now();
+        var skew = (long)MaxSkew.TotalSeconds;
+        return timestamp >= now - skew && timestamp <= now + skew;
+    }
 
     public static ECDsa CreateKey() => ECDsa.Create(ECCurve.NamedCurves.nistP256);
 
