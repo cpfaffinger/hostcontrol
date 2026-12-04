@@ -212,18 +212,25 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         await using var agent = AgentHost.Build(new AgentState(config, _agentKey), _runner, []);
         var gate = agent.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>().OfType<StartSecondGate>().Single();
         var starting = agent.StartAsync();
+        // A start that fails or never listens must fail the test, not stall the suite.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         while (true)
         {
             try
             {
                 using var client = new TcpClient();
-                await client.ConnectAsync(IPAddress.Loopback, port);
+                await client.ConnectAsync(IPAddress.Loopback, port, deadline.Token);
                 break;
             }
             catch (SocketException)
             {
                 Assert.False(starting.IsFaulted, starting.Exception?.ToString());
-                await Task.Delay(2);
+                Assert.False(starting.IsCompleted && !starting.IsCompletedSuccessfully, "the agent start was canceled");
+                await Task.Delay(2, deadline.Token);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                Assert.Fail("the agent did not listen within 30 s");
             }
         }
         Assert.True(gate.Passed.IsCompleted, "the agent accepted connections during its start second");
