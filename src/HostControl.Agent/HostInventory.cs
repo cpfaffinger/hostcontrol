@@ -71,6 +71,7 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
     public async Task<List<UnitSummary>> ListAsync(CancellationToken ct)
     {
         var defs = Discover();
+        if (defs.Count == 0) return [];
         var containers = await ContainersAsync(ct);
         var units = await SystemdAsync(defs.Select(d => d.SystemdUnit).ToList(), ct);
         return defs.Select(d => Summarize(d, containers, units)).ToList();
@@ -84,7 +85,7 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         var units = await SystemdAsync([def.SystemdUnit], ct);
         var summary = Summarize(def, containers, units);
         var env = def.Env.OrderBy(e => e.Key, StringComparer.Ordinal)
-            .Select(e => EnvFile.IsSecret(e.Key) ? new EnvEntry(e.Key, "••••••", true) : new EnvEntry(e.Key, e.Value, false))
+            .Select(e => EnvFile.IsSecret(e.Key, e.Value) ? new EnvEntry(e.Key, "••••••", true) : new EnvEntry(e.Key, e.Value, false))
             .ToList();
         return new UnitDetail(summary, def.Path, Backups(def), env, Policy.AllowedActions(def));
     }
@@ -160,8 +161,12 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
     public async Task<IReadOnlyList<DockerContainer>> ContainersAsync(CancellationToken ct)
     {
         var ids = await runner.RunAsync("docker", ["ps", "-aq", "--no-trunc"], QueryTimeout, ct: ct);
+        // No docker on this host at all: the units exist, they just have no containers.
+        if (ids.ExitCode == ProcessRunner.CannotStart) return [];
         if (!ids.Ok) throw new InvalidOperationException("docker ps failed: " + ids.Output.Trim());
-        var idList = ids.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        // stderr is merged in: keep only container ids, not warnings such as an unreadable ~/.docker/config.json.
+        var idList = ids.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(id => id.Length is >= 12 and <= 64 && id.All(char.IsAsciiHexDigitLower)).ToArray();
         if (idList.Length == 0) return [];
         var inspect = await runner.RunAsync("docker", ["inspect", "--format", InspectFormat, .. idList], QueryTimeout, ct: ct);
         // A container removed between ps and inspect makes inspect exit 1 but still print the others.
@@ -233,7 +238,17 @@ public static class EnvFile
 {
     private static readonly string[] SecretMarkers = ["PASS", "PWD", "SECRET", "TOKEN", "KEY", "SALT", "CREDENTIAL", "AUTH", "PRIVATE"];
 
-    public static bool IsSecret(string key) => SecretMarkers.Any(m => key.Contains(m, StringComparison.OrdinalIgnoreCase));
+    // Parts of a key that mean a secret only as a whole word (SMTP_PW, DATABASE_DSN), not inside other words.
+    private static readonly string[] SecretWords = ["PW", "DSN"];
+
+    // scheme://user:password@host
+    private static readonly System.Text.RegularExpressions.Regex UrlWithPassword =
+        new(@"[a-z][a-z0-9+.\-]*://[^/@\s:]*:[^@\s]+@", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    public static bool IsSecret(string key, string? value = null) =>
+        SecretMarkers.Any(m => key.Contains(m, StringComparison.OrdinalIgnoreCase))
+        || key.Split('_', '-', '.').Any(part => SecretWords.Contains(part, StringComparer.OrdinalIgnoreCase))
+        || (value is not null && UrlWithPassword.IsMatch(value));
 
     public static IReadOnlyDictionary<string, string> Read(string path)
     {

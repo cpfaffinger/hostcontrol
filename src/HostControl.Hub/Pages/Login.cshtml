@@ -25,7 +25,7 @@
     <section class="card focus" id="device">
         <h2 class="h2-lg">Neues Gerät anmelden</h2>
         <p class="lead mt-xs">Auf einem angemeldeten Gerät unter <strong>Konto → Neues Gerät anmelden</strong> einen Code erzeugen – oder den Einladungscode eines Admins – und hier eingeben.</p>
-        <form method="post" action="/Enroll">
+        <form method="post" asp-page="/Enroll">
             <label class="field" for="code">Geräte- oder Einladungscode</label>
             <input id="code" name="code" class="code-input" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX" required maxlength="20" />
             <button type="submit" class="btn dark wide tall mt">Weiter</button>

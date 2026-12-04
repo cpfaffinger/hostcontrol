@@ -27,7 +27,9 @@ public static class Enroll
                     return 2;
             }
         }
-        if (hub is null || token is null)
+        // The install script passes the token in the environment: a command line is readable by every local user.
+        if (string.IsNullOrEmpty(token)) token = Environment.GetEnvironmentVariable("HOSTCONTROL_ENROLL_TOKEN");
+        if (hub is null || string.IsNullOrEmpty(token))
         {
             Console.Error.WriteLine("usage: hostcontrol-agent enroll --hub URL --token TOKEN [--dir DIR]");
             return 2;
@@ -78,11 +80,32 @@ public static class Enroll
         config.HubPublicKeysPem = answer.HubPublicKeysPem.ToList();
         AgentConfig.SaveKey(dir, key);
         config.Save(dir);
-
-        Console.WriteLine($"SERVER_NAME={answer.Name}");
-        Console.WriteLine($"SERVER_ID={answer.ServerId}");
-        Console.WriteLine($"AGENT_URL={answer.AgentUrl}");
-        Console.WriteLine($"LISTEN_PORT={answer.ListenPort}");
+        Print(config);
         return 0;
+    }
+
+    /// <summary>
+    /// <c>hostcontrol-agent identity</c>: prints the stored registration in the same form as <c>enroll</c>, so the
+    /// install script can update an enrolled host without a new token. Exit code 1 when the host is not enrolled.
+    /// </summary>
+    public static int PrintIdentity(string[] args)
+    {
+        var dir = args is ["--dir", var d] ? d : AgentConfig.DefaultDir;
+        var config = AgentConfig.Load(dir);
+        if (config is null || string.IsNullOrEmpty(config.ServerId) || !File.Exists(AgentConfig.KeyPath(dir)))
+        {
+            Console.Error.WriteLine($"not enrolled ({AgentConfig.ConfigPath(dir)})");
+            return 1;
+        }
+        Print(config);
+        return 0;
+    }
+
+    private static void Print(AgentConfig config)
+    {
+        Console.WriteLine($"SERVER_NAME={config.Name}");
+        Console.WriteLine($"SERVER_ID={config.ServerId}");
+        Console.WriteLine($"AGENT_URL={config.AgentUrl}");
+        Console.WriteLine($"LISTEN_PORT={config.ParseListen().Port}");
     }
 }

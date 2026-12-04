@@ -7,6 +7,7 @@ return args.FirstOrDefault() switch
 {
     null or "serve" => await Serve(args.Skip(1).ToArray()),
     "enroll" => await Enroll.RunAsync(args.Skip(1).ToArray()),
+    "identity" => Enroll.PrintIdentity(args.Skip(1).ToArray()),
     "version" or "--version" => PrintVersion(),
     _ => Usage(),
 };
@@ -22,7 +23,8 @@ static int Usage()
 {
     Console.Error.WriteLine("""
         usage: hostcontrol-agent [serve]                      run the agent (config in $HOSTCONTROL_AGENT_DIR or /etc/hostcontrol-agent)
-               hostcontrol-agent enroll --hub URL --token T   register this host with a hub
+               hostcontrol-agent enroll --hub URL --token T   register this host with a hub (token also from $HOSTCONTROL_ENROLL_TOKEN)
+               hostcontrol-agent identity [--dir DIR]         print the stored registration as KEY=VALUE lines (exit 1: not enrolled)
                hostcontrol-agent version
         """);
     return 2;
@@ -152,9 +154,10 @@ namespace HostControl.Agent
                 if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
                 if (slot is < 0 or > 9) return Error("backup slot must be 0-9", StatusCodes.Status400BadRequest);
                 if (await Refused(unit, "backup-delete", req) is { } refused) return refused;
-                // A save or restore of this stage may be reading or writing exactly these files.
-                if (jobs.IsBusy(unit)) return Busy();
-                return Results.Json(new ErrorResult(UnitOperations.BackupDelete(unit, slot)), ProtocolJson.Default.ErrorResult);
+                // A save or restore of this stage may be reading or writing exactly these files; none may start meanwhile.
+                string? result = null;
+                if (!jobs.TryRunExclusive(unit, () => result = UnitOperations.BackupDelete(unit, slot))) return Busy();
+                return Results.Json(new ErrorResult(result!), ProtocolJson.Default.ErrorResult);
             });
 
             // The hub orders the agent to replace itself with the program the hub ships (see SelfUpdater).

@@ -74,10 +74,12 @@ public sealed class EnrollModel(
         }
         var passkey = attestation.Passkey;
         passkey.Name = string.IsNullOrWhiteSpace(body.Name) ? "Passkey" : body.Name.Trim()[..Math.Min(body.Name.Trim().Length, 60)];
+        // Use the code up before the passkey is stored, so one code cannot add passkeys from two browsers at once.
+        if (!await invites.TryMarkUsedAsync(invite))
+            return new JsonResult(new { error = "Code wurde schon benutzt." }) { StatusCode = 400 };
         var added = await signIn.UserManager.AddOrUpdatePasskeyAsync(user, passkey);
         if (!added.Succeeded) return new JsonResult(new { error = string.Join("; ", added.Errors.Select(e => e.Description)) }) { StatusCode = 400 };
 
-        await invites.MarkUsedAsync(invite);
         Response.Cookies.Delete(CookieName, new CookieOptions { Path = "/Enroll" });
         await signIn.SignInAsync(user, isPersistent: false, authenticationMethod: "passkey");
         await audit.WriteAsync("passkey-add", true, detail: $"{passkey.Name} (Einmal-Code)", user: user.UserName);

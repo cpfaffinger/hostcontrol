@@ -9,6 +9,15 @@ public sealed class NonceCache
     private readonly ConcurrentDictionary<string, long> _seen = new();
     private long _lastPurge;
 
+    /// <summary>
+    /// The cache starts empty with every process. Requests signed before this moment may have been seen by the
+    /// previous process, so they are refused: a request recorded shortly before a restart (every update restarts
+    /// the agent) could otherwise be sent again while its timestamp is still fresh.
+    /// </summary>
+    public long StartedAt { get; init; } = Signing.Now();
+
+    public bool IsBeforeStart(long timestamp) => timestamp < StartedAt;
+
     public bool TryAdd(string nonce)
     {
         var now = Signing.Now();
@@ -80,6 +89,11 @@ public sealed class SignatureMiddleware(RequestDelegate next, AgentState state, 
         if (!Signing.Verify(hubKey, canonical, sig))
         {
             await Reject(ctx, "invalid signature");
+            return;
+        }
+        if (nonces.IsBeforeStart(ts))
+        {
+            await Reject(ctx, "request was signed before the agent started");
             return;
         }
         if (!nonces.TryAdd(nonce))

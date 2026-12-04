@@ -38,12 +38,17 @@ public sealed class JobManager(ILogger<JobManager> log)
             lock (Output)
             {
                 Output.Append(line).Append('\n');
-                if (Output.Length > MaxOutputChars) Output.Remove(0, Output.Length - MaxOutputChars);
+                // Trim in larger steps: removing from the front on every line copies a megabyte per line.
+                if (Output.Length > MaxOutputChars + MaxOutputChars / 4) Output.Remove(0, Output.Length - MaxOutputChars);
             }
         }
     }
 
-    public JobInfo? Get(string id) => _jobs.TryGetValue(id, out var job) ? job.ToInfo() : null;
+    public JobInfo? Get(string id)
+    {
+        Purge();
+        return _jobs.TryGetValue(id, out var job) ? job.ToInfo() : null;
+    }
 
     /// <summary>True while a job for this unit is running.</summary>
     public bool IsBusy(UnitDef unit) =>
@@ -64,6 +69,26 @@ public sealed class JobManager(ILogger<JobManager> log)
         {
             if (RunningUnits(except).Count > 0) return false;
             _closed = true;
+            return true;
+        }
+    }
+
+    /// <summary>Takes jobs again after <see cref="TryClose"/> when the restart is not going to happen.</summary>
+    public void Reopen()
+    {
+        lock (_jobs) _closed = false;
+    }
+
+    /// <summary>
+    /// Runs a short action on the unit (no job) only while no job of that unit runs and none can start meanwhile.
+    /// Returns false when the unit is busy.
+    /// </summary>
+    public bool TryRunExclusive(UnitDef unit, Action action)
+    {
+        lock (_jobs)
+        {
+            if (_closed || IsBusy(unit)) return false;
+            action();
             return true;
         }
     }
@@ -111,7 +136,9 @@ public sealed class JobManager(ILogger<JobManager> log)
 public sealed class UnitOperations(IProcessRunner runner, JobManager jobs)
 {
     private static readonly TimeSpan ServiceTimeout = TimeSpan.FromMinutes(15);
-    private static readonly TimeSpan BackupTimeout = TimeSpan.FromMinutes(60);
+    // Generous on purpose: stopping the "docker exec" client does not stop dockerweb inside the container, so a
+    // timeout would free the stage for the next save or restore while the first one is still writing.
+    private static readonly TimeSpan BackupTimeout = TimeSpan.FromHours(8);
 
     /// <summary>
     /// Start, stop or restart through the unit's systemd service. The services are oneshot units that stay

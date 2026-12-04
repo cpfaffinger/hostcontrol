@@ -174,6 +174,24 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Host_without_docker_lists_its_units_without_containers()
+    {
+        _runner.NoDocker = true;
+        var r = await Client().GetAsync(_server, "v1/units", ProtocolJson.Default.ListUnitSummary, default);
+        Assert.True(r.Ok, r.Error);
+        Assert.All(r.Value!, u => Assert.Equal("missing", u.State));
+    }
+
+    [Fact]
+    public void Request_signed_before_the_agent_started_is_refused()
+    {
+        // Nonces of the previous process are gone after a restart; an old recording must not get through.
+        var nonces = _agent!.Services.GetRequiredService<NonceCache>();
+        Assert.True(nonces.IsBeforeStart(nonces.StartedAt - 1));
+        Assert.False(nonces.IsBeforeStart(Signing.Now()));
+    }
+
+    [Fact]
     public async Task Stage_without_a_profile_gets_the_production_rules()
     {
         var dir = Directory.CreateDirectory(Path.Combine(_root, "stages", "legacy")).FullName;
@@ -282,12 +300,20 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
 
         public bool DockerBroken { get; set; }
 
+        /// <summary>docker is not installed: the runner cannot start it.</summary>
+        public bool NoDocker { get; set; }
+
+        public const string Id1 = "1f0c3b9a2d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8";
+        public const string Id2 = "2a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
+
         public Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
             Action<string>? onLine = null, CancellationToken ct = default)
         {
             var line = file + " " + string.Join(' ', args);
             if (workDir is not null && file == "docker" && args[0] == "compose") line += " @" + Path.GetFileName(workDir);
             lock (Calls) Calls.Add(line);
+            if (NoDocker && file == "docker")
+                return Task.FromResult(new ProcResult(ProcessRunner.CannotStart, "cannot start docker: No such file or directory\n", false));
             if (DockerBroken && file == "docker")
                 return Task.FromResult(new ProcResult(1, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.\n", false));
 
@@ -295,8 +321,9 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
             var stageDir = System.Text.Json.JsonSerializer.Serialize(StageDir);
             var output = line switch
             {
-                "docker ps -aq --no-trunc" => "c1\nc2\n",
-                _ when line == $"docker inspect --format {HostInventory.InspectFormat} c1 c2" =>
+                // stderr is merged into the output; the warning must not be taken for a container id.
+                "docker ps -aq --no-trunc" => $"WARNING: Error loading config file: /root/.docker/config.json: permission denied\n{Id1}\n{Id2}\n",
+                _ when line == $"docker inspect --format {HostInventory.InspectFormat} {Id1} {Id2}" =>
                     $$"""
                     {"Name":"/web_stage01","State":"running","Health":"healthy","Image":"dockerweb:php85","StartedAt":"2026-12-01T10:00:00Z","WorkingDir":{{stageDir}}}
                     {"Name":"/web_shop","State":"running","Health":null,"Image":"dockerweb:php85","StartedAt":"2026-12-01T10:00:00Z","WorkingDir":""}
