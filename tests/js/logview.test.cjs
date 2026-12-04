@@ -22,6 +22,15 @@ const cases = [
  ['2026-12-04T08:41:10.560499243Z Starting server on port 80', 'plain'],
  ['2026-12-04T08:41:10.560499243Z Tests: 0 errors', 'plain'],
  ['web-1  | 2026-12-04T08:41:10Z [2026-12-04 08:41:10] production.ERROR: SQLSTATE[HY000]', 'error'],
+ ['lsg-web  | 2026-12-04T03:15:49.1Z 10-listen-on-ipv6-by-default.sh: info: Getting the checksum of /etc/nginx/conf.d/default.conf', 'info'],
+ ['lsg-web  | 2026-12-04T03:15:49.1Z /docker-entrypoint.sh: Launching /docker-entrypoint.d/30-tune-worker-processes.sh', 'info'],
+ ['lsg-web  | 2026-12-04T03:15:49.1Z /docker-entrypoint.sh: Configuration complete; ready for start up', 'info'],
+ ['2026-12-04T08:41:10.5Z warning: unable to resolve host foo', 'warn'],
+ ['2026-12-04T08:41:10.5Z app: error: connection refused', 'error'],
+ ['2026-12-04T08:41:10.5Z GET /information.html done', 'plain'],
+ ['2026-12-04T12:48:58.6Z [Fri Dec 04 13:48:58.673474 2026] [authz_core:error] [pid 19722:tid 19722] [client 35.225.108.166:0] AH01630: client denied by server configuration: /var/www/html/.env', 'access', 403],
+ ['2026-12-04T12:48:58.6Z [Fri Dec 04 13:48:58.673474 2026] [php:error] [pid 1] [client 1.2.3.4:0] script \'/var/www/html/wp-login.php\' not found or unable to stat', 'access', 404],
+ ['2026-12-04T12:48:58.6Z [Fri Dec 04 13:48:58.673474 2026] [php:error] [pid 1] [client 1.2.3.4:0] PHP Fatal error:  Uncaught Error: Call to undefined function foo()', 'error'],
 ];
 let bad = 0;
 const lines = L.parse(cases.map(c => c[0]).join('\n'));
