@@ -1,0 +1,31 @@
+// Run: node tests/js/logview.test.cjs  (real lines from the hosts; classifier in src/HostControl.Hub/wwwroot/js/logview.js)
+const L = require(require('path').join(__dirname, '../../src/HostControl.Hub/wwwroot/js/logview.js'));
+const cases = [
+ ['2026-12-04T20:17:44.291249912Z 8.217.145.188 - - [04/Dec/2026:21:17:44 +0100] "GET / HTTP/1.1" 200 2073 "-" "Mozilla"', 'access', 200],
+ ['2026-12-04T20:23:38.748Z 138.246.253.45 - - [04/Dec/2026:21:23:38 +0100] "GET /robots.txt HTTP/1.1" 404 431 "-" "M"', 'access', 404],
+ ['2026-12-04T20:23:38.748Z 1.2.3.4 - - [04/Dec/2026:21:23:38 +0100] "POST /api HTTP/1.1" 502 431 "-" "M"', 'error', 502],
+ ['2026-12-04T12:48:58.574440406Z [Fri Dec 04 13:48:58.574369 2026] [authz_core:error] [pid 19489:tid 19489] [client 35.225.108.166:0] AH01630: client denied', 'error'],
+ ['2026-12-04T12:48:58.574440406Z [Fri Dec 04 13:48:58.574369 2026] [mpm_prefork:notice] [pid 1] AH00163: Apache configured', 'info'],
+ ['2026-12-04T12:48:58.574440406Z [Fri Dec 04 13:48:58 2026] [php:warn] [pid 1] PHP Warning:  Undefined variable', 'warn'],
+ ['lsg-api  | 2026-12-04T03:15:50.320216259Z (node:1) [FSTDEP023] FastifyDeprecation: disableRequestLogging option is deprecated.', 'warn'],
+ ['lsg-api  | 2026-12-04T03:15:50.365079052Z {"level":30,"time":1796354150363,"pid":1,"msg":"Server listening at http://127.0.0.1:3000"}', 'info'],
+ ['lsg-web  | 2026-12-04T03:15:49.760555592Z 2026/12/04 03:15:49 [notice] 1#1: start worker process 29', 'info'],
+ ['lsg-web  | 2026-12-04T03:15:49.760555592Z 2026/12/04 03:15:49 [error] 1#1: *5 connect() failed (111)', 'error'],
+ ['app-1  | 2026-12-04T20:34:48.090177437Z {"level":30,"time":1,"reqId":"req-1qo","res":{"statusCode":200},"responseTime":12.0,"msg":"request completed"}', 'access', 200],
+ ['app-1  | 2026-12-04T20:34:48.090177437Z {"level":50,"time":1,"msg":"db down","err":{"message":"x"}}', 'error'],
+ ['db-1   | 2026-12-04T08:41:10.560499243Z 2026-12-04 09:41:10.560 CET [26] LOG:  checkpoint complete: wrote 21 buffers', 'info'],
+ ['db-1   | 2026-12-04T08:41:10.560499243Z 2026-12-04 09:41:10.560 CET [26] ERROR:  relation "x" does not exist', 'error'],
+ ['db-1   | 2026-12-04T08:41:10.560499243Z 2026-12-04 09:41:10.560 CET [26] FATAL:  password authentication failed', 'error'],
+ ['2026-12-04T08:41:10.560499243Z PHP Fatal error:  Uncaught TypeError: x', 'error'],
+ ['2026-12-04T08:41:10.560499243Z #0 /var/www/html/index.php(12): foo()', 'error'],
+ ['2026-12-04T08:41:10.560499243Z level=warn msg="slow query"', 'warn'],
+ ['2026-12-04T08:41:10.560499243Z Starting server on port 80', 'plain'],
+ ['2026-12-04T08:41:10.560499243Z Tests: 0 errors', 'plain'],
+ ['web-1  | 2026-12-04T08:41:10Z [2026-12-04 08:41:10] production.ERROR: SQLSTATE[HY000]', 'error'],
+];
+let bad = 0;
+const lines = L.parse(cases.map(c => c[0]).join('\n'));
+cases.forEach((c, i) => { const l = lines[i]; const ok = l.level === c[1] && (c[2] === undefined || l.status === c[2]);
+  if (!ok) { bad++; console.log('FAIL', c[1], '->', l.level, l.status, '|', l.msg.slice(0, 80)); } });
+console.log(`${cases.length - bad}/${cases.length} ok; container of #7: ${lines[6].container}; time: ${L.formatTime(lines[0].time)}`);
+process.exit(bad ? 1 : 0);

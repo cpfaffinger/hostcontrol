@@ -148,6 +148,16 @@
                         <button type="button" class="btn sm" id="log-reload">Neu laden</button>
                     </div>
                 </div>
+                <div class="log-bar" id="log-bar" hidden>
+                    <div class="segmented log-levels" role="group" aria-label="Zeilen nach Art ein- und ausblenden">
+                        <button type="button" data-level="error" aria-pressed="true"><span class="lv-dot error" aria-hidden="true"></span>Fehler<span class="count" data-count="error">0</span></button>
+                        <button type="button" data-level="warn" aria-pressed="true"><span class="lv-dot warn" aria-hidden="true"></span>Warnungen<span class="count" data-count="warn">0</span></button>
+                        <button type="button" data-level="info" aria-pressed="true"><span class="lv-dot info" aria-hidden="true"></span>Info<span class="count" data-count="info">0</span></button>
+                        <button type="button" data-level="access" aria-pressed="true"><span class="lv-dot access" aria-hidden="true"></span>Zugriffe<span class="count" data-count="access">0</span></button>
+                        <button type="button" data-level="plain" aria-pressed="true"><span class="lv-dot plain" aria-hidden="true"></span>Sonstige<span class="count" data-count="plain">0</span></button>
+                    </div>
+                    <select id="log-container" class="btn sm sel-sm" aria-label="Container" hidden><option value="">Alle Container</option></select>
+                </div>
                 <pre class="log" id="log" data-url="?handler=Logs" tabindex="0" aria-label="Container-Log">…</pre>
             </section>
         </div>
@@ -188,5 +198,6 @@
 }
 @section Scripts {
     <script src="~/js/app.js" asp-append-version="true"></script>
+    <script src="~/js/logview.js" asp-append-version="true"></script>
     <script src="~/js/unit.js" asp-append-version="true"></script>
 }

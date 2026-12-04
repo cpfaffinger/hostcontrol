@@ -23,6 +23,8 @@ jobs:
       - run: dotnet test --configuration Release
       - name: Shell check of the install script
         run: shellcheck install/agent.sh docker/hostcontrol
+      - name: Log classifier of the unit page
+        run: node tests/js/logview.test.cjs
 
   image:
     needs: test
