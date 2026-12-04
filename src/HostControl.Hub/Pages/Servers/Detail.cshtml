@@ -87,6 +87,7 @@ else
                 <h1>@s.Name</h1>
                 @if (s.LastError is not null) { <span class="badge lg bad"><span class="dot"></span>Fehler</span> }
                 else { <span class="badge lg ok"><span class="dot"></span>verbunden</span> }
+                @if (s.Production) { <span class="badge lg prd">Produktion</span> }
             </div>
             <p class="sub wrap-any">@s.AgentUrl</p>
         </div>
@@ -156,6 +157,23 @@ else
                         }
                     </p>
                     <form method="post" asp-page-handler="Update" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn sm" disabled="@(Model.Build?.State is AgentBuildState.Current or AgentBuildState.Updating)">Jetzt aktualisieren</button></form>
+                </section>
+                <section class="card pad">
+                    <h2>Produktionsserver</h2>
+                    <p class="muted small desc">
+                        @if (s.Production)
+                        {
+                            <text>Alle Units hier gelten als Produktion: Stoppen, Neustart und Wiederherstellen brauchen den Unit-Namen als Bestätigung, Backups werden nicht gelöscht, API-Token brauchen zusätzlich <code>production:control</code>. Agent-Updates kommen erst nach @Model.ProductionUpdateDelayMinutes Minuten Bewährung auf den anderen Servern.</text>
+                        }
+                        else
+                        {
+                            <text>Nicht als Produktion markiert. Geschützt sind hier nur dockerweb-Stages mit Profil prd.</text>
+                        }
+                    </p>
+                    <form method="post" asp-page-handler="Production" asp-route-id="@s.Id" class="inline">
+                        <input type="hidden" name="production" value="@(s.Production ? "false" : "true")" />
+                        <button type="submit" class="btn sm @(s.Production ? "" : "danger")">@(s.Production ? "Markierung aufheben" : "Als Produktion markieren")</button>
+                    </form>
                 </section>
                 <section class="card pad">
                     <h2>Agent neu anbinden</h2>

@@ -337,6 +337,9 @@ namespace HostControl.Hub.Data.Migrations
                     b.Property<string>("Os")
                         .HasColumnType("text");
 
+                    b.Property<bool>("Production")
+                        .HasColumnType("boolean");
+
                     b.HasKey("Id");
 
                     b.HasIndex("Name")

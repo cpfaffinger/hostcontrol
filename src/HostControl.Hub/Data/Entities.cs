@@ -37,6 +37,12 @@ public sealed class Server
     public DateTimeOffset? LastSeenAt { get; set; }
     public string? LastError { get; set; }
 
+    /// <summary>
+    /// Production server: all its units follow the production rules (like dockerweb stages with profile prd),
+    /// API tokens need production:control for actions on them, and agent updates reach it only after a delay.
+    /// </summary>
+    public bool Production { get; set; }
+
     public bool IsEnrolled => AgentPublicKeyPem is not null;
 }
 

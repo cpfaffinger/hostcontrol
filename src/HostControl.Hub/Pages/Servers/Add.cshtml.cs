@@ -18,11 +18,11 @@ public sealed class AddModel(ServerService servers, DnsService dns, AuditService
 
     public void OnGet() { }
 
-    public async Task<IActionResult> OnPostAsync(string? name, string? agentUrl)
+    public async Task<IActionResult> OnPostAsync(string? name, string? agentUrl, bool production)
     {
         Name = ServerService.NormalizeName(name);
         AgentUrl = ServerService.NormalizeAgentUrl(agentUrl);
-        var (server, refusal) = await servers.AddAsync(Name, AgentUrl);
+        var (server, refusal) = await servers.AddAsync(Name, AgentUrl, production);
         if (server is null)
         {
             TempData["FlashError"] = refusal switch
@@ -33,7 +33,7 @@ public sealed class AddModel(ServerService servers, DnsService dns, AuditService
             };
             return Page();
         }
-        await audit.WriteAsync("server-add", true, server: Name, detail: AgentUrl);
+        await audit.WriteAsync("server-add", true, server: Name, detail: AgentUrl + (production ? ", Produktion" : ""));
 
         if (dns.CanCreate && dns.TargetFor(Name) is { } target)
         {

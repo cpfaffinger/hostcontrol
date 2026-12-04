@@ -13,6 +13,7 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
     public AgentBuildStatus? Build => Server is null ? null : updater.StatusOf(Server.Id);
     public bool AutoUpdate => options.Value.AgentAutoUpdate;
     public int UpdateIntervalMinutes => Math.Max(1, options.Value.AgentUpdateIntervalMinutes);
+    public int ProductionUpdateDelayMinutes => Math.Max(0, options.Value.AgentProductionUpdateDelayMinutes);
 
     public Server? Server { get; private set; }
     public AgentInfo? Info { get; private set; }
@@ -82,6 +83,21 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
             AgentBuildState.Current => $"Agent auf {Server.Name} ist aktuell (Build {status.Revision ?? "–"}).",
             _ => $"Agent auf {Server.Name}: {status.Text}",
         };
+        return RedirectToPage(new { id });
+    }
+
+    public async Task<IActionResult> OnPostProductionAsync(Guid id, bool production)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        if (Server.Production != production)
+        {
+            Server.Production = production;
+            await db.SaveChangesAsync();
+            await audit.WriteAsync("server-production", true, server: Server.Name, detail: production ? "markiert" : "Markierung aufgehoben");
+        }
+        TempData["Flash"] = production ? $"{Server.Name} ist als Produktionsserver markiert." : $"{Server.Name} ist nicht mehr als Produktionsserver markiert.";
         return RedirectToPage(new { id });
     }
 

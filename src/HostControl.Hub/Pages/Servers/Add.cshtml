@@ -27,6 +27,7 @@
                         <input id="agentUrl" name="agentUrl" required maxlength="255" placeholder="https://web1-agent.example.com" autocomplete="off" autocapitalize="none" value="@Model.AgentUrl" />
                     </label>
                 </div>
+                <label class="check mt-s"><input type="checkbox" name="production" value="true" /> <span><strong>Produktionsserver</strong><br /><span class="muted small">Alle Units gelten als Produktion (Bestätigung, keine Backups löschen, eigene API-Berechtigung), Agent-Updates erst nach Bewährung.</span></span></label>
                 @if (Model.DnsAutomatic)
                 {
                     <p class="faint xs mt-s">Der DNS-Eintrag wird beim Anlegen automatisch erstellt (Cloudflare, über den Proxy).</p>

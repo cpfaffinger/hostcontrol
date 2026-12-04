@@ -149,7 +149,7 @@
         const applyPreset = () => {
             const preset = document.querySelector("input[name=access]:checked")?.value;
             if (preset === "read") scopeBoxes.forEach(box => { box.checked = box.dataset.write !== "true"; });
-            if (preset === "write") scopeBoxes.forEach(box => { box.checked = true; });
+            if (preset === "write") scopeBoxes.forEach(box => { box.checked = box.dataset.production !== "true"; });
         };
         document.querySelectorAll("input[name=access]").forEach(radio => radio.addEventListener("change", applyPreset));
         scopeBoxes.forEach(box => box.addEventListener("change", () => { customAccess.checked = true; }));

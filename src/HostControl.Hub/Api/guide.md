@@ -34,8 +34,9 @@ at once; when the owner is deleted, their tokens are deleted.
 |---|---|---|
 {{SCOPES}}
 
-Presets in the UI: **read** = all read scopes of the role, **read/write** = every scope the role allows, or a
-custom selection. A token can also be **limited to servers**: other servers then answer 404, and calls that are not
+Presets in the UI: **read** = all read scopes of the role, **read/write** = every scope the role allows except
+`production:control`, or a custom selection. `production:control` is only given on purpose: it is needed *in
+addition* for any action (start, stop, restart, backups) on a production unit. A token can also be **limited to servers**: other servers then answer 404, and calls that are not
 about one server (adding servers, users) are refused.
 
 Missing scope: `403` with a message naming the scope.
@@ -47,9 +48,13 @@ Missing scope: `403` with a message naming the scope.
 - **Unit**: something that runs on a server, addressed by **kind** and **name**:
   - `dockerweb`: a dockerweb stage (web application with database), has backups.
   - `compose`: a docker compose project.
-- **Profile**: dockerweb stages are `dev` or `prd` (production). Production is protected by the agent itself:
-  stop, restart and restore need a confirmation, backup deletion is refused.
-- **allowedActions** in `getUnit` lists exactly what the agent permits for the unit. Check it before acting.
+- **Production units**: a dockerweb stage with profile `prd`, or any unit on a server marked as production
+  (`production: true` in `getServer`). For them: stop, restart and restore need a confirmation, backup deletion
+  is refused, and the token needs scope `production:control` besides the scope of the action (`403` otherwise).
+  Dockerweb stages are `dev` or `prd`; compose projects have no profile and are production only on a production
+  server.
+- **allowedActions** in `getUnit` lists what the agent permits for the unit. Check it before acting; on a
+  production server the hub additionally refuses `backup-delete`.
 - **Backups**: ten slots `0`-`9` per dockerweb stage. `save` overwrites the slot, `restore` overwrites the stage.
 - **Jobs**: start, stop, restart, backup save and backup restore run as jobs on the agent. The action answers `202`
   with a job at once; follow it with `GET /servers/{server}/jobs/{id}?wait=60`, which returns as soon as the job
@@ -72,8 +77,9 @@ Missing scope: `403` with a message naming the scope.
 ## Agents and their updates
 
 Each server's agent runs the build the hub ships. The hub checks every agent when it starts and every 30 minutes
-and **updates outdated agents by itself** (audit user `auto`); admins can also order it with
-`POST /servers/{server}/agent/update`. The hub never updates an agent while a job of one of its units runs. During
+and **updates outdated agents by itself** (audit user `auto`): other servers first, production servers only an
+hour after the new build arrived and only if its update failed nowhere else (`build.state` stays `outdated` with a
+note until then). Admins can order it any time with `POST /servers/{server}/agent/update`. The hub never updates an agent while a job of one of its units runs. During
 an update the agent restarts and is unreachable for up to a minute: calls for that server then answer `503`.
 Wait a few seconds and retry. Results of finished jobs are lost with the restart.
 
@@ -128,8 +134,8 @@ returned `installCommand` as root on the host → poll `GET /servers/web2` until
 
 ## Confirmation
 
-Destructive actions on production units answer `428 Precondition Required` unless the body contains the unit
-name: `{"confirm": "<unit name>"}`. Restoring a backup always needs it. Removing a server needs
+Destructive actions (stop, restart) on production units answer `428 Precondition Required` unless the body
+contains the unit name: `{"confirm": "<unit name>"}`. Restoring a backup always needs it. Removing a server needs
 `?confirm=<server name>`. Everywhere else the body is optional: send none (no Content-Type needed). Do not add a
 confirmation automatically: only when the person you act for has decided to do exactly this. A 428 is the
 agent asking that question; take it back to the person.
@@ -144,7 +150,7 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | `start`, `stop`, `restart`, `backup-save N`, `backup-restore N` | the action was sent to the agent (`success` false: refused) |
 | the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish; `detail` is `job <id>, exit <code>` |
 | `backup-delete N` | a backup was deleted |
-| `server-add`, `server-delete`, `server-token`, `server-check`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
+| `server-add`, `server-delete`, `server-token`, `server-check`, `server-production`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
 | `user-invite`, `user-role`, `user-delete`, `login`, `passkey-add`, `api-token-create`, `api-token-revoke`, ... | users and sign-in |
 
 The `action` filter matches the start of the name: `action=backup-restore` finds restores and their `-done`
@@ -159,7 +165,7 @@ Every error is JSON `{"error": "message"}`.
 |---|---|
 | 400 | invalid input |
 | 401 | token missing, unknown, expired or revoked |
-| 403 | scope missing, token limited to other servers, or the agent forbids the action (e.g. production) |
+| 403 | scope missing (also `production:control` for production units), token limited to other servers, or the action is forbidden (e.g. backup deletion on production) |
 | 404 | server, unit, job or user not found (or outside the token's servers) |
 | 409 | server not enrolled, another job of the unit is running, or a rule like "at least one admin" |
 | 428 | confirmation needed (see above) |
@@ -174,6 +180,8 @@ A `502` or `504` with a plain-text or HTML body does not come from the API but f
 - Read before you act: `getUnit` shows state and `allowedActions`.
 - Never retry a non-idempotent action blindly after a timeout: check the job or the unit first.
 - After start or restart, wait for health, not only for the job.
+- Treat production units with extra care: back up first, act only on an explicit decision of the person you act
+  for, and confirm with the exact unit name only then.
 - On `409` because a job is running: wait for that job, then decide again.
 - Actions are logged in the audit log with the user and the token name.
 - Rate limit: 600 requests per minute per client address.

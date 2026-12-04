@@ -16,6 +16,7 @@
             {
                 <span class="badge lg @Display.Tone(u)"><span class="dot"></span>@Display.StateLabel(u)</span>
                 @if (u.Profile is not null) { <span class="badge lg @(u.Profile == "prd" ? "prd" : "neutral")">@u.Profile</span> }
+                @if (Model.Server!.Production) { <span class="badge lg prd" title="Produktionsserver: Bestätigung für Stoppen, Neustart und Wiederherstellen, keine Backups löschen">Produktionsserver</span> }
             }
         </div>
         <p class="sub">@(Model.Kind == UnitKinds.Dockerweb ? "dockerweb-Stage" : "Compose-Projekt") auf @Model.Server.Name@if (u?.Hostname is not null) { <text> · </text><a href="https://@u.Hostname" target="_blank" rel="noopener">@u.Hostname</a> }</p>
@@ -23,7 +24,7 @@
     @if (d is not null && u is not null && canOperate)
     {
         <div class="toolbar actions-bar">
-            @foreach (var action in new[] { "start", "restart", "stop" }.Where(a => d.AllowedActions.Contains(a)))
+            @foreach (var action in new[] { "start", "restart", "stop" }.Where(Model.Allows))
             {
                 var running = u!.State == "running";
                 var disabled = action == "start" && running || action == "stop" && u.State is "stopped" or "missing";
@@ -105,7 +106,7 @@
                                             <input type="hidden" name="slot" value="@b.Slot" /><input type="hidden" name="op" value="save" />
                                             <button type="submit" class="btn sm">Überschreiben</button>
                                         </form>
-                                        @if (d.AllowedActions.Contains("backup-delete"))
+                                        @if (Model.Allows("backup-delete"))
                                         {
                                             <form method="post" asp-page-handler="DeleteBackup" class="inline confirm-form" data-confirm="Backup @b.Slot löschen?">
                                                 <input type="hidden" name="slot" value="@b.Slot" />

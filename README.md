@@ -77,8 +77,10 @@ register a passkey. Back up `data/postgres` (or `pg_dump`) **and** `data/hub` (D
 3. Run the shown command as root on the host:
 
    ```sh
-   curl -fsSL https://hub.example.com/install/agent.sh | bash -s -- --hub https://hub.example.com --token <token>
+   curl -fsSL https://hub.example.com/install/agent.sh | HOSTCONTROL_ENROLL_TOKEN=<token> bash -s -- --hub https://hub.example.com
    ```
+
+   The token is passed in the environment, which other users cannot read in `ps` (`--token` works too).
 
    It installs `/usr/local/bin/hostcontrol-agent`, registers the host (config and key in `/etc/hostcontrol-agent`),
    starts `hostcontrol-agent.service` and writes an nginx vhost for the agent URL (`sites-available`, or `conf.d`
@@ -90,10 +92,10 @@ register a passkey. Back up `data/postgres` (or `pg_dump`) **and** `data/hub` (D
      Caddy on 443) the script writes no vhost either and says so.
 
    nginx and the certificate options are checked before the token is used. Should the vhost still fail afterwards,
-   the agent is registered and running: fix the cause and run the command again **without** `--token`.
+   the agent is registered and running: fix the cause and run the command again **without** the token.
 4. *Verbindung prüfen* in the hub.
 
-Running the script without `--token` on a registered host updates the program, the systemd unit and the vhost and
+Running the script without a token on a registered host updates the program, the systemd unit and the vhost and
 keeps the registration. With a new token it registers the host again (new key).
 
 The agent manages compose projects with `docker compose` (Compose v2 plugin), just like the `dockerweb@` and
@@ -111,11 +113,22 @@ build that failed to install on a host is not ordered again automatically.
 - `HOSTCONTROL_AGENT_AUTO_UPDATE=false`: the hub only shows the state (*Server → Build*).
 - By hand: *Server → Jetzt aktualisieren*, or `docker compose exec hub hostcontrol admin update <server>|--all`.
 - Agents older than this feature (API 1) need the install command once more (no token needed).
+- **Production servers** (marked in the hub, see below) get automatic updates last: only
+  `HOSTCONTROL_AGENT_PRODUCTION_UPDATE_DELAY_MINUTES` (60) after the hub with the new build started, and not at all
+  while the update of that build has failed on another server. They show "kommt für Produktion automatisch ab …".
+  *Jetzt aktualisieren* works at any time.
 
 With this the hub decides which program runs as root on the hosts, so the hub's signing key (database plus
 `data/hub`) deserves the same care as root access to them. A host that should not follow the hub gets
 `"selfUpdate": false` in `/etc/hostcontrol-agent/agent.json` (restart the agent); it is then updated with the install
 command only and shows up as "Update verschoben" in the hub.
+
+## Production servers
+
+An admin marks a server as production (*Server → Als Produktion markieren*, or when adding it). Then all its units
+follow the production rules that dockerweb stages with profile `prd` have on every server: stop, restart and
+restore need the unit name as confirmation, backups are not deleted, API tokens need the extra scope
+`production:control` for any action on them, and agent updates reach the server after the others (see above).
 
 ## API
 
@@ -125,8 +138,9 @@ Everything the web UI reads and does is also available as a REST API under `/api
   itself. A token (`hct_…`) is shown once and stored only as a hash; it can expire (30/90/365 days or never) and be
   revoked at any time, by its owner or an admin.
 - **Permissions**: a token has scopes (`servers:read`, `units:read`, `logs:read`, `audit:read`, `units:control`,
-  `backups:write`, `backups:restore`, `servers:write`, `users:read`, `users:write`), chosen as *read*, *read/write* or
-  one by one, and can be limited to certain servers. At every request the scopes are cut down to what the owner's
+  `backups:write`, `backups:restore`, `servers:write`, `users:read`, `users:write`, `production:control`), chosen as
+  *read*, *read/write* (everything except production) or one by one, and can be limited to certain servers. Actions
+  on production units need `production:control` in addition; it is only given on purpose. At every request the scopes are cut down to what the owner's
   current role allows, so demoting a user also demotes their tokens.
 - **Documentation**: `/api/v1/openapi.json` (OpenAPI 3.1, every operation with its required scope),
   `/api/v1/guide.md` (concepts, workflows, confirmation rules, errors) and `/llms.txt`. An agent needs only the
