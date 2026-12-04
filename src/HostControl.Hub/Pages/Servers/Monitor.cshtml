@@ -54,7 +54,7 @@
                 {
                     <text>Der pulseservice-Cron ist aus. </text>
                 }
-                <code>/etc/pulseservice.conf</code> hat @pulse.Checks.Count Prüfungen, die zu Units dieses Servers passen.
+                <code>/etc/pulseservice.conf</code> hat @pulse.Checks.Count @(pulse.Checks.Count == 1 ? "Prüfung, die" : "Prüfungen, die") zu Units dieses Servers @(pulse.Checks.Count == 1 ? "passt" : "passen").
                 @if (pulse.Unmapped.Count > 0) { <text>@pulse.Unmapped.Count Einträge starten etwas anderes als eine Unit und werden nicht übernommen:</text> }
             </p>
             @if (pulse.Unmapped.Count > 0)
@@ -66,15 +66,15 @@
                 <div class="inline mt-s">
                     @if (pulse.Checks.Count > 0)
                     {
-                        <form method="post" asp-page-handler="Import" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary sm">1. Prüfungen übernehmen und Überwachung einschalten</button></form>
+                        <form method="post" asp-page-handler="Import" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary sm">@Icon.Svg("import")1. Prüfungen übernehmen und Überwachung einschalten</button></form>
                     }
                     @if (pulse.CronActive)
                     {
-                        <form method="post" asp-page-handler="Cron" asp-route-id="@s.Id" class="inline"><input type="hidden" name="enabled" value="false" /><button type="submit" class="btn sm danger" disabled="@(!st.Settings.Enabled)" title="@(st.Settings.Enabled ? "" : "Erst die Überwachung einschalten")">2. pulseservice-Cron abschalten</button></form>
+                        <form method="post" asp-page-handler="Cron" asp-route-id="@s.Id" class="inline"><input type="hidden" name="enabled" value="false" /><button type="submit" class="btn sm danger" disabled="@(!st.Settings.Enabled)" title="@(st.Settings.Enabled ? "" : "Erst die Überwachung einschalten")">@Icon.Svg("power")2. pulseservice-Cron abschalten</button></form>
                     }
                     else
                     {
-                        <form method="post" asp-page-handler="Cron" asp-route-id="@s.Id" class="inline"><input type="hidden" name="enabled" value="true" /><button type="submit" class="btn sm">pulseservice-Cron wieder einschalten</button></form>
+                        <form method="post" asp-page-handler="Cron" asp-route-id="@s.Id" class="inline"><input type="hidden" name="enabled" value="true" /><button type="submit" class="btn sm">@Icon.Svg("power")pulseservice-Cron wieder einschalten</button></form>
                     }
                 </div>
             }
@@ -147,7 +147,7 @@
                 @if (Model.Rows.Count == 0) { <p class="empty-state">Keine Units gefunden.</p> }
                 @if (isAdmin)
                 {
-                    <div class="card-foot"><button type="submit" class="btn primary">Speichern</button></div>
+                    <div class="card-foot"><button type="submit" class="btn primary">@Icon.Svg("check")Speichern</button></div>
                 }
             </section>
         </fieldset>
@@ -182,7 +182,7 @@
                     <p class="muted small desc">Der Agent verschickt sie wie die Meldungen über das lokale <code>sendmail</code> (Postfix des Servers).</p>
                     <form method="post" asp-page-handler="TestMail" asp-route-id="@s.Id" class="inline">
                         <input name="to" class="url-input" placeholder="@(st.Settings.MailTo is { Count: > 0 } m ? string.Join(", ", m) : "an …")" aria-label="Empfänger" autocomplete="off" />
-                        <button type="submit" class="btn sm">Senden</button>
+                        <button type="submit" class="btn sm">@Icon.Svg("mail")Senden</button>
                     </form>
                 </section>
             </aside>

@@ -150,7 +150,7 @@ public sealed class MonitorModel(HubDbContext db, MonitorService monitors, UnitC
         var merged = MonitorService.MergePulseservice(status.Settings, pulse);
         var (_, saveError, _) = await monitors.SaveAsync(Server, merged, $"pulseservice übernommen: {pulse.Checks.Count} Prüfungen", HttpContext.RequestAborted);
         TempData[saveError is null ? "Flash" : "FlashError"] = saveError is null
-            ? $"{pulse.Checks.Count} Prüfungen aus pulseservice übernommen, Überwachung ist an." + (pulse.CronActive ? " Jetzt den pulseservice-Cron abschalten, sonst starten beide neu." : "")
+            ? $"{pulse.Checks.Count} {(pulse.Checks.Count == 1 ? "Prüfung" : "Prüfungen")} aus pulseservice übernommen, Überwachung ist an." + (pulse.CronActive ? " Jetzt den pulseservice-Cron abschalten, sonst starten beide neu." : "")
             : $"Nicht übernommen: {saveError}";
         return RedirectToPage(new { id });
     }
