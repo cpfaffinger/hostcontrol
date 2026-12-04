@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -42,6 +43,7 @@ public static class JobStates
     public const string Failed = "failed";
 }
 
+[Description("What the agent reports about itself and its host.")]
 public sealed record AgentInfo(
     string ServerId,
     string Hostname,
@@ -49,66 +51,77 @@ public sealed record AgentInfo(
     int ApiVersion,
     string Os,
     string Arch,
-    string? DockerVersion,
-    long DiskTotalBytes,
-    long DiskFreeBytes,
-    DateTimeOffset Now,
+    [property: Description("Docker server version; null when docker is not installed or not running.")] string? DockerVersion,
+    [property: Description("Size of the root file system in bytes.")] long DiskTotalBytes,
+    [property: Description("Free space on the root file system in bytes.")] long DiskFreeBytes,
+    [property: Description("Clock of the agent host.")] DateTimeOffset Now,
     // Since API 2. The hub compares the hash with the agent program it ships to decide whether to update.
     string? Revision = null,
     string? BinarySha256 = null);
 
+[Description("A docker container of a unit.")]
 public sealed record ContainerInfo(
     string Name,
-    string State,
-    string? Health,
+    [property: Description("Docker state: running, exited, restarting, paused, created or dead.")] string State,
+    [property: Description("healthy, unhealthy, starting or null without health check.")] string? Health,
     string Image,
     DateTimeOffset? StartedAt);
 
+[Description("A unit: a dockerweb stage or a docker compose project on one server.")]
 public sealed record UnitSummary(
-    string Kind,
-    string Name,
-    string? Hostname,
+    [property: Description("dockerweb (stage with database and backups) or compose (docker compose project).")] string Kind,
+    [property: Description("Unit name, unique per kind on the server; used in URLs.")] string Name,
+    [property: Description("Public host name of a dockerweb stage (STAGE_HOSTNAME), if set.")] string? Hostname,
     // "dev" or "prd" for dockerweb stages, null for compose projects.
-    string? Profile,
-    string SystemdUnit,
-    string UnitEnabled,
-    string UnitActive,
+    [property: Description("dev or prd (production, protected) for dockerweb stages; null for compose projects.")] string? Profile,
+    [property: Description("systemd unit that runs it, e.g. dockerweb@shop.")] string SystemdUnit,
+    [property: Description("systemd enablement: enabled, disabled, ...")] string UnitEnabled,
+    [property: Description("systemd state: active, inactive, failed, ...")] string UnitActive,
     // "running", "partial", "stopped" or "missing".
-    string State,
+    [property: Description("running (all containers up), partial (some down), stopped or missing (no containers).")] string State,
     // "healthy", "unhealthy", "starting" or null when no container has a health check.
-    string? Health,
+    [property: Description("healthy, unhealthy, starting, or null when no container has a health check.")] string? Health,
     IReadOnlyList<ContainerInfo> Containers,
-    DateTimeOffset? LastBackupAt,
-    string? Note);
+    [property: Description("Time of the newest backup, if any.")] DateTimeOffset? LastBackupAt,
+    [property: Description("Hint from the agent, e.g. why the state could not be read.")] string? Note);
 
+[Description("A filled backup slot of a dockerweb stage.")]
 public sealed record BackupInfo(
-    int Slot,
+    [property: Description("Slot 0-9.")] int Slot,
     DateTimeOffset? CreatedAt,
     long DatabaseBytes,
     bool HasDatabase,
     bool HasWebroot);
 
-public sealed record EnvEntry(string Key, string Value, bool Masked);
+[Description("A variable of the unit's .env file.")]
+public sealed record EnvEntry(
+    string Key,
+    [property: Description("The value, or a mask when it looks like a secret.")] string Value,
+    [property: Description("True when the value was hidden because it looks like a secret.")] bool Masked);
 
+[Description("Everything about one unit.")]
 public sealed record UnitDetail(
     UnitSummary Summary,
-    string Path,
-    IReadOnlyList<BackupInfo> Backups,
+    [property: Description("Directory of the unit on the host.")] string Path,
+    [property: Description("Filled backup slots; slots not listed are free.")] IReadOnlyList<BackupInfo> Backups,
     IReadOnlyList<EnvEntry> Env,
-    IReadOnlyList<string> AllowedActions);
+    [property: Description("Actions the agent permits for this unit: start, stop, restart, backup-save, backup-restore, backup-delete.")] IReadOnlyList<string> AllowedActions);
 
+[Description("An action running or finished on the agent.")]
 public sealed record JobInfo(
-    string Id,
-    string Kind,
-    string Name,
-    string Action,
-    string State,
+    [property: Description("Job id; poll it with getJob.")] string Id,
+    [property: Description("Unit kind, or 'agent' for an agent update.")] string Kind,
+    [property: Description("Unit name.")] string Name,
+    [property: Description("start, stop, restart, backup-save, backup-restore or agent-update.")] string Action,
+    [property: Description("running, succeeded or failed.")] string State,
     DateTimeOffset StartedAt,
     DateTimeOffset? FinishedAt,
-    int? ExitCode,
-    string Output);
+    [property: Description("Exit code once finished (0 = success).")] int? ExitCode,
+    [property: Description("Command output so far (the end of it for long output).")] string Output);
 
-public sealed record ActionRequest(string? Confirm);
+[Description("Optional body of an action.")]
+public sealed record ActionRequest(
+    [property: Description("The unit name, to confirm a destructive action on a production unit (stop, restart) or any restore.")] string? Confirm);
 
 /// <summary>
 /// Order to replace the agent program with the one the hub ships. The hash is part of the signed request, so
@@ -116,9 +129,11 @@ public sealed record ActionRequest(string? Confirm);
 /// </summary>
 public sealed record UpdateRequest(string Sha256);
 
-public sealed record LogResult(string Kind, string Name, int Tail, string Text);
+[Description("Container logs of a unit.")]
+public sealed record LogResult(string Kind, string Name, [property: Description("Lines per container.")] int Tail, [property: Description("The log lines, newest last.")] string Text);
 
-public sealed record ErrorResult(string Error);
+[Description("Every error answer.")]
+public sealed record ErrorResult([property: Description("What went wrong.")] string Error);
 
 public sealed record EnrollRequest(
     string Token,

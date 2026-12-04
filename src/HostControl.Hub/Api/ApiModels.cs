@@ -1,0 +1,88 @@
+using System.ComponentModel;
+using HostControl.Hub.Services;
+using HostControl.Protocol;
+
+namespace HostControl.Hub.Api;
+
+[Description("The calling token and what it may do right now.")]
+public sealed record ApiMe(
+    [property: Description("User name of the token's owner. The token acts as this user.")] string User,
+    [property: Description("Current role of the owner: admin, operator or viewer.")] string Role,
+    [property: Description("Name the owner gave the token.")] string TokenName,
+    [property: Description("Start of the token, to tell tokens apart.")] string TokenPrefix,
+    [property: Description("Scopes the token may use now: its granted scopes limited by the owner's current role.")] IReadOnlyList<string> Scopes,
+    [property: Description("Scopes chosen when the token was created.")] IReadOnlyList<string> GrantedScopes,
+    [property: Description("Names of the servers the token is limited to; null when it may use all servers.")] IReadOnlyList<string>? Servers,
+    [property: Description("When the token stops working; null: no expiry.")] DateTimeOffset? ExpiresAt);
+
+[Description("A managed server (host with a HostControl agent).")]
+public sealed record ApiServer(
+    [property: Description("Stable id; can be used instead of the name in URLs.")] Guid Id,
+    [property: Description("Unique name (a-z, 0-9, '-'); used in URLs.")] string Name,
+    [property: Description("URL under which the hub reaches the agent.")] string AgentUrl,
+    [property: Description("True once the agent has been installed and enrolled. Unit calls need an enrolled server.")] bool Enrolled,
+    string? Hostname,
+    string? Os,
+    string? Arch,
+    string? AgentVersion,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? EnrolledAt,
+    [property: Description("Last time the agent answered the hub.")] DateTimeOffset? LastSeenAt,
+    [property: Description("Last error when the hub could not reach the agent; null when the last contact worked.")] string? LastError,
+    [property: Description("Agent build compared with the one this hub ships; null until checked after a hub start.")] ApiBuild? Build);
+
+[Description("Whether the agent runs the build the hub ships.")]
+public sealed record ApiBuild(
+    [property: Description("unknown, current, outdated, updating, failed, unsupported (needs the install command once) or unreachable.")] AgentBuildState State,
+    [property: Description("Human-readable status (German).")] string Text,
+    [property: Description("Short commit id of the agent build.")] string? Revision,
+    DateTimeOffset CheckedAt);
+
+[Description("Live answer of the agent.")]
+public sealed record ApiAgentStatus(
+    AgentInfo Info,
+    ApiBuild Build,
+    [property: Description("Agent clock minus hub clock in seconds. Requests fail beyond 60 s.")] double ClockSkewSeconds);
+
+[Description("Units of one server, as part of the list over all servers.")]
+public sealed record ApiServerUnits(
+    string Server,
+    Guid ServerId,
+    [property: Description("Null when the server is not enrolled or its agent did not answer (see error).")] IReadOnlyList<UnitSummary>? Units,
+    [property: Description("Why the units are missing; null on success.")] string? Error);
+
+public sealed record ApiAddServerRequest(
+    [property: Description("Server name: lower-case letters, digits and '-', at most 63 characters.")] string Name,
+    [property: Description("http(s) URL of the agent without path, e.g. https://web1-agent.example.com.")] string AgentUrl);
+
+[Description("A new server and the command that installs and enrolls its agent.")]
+public sealed record ApiServerCreated(
+    ApiServer Server,
+    [property: Description("Run as root on the server. Contains a single-use enrollment token; treat as a secret.")] string InstallCommand,
+    DateTimeOffset InstallCommandExpiresAt,
+    [property: Description("Result of the automatic DNS record; null when DNS automation is not configured.")] string? Dns);
+
+public sealed record ApiInstallCommand(
+    [property: Description("Run as root on the server. Contains a single-use enrollment token; treat as a secret.")] string InstallCommand,
+    DateTimeOffset ExpiresAt);
+
+public sealed record ApiMessage(string Message);
+
+public sealed record ApiAuditEntry(long Id, DateTimeOffset At, string? User, string Action, string? Server, string? Unit, string? Detail, bool Success);
+
+public sealed record ApiUser(
+    string Id,
+    string Name,
+    [property: Description("admin, operator or viewer.")] string Role,
+    int Passkeys,
+    DateTimeOffset CreatedAt,
+    [property: Description("Expiry of an unused one-time code, if any.")] DateTimeOffset? OpenCodeUntil);
+
+public sealed record ApiInviteRequest(
+    [property: Description("User name, 2-64 characters: letters, digits, . - _ @. An existing user gets a new code.")] string Name,
+    [property: Description("Role for a new user: admin, operator or viewer (default viewer). Ignored for existing users.")] string? Role);
+
+[Description("One-time code with which the user registers a passkey at the enroll URL.")]
+public sealed record ApiInvite(string User, string Code, DateTimeOffset ExpiresAt, string EnrollUrl);
+
+public sealed record ApiRoleRequest([property: Description("admin, operator or viewer.")] string Role);

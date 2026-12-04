@@ -1,0 +1,123 @@
+@page
+@model TokensModel
+@{
+    ViewData["Title"] = "API";
+}
+<div class="page-head">
+    <div>
+        <h1>API</h1>
+        <p class="sub">Persönliche Zugriffstoken für Skripte und KI-Agenten · REST-API mit OpenAPI-Beschreibung</p>
+    </div>
+    <div class="toolbar"><a class="btn primary" href="#new">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Token erstellen</a></div>
+</div>
+
+@if (Model.NewToken is { } secret)
+{
+    <section class="card pad focus" role="status">
+        <h2>Token „@Model.NewTokenName“</h2>
+        <p class="muted small desc">Wird nur jetzt angezeigt. Wie ein Passwort behandeln und im Werkzeug als <span class="mono">Authorization: Bearer …</span> hinterlegen.</p>
+        <div class="code-block"><code id="new-token">@secret</code><button type="button" class="btn sm" data-copy="new-token"><span>Kopieren</span></button></div>
+    </section>
+}
+
+<div class="layout">
+    <div class="main">
+        <section class="card clip">
+            <div class="card-head"><h2>Meine Token</h2><span class="sub">@Model.Mine.Count(r => r.Active) aktiv</span></div>
+            @if (Model.Mine.Count == 0)
+            {
+                <div class="card-foot">Noch keine Token.</div>
+            }
+            <div class="rows">
+                @foreach (var r in Model.Mine)
+                {
+                    <partial name="Shared/_TokenRow" model="r" />
+                }
+            </div>
+        </section>
+
+        @if (Model.Others.Count > 0)
+        {
+            <section class="card clip">
+                <div class="card-head"><h2>Token anderer Benutzer</h2><span class="sub">als Admin widerrufbar</span></div>
+                <div class="rows">
+                    @foreach (var r in Model.Others)
+                    {
+                        <partial name="Shared/_TokenRow" model="r" />
+                    }
+                </div>
+            </section>
+        }
+
+        <section class="card pad" id="new">
+            <h2>Token erstellen</h2>
+            <p class="muted small desc">Ein Token handelt in deinem Namen und kann nie mehr als deine Rolle (@Roles.Label(Model.Role)). Wird deine Rolle geändert, gilt das sofort auch für deine Token.</p>
+            <form method="post" asp-page-handler="Create">
+                <div class="fields">
+                    <label class="field grow">Name
+                        <input name="name" required maxlength="60" placeholder="z. B. Claude-Agent, Backup-Skript" autocomplete="off" />
+                    </label>
+                    <label class="field">Gültig
+                        <select name="days">
+                            @foreach (var d in TokensModel.Lifetimes)
+                            {
+                                <option value="@d" selected="@(d == 90)">@(d == 0 ? "unbegrenzt" : d + " Tage")</option>
+                            }
+                        </select>
+                    </label>
+                </div>
+
+                <fieldset class="choice mt-l">
+                    <legend>Berechtigungen</legend>
+                    <label class="check"><input type="radio" name="access" value="read" checked /> <span><strong>Nur lesen</strong><br /><span class="muted small">@string.Join(", ", ApiScopes.ReadPreset(Model.Role))</span></span></label>
+                    <label class="check"><input type="radio" name="access" value="write" /> <span><strong>Lesen und schreiben</strong><br /><span class="muted small">alles, was deine Rolle darf</span></span></label>
+                    <label class="check"><input type="radio" name="access" value="custom" /> <span><strong>Eigene Auswahl</strong><br /><span class="muted small">nur die unten angehakten Berechtigungen</span></span></label>
+                    <div class="checks indent">
+                        @foreach (var s in ApiScopes.All.Where(s => ApiScopes.Allows(Model.Role, s.Name)))
+                        {
+                            <label class="check"><input type="checkbox" name="scopes" value="@s.Name" checked="@(!s.Write)" /> <span><span class="mono">@s.Name</span><br /><span class="muted small">@s.Text</span></span></label>
+                        }
+                    </div>
+                </fieldset>
+
+                @if (Model.AllServers.Count > 0)
+                {
+                    <fieldset class="choice mt-l">
+                        <legend>Server</legend>
+                        <p class="muted small">Keiner angehakt: alle Server, auch künftige. Sonst nur die angehakten; Benutzerverwaltung und neue Server gehen dann nicht.</p>
+                        <div class="checks cols">
+                            @foreach (var s in Model.AllServers)
+                            {
+                                <label class="check"><input type="checkbox" name="servers" value="@s.Id" /> <span class="mono">@s.Name</span></label>
+                            }
+                        </div>
+                    </fieldset>
+                }
+                <div class="mt-l"><button type="submit" class="btn primary">Token erstellen</button></div>
+            </form>
+        </section>
+    </div>
+
+    <aside class="side">
+        <section class="card pad">
+            <h2>Dokumentation</h2>
+            <p class="muted small mt-xs">Für Menschen und KI-Agenten. Die OpenAPI-Datei enthält zu jedem Aufruf die nötige Berechtigung; der Leitfaden erklärt Abläufe und Regeln.</p>
+            <div class="stack-12 mt">
+                <a href="/api/v1/guide.md">Leitfaden (Markdown)</a>
+                <a href="/api/v1/openapi.json">OpenAPI 3.1 (JSON)</a>
+                <a href="/llms.txt">llms.txt</a>
+            </div>
+        </section>
+        <section class="card pad">
+            <h2>Ausprobieren</h2>
+            <p class="muted small mt-xs">Zuerst prüfen, was der Token darf:</p>
+            <div class="code-block mt-s"><code id="try-me">curl -H "Authorization: Bearer $HC_TOKEN" @Model.Base/api/v1/me</code></div>
+            <p class="muted small mt">Einem KI-Agenten genügen Token und Basis-URL <span class="mono">@Model.Base</span>; den Rest liest er aus <span class="mono">/api/v1/openapi.json</span>.</p>
+            <p class="faint xs mt">Token lassen sich nur hier erstellen, nicht über die API. Jede Änderung über die API steht im Protokoll mit Benutzer und Tokenname.</p>
+        </section>
+    </aside>
+</div>
+@section Scripts {
+    <script src="~/js/app.js" asp-append-version="true"></script>
+}

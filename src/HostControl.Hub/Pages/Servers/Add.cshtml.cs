@@ -9,7 +9,7 @@ using Microsoft.Extensions.Options;
 namespace HostControl.Hub.Pages.Servers;
 
 [Authorize(Policy = Roles.AdminPolicy)]
-public sealed class AddModel(HubDbContext db, ServerService servers, DnsService dns, AuditService audit, IOptions<HubOptions> options) : PageModel
+public sealed class AddModel(ServerService servers, DnsService dns, AuditService audit, IOptions<HubOptions> options) : PageModel
 {
     public string AgentUrlTemplate => options.Value.AgentUrlTemplate;
     public bool DnsAutomatic => dns.CanCreate;
@@ -20,27 +20,19 @@ public sealed class AddModel(HubDbContext db, ServerService servers, DnsService 
 
     public async Task<IActionResult> OnPostAsync(string? name, string? agentUrl)
     {
-        Name = (name ?? "").Trim().ToLowerInvariant();
-        AgentUrl = (agentUrl ?? "").Trim().TrimEnd('/');
-        if (!ServerService.IsValidName(Name))
+        Name = ServerService.NormalizeName(name);
+        AgentUrl = ServerService.NormalizeAgentUrl(agentUrl);
+        var (server, refusal) = await servers.AddAsync(Name, AgentUrl);
+        if (server is null)
         {
-            TempData["FlashError"] = "Name: Kleinbuchstaben, Ziffern und Bindestrich, max. 63 Zeichen.";
+            TempData["FlashError"] = refusal switch
+            {
+                ServerService.AddRefusal.InvalidName => "Name: Kleinbuchstaben, Ziffern und Bindestrich, max. 63 Zeichen.",
+                ServerService.AddRefusal.InvalidUrl => "Die Agent-Adresse muss eine http(s)-Adresse ohne Pfad sein.",
+                _ => $"Server {Name} gibt es schon.",
+            };
             return Page();
         }
-        if (!ServerService.IsValidAgentUrl(AgentUrl + "/"))
-        {
-            TempData["FlashError"] = "Die Agent-Adresse muss eine http(s)-Adresse ohne Pfad sein.";
-            return Page();
-        }
-        if (await db.Servers.AnyAsync(s => s.Name == Name))
-        {
-            TempData["FlashError"] = $"Server {Name} gibt es schon.";
-            return Page();
-        }
-
-        var server = new Server { Name = Name, AgentUrl = AgentUrl };
-        db.Servers.Add(server);
-        await db.SaveChangesAsync();
         await audit.WriteAsync("server-add", true, server: Name, detail: AgentUrl);
 
         if (dns.CanCreate && dns.TargetFor(Name) is { } target)
