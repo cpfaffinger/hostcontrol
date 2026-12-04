@@ -76,7 +76,7 @@
                     <div class="checks indent">
                         @foreach (var s in ApiScopes.All.Where(s => ApiScopes.Allows(Model.Role, s.Name)))
                         {
-                            <label class="check"><input type="checkbox" name="scopes" value="@s.Name" checked="@(!s.Write)" /> <span><span class="mono">@s.Name</span><br /><span class="muted small">@s.Text</span></span></label>
+                            <label class="check"><input type="checkbox" name="scopes" value="@s.Name" checked="@(!s.Write)" data-write="@(s.Write ? "true" : "false")" /> <span><span class="mono">@s.Name</span><br /><span class="muted small">@s.Text</span></span></label>
                         }
                     </div>
                 </fieldset>
