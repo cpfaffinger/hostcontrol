@@ -8,7 +8,8 @@ namespace HostControl.Hub.Services;
 
 public sealed class AuditService(HubDbContext db, IHttpContextAccessor http)
 {
-    public async Task WriteAsync(string action, bool success, string? server = null, string? unit = null, string? detail = null, string? user = null)
+    public async Task WriteAsync(string action, bool success, string? server = null, string? unit = null, string? detail = null, string? user = null,
+        DateTimeOffset? at = null)
     {
         var ctx = http.HttpContext;
         // API calls carry the token name, so a person can tell their own clicks from what a script or agent did.
@@ -17,6 +18,7 @@ public sealed class AuditService(HubDbContext db, IHttpContextAccessor http)
             : null;
         db.Audit.Add(new AuditEntry
         {
+            At = at ?? DateTimeOffset.UtcNow,
             Action = action,
             Success = success,
             Server = server,

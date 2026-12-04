@@ -6,8 +6,14 @@ namespace HostControl.Protocol;
 
 public static class ProtocolInfo
 {
-    /// <summary>API version spoken between hub and agent. 2: the agent can update itself (POST /v1/agent/update).</summary>
-    public const int ApiVersion = 2;
+    /// <summary>
+    /// API version spoken between hub and agent. 2: the agent can update itself (POST /v1/agent/update).
+    /// 3: the agent watches its units itself (/v1/monitor).
+    /// </summary>
+    public const int ApiVersion = 3;
+
+    /// <summary>First API version with the unit monitor (/v1/monitor).</summary>
+    public const int MonitorApiVersion = 3;
 
     /// <summary>First API version in which the agent accepts a signed update order from the hub.</summary>
     public const int SelfUpdateApiVersion = 2;
@@ -150,7 +156,68 @@ public sealed record EnrollResponse(
     int ListenPort,
     IReadOnlyList<string> HubPublicKeysPem);
 
+[Description("Health check of one unit, run by the agent on its own host.")]
+public sealed record MonitorCheck(
+    [property: Description("Unit as kind/name, e.g. dockerweb/shop.")] string Unit,
+    [property: Description("Local http(s) URL that must answer 2xx (redirects followed, certificate not checked). Null: the unit's containers must run and not be unhealthy.")] string? Url = null,
+    [property: Description("Restart the unit when the check keeps failing (default true). False: only report and mail.")] bool AutoRestart = true,
+    [property: Description("False: the unit is not watched.")] bool Enabled = true);
+
+[Description("How the agent watches the units of its host. Units without an entry in checks are watched by their containers when watchAll is true.")]
+public sealed record MonitorSettings(
+    [property: Description("Master switch.")] bool Enabled = false,
+    [property: Description("Seconds between two rounds (60-3600, default 300).")] int IntervalSeconds = 300,
+    [property: Description("Failed attempts in a row before a unit counts as down (1-10, default 3).")] int Attempts = 3,
+    [property: Description("Seconds between those attempts (5-120, default 15).")] int RetryDelaySeconds = 15,
+    [property: Description("Automatic restarts per unit within restartWindowMinutes (1-20, default 3); then restarts are suspended until the unit is healthy again.")] int MaxRestarts = 3,
+    [property: Description("Window for maxRestarts in minutes (10-1440, default 360).")] int RestartWindowMinutes = 360,
+    [property: Description("Watch every unit without its own entry by its containers (default true).")] bool WatchAll = true,
+    [property: Description("Recipients of alert mails; empty: no mails.")] IReadOnlyList<string>? MailTo = null,
+    [property: Description("Sender address; {host} becomes the host name. Default hostcontrol@{host}.")] string? MailFrom = null,
+    [property: Description("Units with their own check.")] IReadOnlyList<MonitorCheck>? Checks = null);
+
+[Description("What the agent last found for one unit.")]
+public sealed record MonitorUnitState(
+    [property: Description("kind/name")] string Unit,
+    [property: Description("url, containers or off.")] string Mode,
+    string? Url,
+    bool AutoRestart,
+    [property: Description("ok, failing (down, not restarted), restarted (restarted, not healthy yet), suspended (restart limit reached), stopped (systemd unit not active: stopped on purpose, not watched), busy (a job runs), off, pending (not checked yet).")] string Status,
+    [property: Description("Result of the last check, e.g. 'HTTP 502' or 'container web_shop exited'.")] string? Detail,
+    DateTimeOffset? CheckedAt,
+    [property: Description("Since when the unit has this status.")] DateTimeOffset? Since,
+    [property: Description("Automatic restarts within the restart window.")] int Restarts,
+    DateTimeOffset? LastRestartAt);
+
+[Description("Something the monitor did or found.")]
+public sealed record MonitorEvent(
+    [property: Description("Increasing per agent.")] long Id,
+    DateTimeOffset At,
+    [property: Description("kind/name")] string Unit,
+    [property: Description("down, restarted, restart-failed, recovered, suspended, mail-failed")] string Type,
+    string Text);
+
+[Description("The old pulseservice script on this host, if any.")]
+public sealed record PulseserviceInfo(
+    [property: Description("True while root's crontab still runs /usr/local/bin/pulseservice.sh.")] bool CronActive,
+    [property: Description("Entries of /etc/pulseservice.conf that map to a unit of this host.")] IReadOnlyList<MonitorCheck> Checks,
+    [property: Description("Entries that restart something else than a unit (not taken over).")] IReadOnlyList<string> Unmapped);
+
+[Description("Settings and current state of the monitor of one host.")]
+public sealed record MonitorStatus(
+    MonitorSettings Settings,
+    DateTimeOffset? LastRunAt,
+    IReadOnlyList<MonitorUnitState> Units,
+    [property: Description("Newest last.")] IReadOnlyList<MonitorEvent> Events,
+    PulseserviceInfo? Pulseservice);
+
+public sealed record MailTestRequest(string? To = null);
+
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web, WriteIndented = false, DefaultIgnoreCondition = JsonIgnoreCondition.Never)]
+[JsonSerializable(typeof(MonitorSettings))]
+[JsonSerializable(typeof(MonitorStatus))]
+[JsonSerializable(typeof(MailTestRequest))]
+[JsonSerializable(typeof(List<MonitorEvent>))]
 [JsonSerializable(typeof(AgentInfo))]
 [JsonSerializable(typeof(UnitSummary))]
 [JsonSerializable(typeof(IReadOnlyList<UnitSummary>))]

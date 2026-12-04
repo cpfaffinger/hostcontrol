@@ -1,5 +1,6 @@
 @page "/Units/{serverId:guid}/{kind}/{name}"
 @model HostControl.Hub.Pages.Units.DetailModel
+@inject HostControl.Hub.Services.MonitorCache Monitors
 @{
     ViewData["Title"] = Model.Name;
     var d = Model.Detail;
@@ -163,6 +164,26 @@
         </div>
 
         <aside class="side">
+            @{
+                var mon = Monitors.Get(Model.ServerId);
+                var monUnit = mon?.Unit(Model.Kind, Model.Name);
+            }
+            @if (mon?.Status is { } monStatus)
+            {
+                var (monTone, monText) = monStatus.Settings.Enabled ? Display.Monitor(monUnit?.Status) : ("neutral", "Überwachung aus");
+                <section class="card pad">
+                    <div class="card-title-row"><h2 class="m0">Überwachung</h2><a class="small" href="/Servers/@Model.ServerId/Monitor">Einstellungen</a></div>
+                    <p class="mt-s m0"><span class="badge @monTone"><span class="dot"></span>@monText</span></p>
+                    @if (monStatus.Settings.Enabled && monUnit is not null)
+                    {
+                        <p class="muted xs mt-xs m0">
+                            @(monUnit.Mode == "url" ? "URL " + monUnit.Url : monUnit.Mode == "containers" ? "Container-Zustand" : "nicht überwacht")@(monUnit.AutoRestart && monUnit.Mode != "off" ? " · Neustart automatisch" : "")
+                            @if (monUnit.Detail is not null) { <br /><span class="wrap-any">@monUnit.Detail</span> }
+                            @if (monUnit.Restarts > 0) { <br /><span>@monUnit.Restarts automatische Neustarts, zuletzt @Display.Ago(monUnit.LastRestartAt)</span> }
+                        </p>
+                    }
+                </section>
+            }
             <section class="card pad">
                 <h2 class="mb">Details</h2>
                 <dl class="facts">

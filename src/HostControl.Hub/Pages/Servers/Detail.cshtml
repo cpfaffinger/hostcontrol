@@ -1,5 +1,6 @@
 @page "/Servers/{id:guid}"
 @model HostControl.Hub.Pages.Servers.DetailModel
+@inject HostControl.Hub.Services.MonitorCache Monitors
 @{
     var s = Model.Server!;
     ViewData["Title"] = s.Name;
@@ -166,6 +167,16 @@ else
         @if (isAdmin)
         {
             <aside class="side">
+                @{
+                    var mon = Monitors.Get(s.Id);
+                }
+                <section class="card pad">
+                    <div class="card-title-row"><h2 class="m0">Überwachung</h2>
+                        @if (mon?.Status is { } ms) { <span class="badge @(!ms.Settings.Enabled ? "neutral" : mon.Problems > 0 ? "bad" : "ok")"><span class="dot"></span>@(!ms.Settings.Enabled ? "aus" : mon.Problems > 0 ? $"{mon.Problems} gestört" : "an")</span> }
+                    </div>
+                    <p class="muted small desc mt-s">Der Agent prüft seine Units selbst, startet gestörte neu und mailt. Löst pulseservice ab@(mon?.Status?.Pulseservice is { CronActive: true } ? " – hier läuft pulseservice noch" : "").</p>
+                    <a class="btn sm" href="/Servers/@s.Id/Monitor">Überwachung öffnen</a>
+                </section>
                 <section class="card pad">
                     <h2>Agent-Update</h2>
                     <p class="muted small desc">

@@ -1,5 +1,7 @@
 @model (Server Server, UnitSummary Unit)
+@inject HostControl.Hub.Services.MonitorCache Monitors
 @{
+    var monState = Monitors.Get(Model.Server.Id) is { Enabled: true } snap ? snap.Unit(Model.Unit.Kind, Model.Unit.Name) : null;
     var s = Model.Server;
     var u = Model.Unit;
     var tone = Display.Tone(u);
@@ -14,7 +16,7 @@
         <span class="unit-host">@(u.Hostname ?? (u.Kind == UnitKinds.Compose ? "Compose-Projekt" : "–"))@if (u.LastBackupAt is not null) { <span class="only-phone"> · Backup @Display.Ago(u.LastBackupAt)</span> }</span>
     </span>
     <span class="unit-kind">@(u.Kind == UnitKinds.Dockerweb ? "Stage" : "Compose")@if (u.Profile is not null) { <span class="badge @(u.Profile == "prd" ? "prd" : "neutral")">@u.Profile</span> }</span>
-    <span class="unit-state"><span class="badge @tone"><span class="dot"></span><span class="state-long">@Display.StateLabel(u)</span></span></span>
+    <span class="unit-state"><span class="badge @tone"><span class="dot"></span><span class="state-long">@Display.StateLabel(u)</span></span>@if (Display.IsMonitorProblem(monState?.Status)) { var (mt, mx) = Display.Monitor(monState!.Status); <span class="badge @mt mon-badge" title="Überwachung: @monState.Detail">@mx</span> }</span>
     <span class="unit-backup">@Display.Ago(u.LastBackupAt)</span>
     <span class="unit-chev" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 6l6 6-6 6" /></svg></span>
 </a>

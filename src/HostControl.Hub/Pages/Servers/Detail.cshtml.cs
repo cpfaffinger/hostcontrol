@@ -164,6 +164,7 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         db.Servers.Remove(Server);
         await db.SaveChangesAsync();
         units.Forget(Server.Id);
+        HttpContext.RequestServices.GetRequiredService<MonitorCache>().Forget(Server.Id);
         await audit.WriteAsync("server-delete", true, server: Server.Name);
         TempData["Flash"] = $"Server {Server.Name} entfernt.";
         return RedirectToPage("/Servers/Index");

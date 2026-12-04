@@ -71,5 +71,32 @@ public static class Display
         _ => "neutral",
     };
 
+    /// <summary>Badge tone and German text of a monitor status of a unit.</summary>
+    public static (string Tone, string Text) Monitor(string? status) => status switch
+    {
+        "ok" => ("ok", "gesund"),
+        "failing" => ("bad", "gestört"),
+        "restarted" => ("warn", "neu gestartet, noch gestört"),
+        "suspended" => ("bad", "Neustarts ausgesetzt"),
+        "stopped" => ("neutral", "gestoppt – nicht geprüft"),
+        "busy" => ("neutral", "Auftrag läuft"),
+        "off" => ("neutral", "nicht überwacht"),
+        "pending" or null => ("neutral", "noch nicht geprüft"),
+        _ => ("neutral", status),
+    };
+
+    public static bool IsMonitorProblem(string? status) => status is "failing" or "restarted" or "suspended";
+
+    public static (string Tone, string Text) MonitorEvent(string type) => type switch
+    {
+        "down" => ("bad", "gestört"),
+        "restarted" => ("warn", "neu gestartet"),
+        "restart-failed" => ("bad", "Neustart fehlgeschlagen"),
+        "recovered" => ("ok", "läuft wieder"),
+        "suspended" => ("bad", "Neustarts ausgesetzt"),
+        "mail-failed" => ("warn", "Mail fehlgeschlagen"),
+        _ => ("neutral", type),
+    };
+
     public static string Initials(string? name) => string.IsNullOrEmpty(name) ? "?" : name.Length >= 2 ? name[..2] : name;
 }

@@ -50,6 +50,12 @@ public sealed class JobManager(ILogger<JobManager> log)
         return _jobs.TryGetValue(id, out var job) ? job.ToInfo() : null;
     }
 
+    /// <summary>True while the agent takes no jobs (it is about to restart for an update).</summary>
+    public bool IsClosed
+    {
+        get { lock (_jobs) return _closed; }
+    }
+
     /// <summary>True while a job for this unit is running.</summary>
     public bool IsBusy(UnitDef unit) =>
         _jobs.Values.Any(j => j.State == JobStates.Running && j.Kind == unit.Kind && j.Name == unit.Name);
