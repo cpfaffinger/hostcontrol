@@ -54,6 +54,15 @@ public static class ApiOpenApi
                   (scope.Unrestricted ? " Not available to tokens limited to servers." : "");
             op.Description = string.IsNullOrEmpty(op.Description) ? needs : op.Description + "\n\n" + needs;
 
+            // Machine-readable as well: clients can pick operations by the scopes they hold.
+            if (scope is not null)
+            {
+                op.Extensions ??= new Dictionary<string, IOpenApiExtension>();
+                op.Extensions["x-required-scope"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(scope.Scope));
+                op.Extensions["x-minimum-role"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(ApiScopes.Find(scope.Scope)!.Role));
+                op.Extensions["x-all-servers-only"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(scope.Unrestricted));
+            }
+
             op.Security ??= [];
             op.Security.Add(new OpenApiSecurityRequirement
             {

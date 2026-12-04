@@ -8,6 +8,8 @@
     <meta name="theme-color" content="#161A21" media="(prefers-color-scheme: dark)" />
     <title>@(ViewData["Title"] is string t ? t + " · " : "")HostControl</title>
     <link rel="icon" href="~/favicon.svg" type="image/svg+xml" />
+    <link rel="service-desc" type="application/json" href="/api/v1/openapi.json" />
+    <link rel="service-doc" type="text/markdown" href="/api/v1/guide.md" />
     <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
 </head>
 <body>

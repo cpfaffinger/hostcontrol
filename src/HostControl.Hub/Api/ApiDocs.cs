@@ -18,6 +18,14 @@ public static class ApiDocs
     public static string Guide(string publicBase) =>
         Template.Value.Replace("{{BASE}}", publicBase, StringComparison.Ordinal).Replace("{{SCOPES}}", ScopeTable(), StringComparison.Ordinal);
 
+    public sealed record ApiIndex(string Name, string Description, string Guide, string OpenApi, string Authentication);
+
+    /// <summary>Answer of GET /api and /api/v1: where the documentation is.</summary>
+    public static ApiIndex Index(string publicBase) => new("HostControl API",
+        "Central management of Docker workloads (dockerweb stages, docker compose projects) on many servers.",
+        publicBase + "/api/v1/guide.md", publicBase + "/api/v1/openapi.json",
+        $"Authorization: Bearer <personal access token>; tokens are created by a person in the web UI at {publicBase}/Tokens");
+
     public static string LlmsTxt(string publicBase) => $"""
         # HostControl
 

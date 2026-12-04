@@ -87,7 +87,7 @@ public sealed record UnitSummary(
 
 [Description("A filled backup slot of a dockerweb stage.")]
 public sealed record BackupInfo(
-    [property: Description("Slot 0-9.")] int Slot,
+    [property: Description("Slot 0-9.")] [property: System.ComponentModel.DataAnnotations.Range(0, 9)] int Slot,
     DateTimeOffset? CreatedAt,
     long DatabaseBytes,
     bool HasDatabase,
@@ -112,16 +112,16 @@ public sealed record JobInfo(
     [property: Description("Job id; poll it with getJob.")] string Id,
     [property: Description("Unit kind, or 'agent' for an agent update.")] string Kind,
     [property: Description("Unit name.")] string Name,
-    [property: Description("start, stop, restart, backup-save, backup-restore or agent-update.")] string Action,
+    [property: Description("start, stop, restart, \"backup-save N\" or \"backup-restore N\" (N = slot 0-9, separated by a space), or agent-update.")] string Action,
     [property: Description("running, succeeded or failed.")] string State,
     DateTimeOffset StartedAt,
     DateTimeOffset? FinishedAt,
     [property: Description("Exit code once finished (0 = success).")] int? ExitCode,
     [property: Description("Command output so far (the end of it for long output).")] string Output);
 
-[Description("Optional body of an action.")]
+[Description("Optional body of an action. The request may also have no body (and no Content-Type) at all.")]
 public sealed record ActionRequest(
-    [property: Description("The unit name, to confirm a destructive action on a production unit (stop, restart) or any restore.")] string? Confirm);
+    [property: Description("The unit name, to confirm a destructive action on a production unit (stop, restart) or any restore. Leave it out otherwise.")] string? Confirm = null);
 
 /// <summary>
 /// Order to replace the agent program with the one the hub ships. The hash is part of the signed request, so
