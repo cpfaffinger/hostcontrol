@@ -117,6 +117,29 @@ With this the hub decides which program runs as root on the hosts, so the hub's 
 `"selfUpdate": false` in `/etc/hostcontrol-agent/agent.json` (restart the agent); it is then updated with the install
 command only and shows up as "Update verschoben" in the hub.
 
+## API
+
+Everything the web UI reads and does is also available as a REST API under `/api/v1`, for scripts and AI agents.
+
+- **Tokens**: each user creates personal access tokens under *API* (`/Tokens`) in the web UI, never through the API
+  itself. A token (`hct_…`) is shown once and stored only as a hash; it can expire (30/90/365 days or never) and be
+  revoked at any time, by its owner or an admin.
+- **Permissions**: a token has scopes (`servers:read`, `units:read`, `logs:read`, `audit:read`, `units:control`,
+  `backups:write`, `backups:restore`, `servers:write`, `users:read`, `users:write`), chosen as *read*, *read/write* or
+  one by one, and can be limited to certain servers. At every request the scopes are cut down to what the owner's
+  current role allows, so demoting a user also demotes their tokens.
+- **Documentation**: `/api/v1/openapi.json` (OpenAPI 3.1, every operation with its required scope),
+  `/api/v1/guide.md` (concepts, workflows, confirmation rules, errors) and `/llms.txt`. An agent needs only the
+  hub's URL and a token.
+- **Safety**: the API accepts only tokens, never the session cookie. The agent's production rules apply unchanged
+  (confirmation for stop/restart/restore, no backup deletion). Every change appears in the audit log as
+  `user [token name]`. Rate limit: 600 requests per minute per client address.
+
+```bash
+curl -H "Authorization: Bearer $HC_TOKEN" https://hostcontrol.example.com/api/v1/me
+curl -H "Authorization: Bearer $HC_TOKEN" https://hostcontrol.example.com/api/v1/units
+```
+
 ## Development
 
 Requires the .NET 10 SDK (LTS).

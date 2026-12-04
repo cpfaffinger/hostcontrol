@@ -409,3 +409,14 @@ pre.log { margin: 0; background: var(--code-bg); color: #C9D1DD; font-size: 12.5
     .auth { margin: 24px auto; }
     .table th, .table td { padding: 10px 14px; }
 }
+
+/* ---------- API tokens ---------- */
+.choice { border: 0; padding: 0; margin-left: 0; margin-right: 0; min-width: 0; }
+.choice legend { font-weight: 600; font-size: 13px; padding: 0; margin-bottom: 8px; }
+.check { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; font-weight: 400; cursor: pointer; }
+.check input { margin-top: 3px; flex: none; }
+.checks { display: grid; gap: 0 16px; }
+.checks.indent { padding-left: 26px; border-left: 2px solid var(--divider); margin: 4px 0 0 7px; }
+.checks.cols { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+.row-meta .mono + .mono { margin-left: 8px; }
+.struck { text-decoration: line-through; opacity: .6; }

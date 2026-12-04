@@ -1,0 +1,553 @@
+using System.ComponentModel;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
+using HostControl.Hub.Data;
+using HostControl.Hub.Services;
+using HostControl.Protocol;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+
+namespace HostControl.Hub.Api;
+
+/// <summary>Marks an API endpoint with the scope it needs; read by the scope filter and the OpenAPI document.</summary>
+/// <param name="Unrestricted">The call is not about one server, so a token limited to servers cannot make it.</param>
+public sealed record RequiredScope(string Scope, bool Unrestricted = false);
+
+/// <summary>
+/// REST API for scripts and AI agents: everything the web UI can read and do, authorized by personal access
+/// tokens (see ApiTokenAuthenticationHandler, ApiScopes). Described by /api/v1/openapi.json and /api/v1/guide.md.
+/// </summary>
+public static class HubApi
+{
+    public const string Policy = "api";
+    public const string RateLimit = "api";
+    public const string Prefix = "/api/v1";
+
+    private const string TagMeta = "Token";
+    private const string TagServers = "Servers";
+    private const string TagUnits = "Units";
+    private const string TagBackups = "Backups";
+    private const string TagJobs = "Jobs";
+    private const string TagAudit = "Audit";
+    private const string TagUsers = "Users";
+
+    /// <summary>How long the list over all servers waits for the agents (like the overview page).</summary>
+    private static readonly TimeSpan AgentWait = TimeSpan.FromSeconds(8);
+
+    internal static IResult Error(int status, string message) => Results.Json(new ErrorResult(message), statusCode: status);
+
+    private static ApiCaller Caller(HttpContext ctx) =>
+        ApiTokenAuthenticationHandler.CallerOf(ctx) ?? throw new InvalidOperationException("API call without token");
+
+    private static RouteHandlerBuilder Scope(this RouteHandlerBuilder b, string scope, bool unrestricted = false) =>
+        b.WithMetadata(new RequiredScope(scope, unrestricted)).AddEndpointFilter(async (ctx, next) =>
+        {
+            var caller = Caller(ctx.HttpContext);
+            if (!caller.Scopes.Contains(scope))
+                return caller.GrantedScopes.Contains(scope)
+                    ? Error(403, $"the token has scope {scope}, but its owner's role ({caller.Role}) no longer allows it")
+                    : Error(403, $"the token lacks scope {scope}");
+            if (unrestricted && caller.ServerIds.Count > 0)
+                return Error(403, "the token is limited to certain servers; this call needs a token for all servers");
+            return await next(ctx);
+        });
+
+    private static RouteHandlerBuilder Errors(this RouteHandlerBuilder b, params int[] statuses)
+    {
+        foreach (var status in statuses) b.Produces<ErrorResult>(status);
+        return b;
+    }
+
+    private static RouteHandlerBuilder Doc(this RouteHandlerBuilder b, string operationId, string tag, string summary, string description) =>
+        b.WithName(operationId).WithTags(tag).WithSummary(summary).WithDescription(description);
+
+    /// <summary>Server by name or id; null when unknown or outside the token's servers (both answer 404).</summary>
+    private static async Task<Server?> FindServerAsync(HubDbContext db, HttpContext ctx, string key)
+    {
+        var caller = Caller(ctx);
+        var server = Guid.TryParse(key, out var id)
+            ? await db.Servers.FirstOrDefaultAsync(s => s.Id == id, ctx.RequestAborted)
+            : await db.Servers.FirstOrDefaultAsync(s => s.Name == key.ToLowerInvariant(), ctx.RequestAborted);
+        return server is not null && (caller.ServerIds.Count == 0 || caller.ServerIds.Contains(server.Id)) ? server : null;
+    }
+
+    private static IResult ServerNotFound(string key) => Error(404, $"server '{key}' not found");
+
+    private static IResult NotEnrolled(Server s) => Error(409, $"server {s.Name} is not enrolled yet (run its install command)");
+
+    /// <summary>Errors the agent decided on keep their status; transport and signature problems become 502.</summary>
+    private static IResult AgentError<T>(AgentResult<T> r) => r.Status is 400 or 403 or 404 or 409 or 428
+        ? Error(r.Status, r.Error ?? $"agent answered {r.Status}")
+        : Error(502, "agent: " + (r.Error ?? $"HTTP {r.Status}"));
+
+    private static bool ValidUnit(string kind, string name) => UnitKinds.IsValid(kind) && name.Length is > 0 and <= 128;
+
+    private static string UnitPath(string kind, string name) => $"v1/units/{Uri.EscapeDataString(kind)}/{Uri.EscapeDataString(name)}";
+
+    private static ApiBuild? Build(AgentBuildStatus? s) => s is null ? null : new ApiBuild(s.State, s.Text, s.Revision, s.At);
+
+    private static ApiServer ToApi(Server s, AgentUpdater updater) => new(s.Id, s.Name, s.AgentUrl, s.IsEnrolled, s.Hostname, s.Os, s.Arch,
+        s.AgentVersion, s.CreatedAt, s.EnrolledAt, s.LastSeenAt, s.LastError, Build(updater.StatusOf(s.Id)));
+
+    /// <summary>Services of the API: token authentication, its policy and rate limit, JSON options and the OpenAPI document.</summary>
+    public static IServiceCollection AddHubApi(this IServiceCollection services, HubOptions hub)
+    {
+        services.AddScoped<UserAdminService>();
+        services.AddScoped<ApiTokenService>();
+        services.AddAuthentication()
+            .AddScheme<AuthenticationSchemeOptions, ApiTokenAuthenticationHandler>(ApiTokenAuthenticationHandler.SchemeName, null);
+        // The API accepts tokens only, never the UI session cookie.
+        services.AddAuthorization(o => o.AddPolicy(Policy, p => p.AddAuthenticationSchemes(ApiTokenAuthenticationHandler.SchemeName).RequireAuthenticatedUser()));
+        services.AddRateLimiter(o =>
+        {
+            o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            // Per client address, not per token: the limiter runs before the token is checked, and random tokens
+            // must not open a partition each.
+            o.AddPolicy(RateLimit, ctx => RateLimitPartition.GetFixedWindowLimiter(
+                ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                _ => new FixedWindowRateLimiterOptions { PermitLimit = 600, Window = TimeSpan.FromMinutes(1) }));
+            o.OnRejected = async (ctx, ct) =>
+            {
+                if (ctx.HttpContext.Request.Path.StartsWithSegments(Prefix))
+                    await ctx.HttpContext.Response.WriteAsJsonAsync(new ErrorResult("rate limit exceeded, retry in a minute"), ProtocolJson.Default.ErrorResult, cancellationToken: ct);
+            };
+        });
+        services.ConfigureHttpJsonOptions(o => o.SerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase)));
+        services.AddOpenApi(ApiOpenApi.DocumentName, o => ApiOpenApi.Configure(o, hub));
+        return services;
+    }
+
+    /// <summary>Maps the API, its guide and the OpenAPI document.</summary>
+    public static void Map(WebApplication app)
+    {
+        app.MapOpenApi(Prefix + "/openapi.json").AllowAnonymous();
+        app.MapGet(Prefix + "/guide.md", (IOptions<HubOptions> o) => Results.Text(ApiDocs.Guide(o.Value.PublicBase), "text/markdown; charset=utf-8"))
+            .AllowAnonymous().ExcludeFromDescription();
+        app.MapGet("/llms.txt", (IOptions<HubOptions> o) => Results.Text(ApiDocs.LlmsTxt(o.Value.PublicBase), "text/plain; charset=utf-8"))
+            .AllowAnonymous().ExcludeFromDescription();
+
+        var api = app.MapGroup(Prefix).RequireAuthorization(Policy).RequireRateLimiting(RateLimit);
+        MapMeta(api);
+        MapServers(api);
+        MapUnits(api);
+        MapBackupsAndJobs(api);
+        MapAudit(api);
+        MapUsers(api);
+    }
+
+    private static void MapMeta(RouteGroupBuilder api)
+    {
+        api.MapGet("/me", async (HttpContext ctx, HubDbContext db) =>
+            {
+                var c = Caller(ctx);
+                List<string>? servers = null;
+                if (c.ServerIds.Count > 0)
+                {
+                    var ids = c.ServerIds.ToList();
+                    servers = await db.Servers.Where(s => ids.Contains(s.Id)).OrderBy(s => s.Name).Select(s => s.Name).ToListAsync();
+                }
+                return Results.Ok(new ApiMe(c.UserName, c.Role, c.TokenName, c.Prefix, c.Scopes, c.GrantedScopes, servers, c.ExpiresAt));
+            })
+            .Doc("getMe", TagMeta, "Who am I", "Returns the token's owner, role, usable scopes and server limit. Needs no scope; call it first to learn what the token may do.")
+            .Produces<ApiMe>();
+    }
+
+    private static void MapServers(RouteGroupBuilder api)
+    {
+        api.MapGet("/servers", async (HttpContext ctx, HubDbContext db, AgentUpdater updater) =>
+            {
+                var c = Caller(ctx);
+                var ids = c.ServerIds.ToList();
+                var list = await db.Servers.AsNoTracking().Where(s => ids.Count == 0 || ids.Contains(s.Id)).OrderBy(s => s.Name).ToListAsync();
+                return Results.Ok(list.Select(s => ToApi(s, updater)).ToList());
+            })
+            .Scope(ApiScopes.ServersRead)
+            .Doc("listServers", TagServers, "List servers", "All servers the token may see, with enrollment state, last contact and agent build. Does not contact the agents.")
+            .Produces<List<ApiServer>>();
+
+        api.MapPost("/servers", async (ApiAddServerRequest body, HttpContext ctx, ServerService servers, DnsService dns, AuditService audit, AgentUpdater updater) =>
+            {
+                var (server, refusal) = await servers.AddAsync(body.Name, body.AgentUrl);
+                if (server is null)
+                    return refusal switch
+                    {
+                        ServerService.AddRefusal.InvalidName => Error(400, "name: lower-case letters, digits and '-', at most 63 characters"),
+                        ServerService.AddRefusal.InvalidUrl => Error(400, "agentUrl must be an http(s) URL without path"),
+                        _ => Error(409, $"server {ServerService.NormalizeName(body.Name)} already exists"),
+                    };
+                await audit.WriteAsync("server-add", true, server: server.Name, detail: server.AgentUrl);
+                string? dnsResult = null;
+                if (dns.TargetFor(server.Name) is { } target)
+                {
+                    var host = DnsService.HostOf(server.AgentUrl);
+                    var error = await dns.CreateCnameAsync(host, target, ctx.RequestAborted);
+                    await audit.WriteAsync("dns-create", error is null, server: server.Name, detail: error ?? $"{host} → {target}");
+                    dnsResult = error ?? $"created {host} → {target}";
+                }
+                var (token, expires) = await servers.NewEnrollmentTokenAsync(server);
+                await audit.WriteAsync("server-token", true, server: server.Name);
+                return Results.Created($"{Prefix}/servers/{server.Name}", new ApiServerCreated(ToApi(server, updater), servers.InstallCommand(token), expires, dnsResult));
+            })
+            .Scope(ApiScopes.ServersWrite, unrestricted: true)
+            .Doc("addServer", TagServers, "Add a server",
+                "Registers a server and returns the install command that installs and enrolls its agent (run it as root on the host within the validity). " +
+                "With DNS automation configured, the agent's CNAME record is created too. The server is not enrolled until the command ran.")
+            .Produces<ApiServerCreated>(201).Errors(400, 409);
+
+        api.MapGet("/servers/{server}", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, AgentUpdater updater) =>
+                await FindServerAsync(db, ctx, server) is { } s ? Results.Ok(ToApi(s, updater)) : ServerNotFound(server))
+            .Scope(ApiScopes.ServersRead)
+            .Doc("getServer", TagServers, "Get a server", "Stored data of one server. Does not contact the agent; see getAgentStatus for a live check.")
+            .Produces<ApiServer>().Errors(404);
+
+        api.MapDelete("/servers/{server}", async ([Description("Server name or id.")] string server,
+                [Description("Must be the server's name, as confirmation.")] string? confirm, HttpContext ctx, HubDbContext db, AuditService audit) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (confirm?.Trim() != s.Name) return Error(428, $"removing a server needs ?confirm={s.Name}");
+                db.Servers.Remove(s);
+                await db.SaveChangesAsync();
+                await audit.WriteAsync("server-delete", true, server: s.Name);
+                return Results.Ok(new ApiMessage($"server {s.Name} removed from the hub (the agent on the host keeps running until uninstalled)"));
+            })
+            .Scope(ApiScopes.ServersWrite)
+            .Doc("deleteServer", TagServers, "Remove a server",
+                "Removes the server from the hub. The agent on the host is not uninstalled and no longer accepted. Needs ?confirm=<server name>.")
+            .Produces<ApiMessage>().Errors(404, 428);
+
+        api.MapGet("/servers/{server}/agent", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, AgentClient agents, AgentUpdater updater) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var r = await agents.GetAsync(s, "v1/info", ProtocolJson.Default.AgentInfo, ctx.RequestAborted);
+                if (!r.Ok || r.Value is not { } info)
+                {
+                    s.LastError = r.Error;
+                    await db.SaveChangesAsync();
+                    return AgentError(r);
+                }
+                s.LastSeenAt = DateTimeOffset.UtcNow;
+                s.LastError = null;
+                s.AgentVersion = info.Version;
+                s.Arch = info.Arch;
+                s.Hostname = info.Hostname;
+                await db.SaveChangesAsync();
+                var build = updater.Observe(s, info);
+                return Results.Ok(new ApiAgentStatus(info, Build(build)!, Math.Round((info.Now - DateTimeOffset.UtcNow).TotalSeconds, 1)));
+            })
+            .Scope(ApiScopes.ServersRead)
+            .Doc("getAgentStatus", TagServers, "Check the agent live",
+                "Calls the agent: host name, versions, docker, disk space, clock skew and whether its build is current.")
+            .Produces<ApiAgentStatus>().Errors(404, 409, 502);
+
+        api.MapPost("/servers/{server}/agent/update", async ([Description("Server name or id.")] string server,
+                [Description("Seconds to wait for the update to finish (0-120, default 0).")] int? wait, HttpContext ctx, HubDbContext db, AgentUpdater updater) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var run = updater.StartUpdate(s.Id, $"{ctx.User.Identity?.Name} [{Caller(ctx).TokenName}]");
+                var seconds = Math.Clamp(wait ?? 0, 0, 120);
+                if (await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(seconds), ctx.RequestAborted)) == run)
+                    return Results.Ok(Build(await run));
+                return Results.Json(Build(updater.StatusOf(s.Id)), statusCode: 202);
+            })
+            .Scope(ApiScopes.ServersWrite)
+            .Doc("updateAgent", TagServers, "Update the agent",
+                "Brings the agent to the build this hub ships (no-op when current). Answers 200 with the final build state when it finished within " +
+                "'wait' seconds, else 202 while it goes on; then poll getServer and read build.state (updating → current or failed).")
+            .Produces<ApiBuild>().Produces<ApiBuild>(202).Errors(404, 409);
+
+        api.MapPost("/servers/{server}/install-command", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db,
+                ServerService servers, AuditService audit) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                var (token, expires) = await servers.NewEnrollmentTokenAsync(s);
+                await audit.WriteAsync("server-token", true, server: s.Name);
+                return Results.Ok(new ApiInstallCommand(servers.InstallCommand(token), expires));
+            })
+            .Scope(ApiScopes.ServersWrite)
+            .Doc("createInstallCommand", TagServers, "New install command",
+                "Creates a new single-use enrollment token and returns the install command (older unused ones stop working). " +
+                "Running it on an enrolled host replaces the agent key. To only update an enrolled agent, use updateAgent.")
+            .Produces<ApiInstallCommand>().Errors(404);
+
+        api.MapPost("/servers/{server}/dns", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, DnsService dns, AuditService audit) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (dns.TargetFor(s.Name) is not { } target) return Error(409, "DNS automation is not configured on this hub");
+                var host = DnsService.HostOf(s.AgentUrl);
+                var error = await dns.CreateCnameAsync(host, target, ctx.RequestAborted);
+                await audit.WriteAsync("dns-create", error is null, server: s.Name, detail: error ?? $"{host} → {target}");
+                return error is null ? Results.Ok(new ApiMessage($"created {host} → {target}")) : Error(502, "DNS: " + error);
+            })
+            .Scope(ApiScopes.ServersWrite)
+            .Doc("createDnsRecord", TagServers, "Create the agent DNS record", "Creates the proxied CNAME of the agent host name at Cloudflare.")
+            .Produces<ApiMessage>().Errors(404, 409, 502);
+    }
+
+    private static void MapUnits(RouteGroupBuilder api)
+    {
+        api.MapGet("/units", async (HttpContext ctx, HubDbContext db, AgentClient agents) =>
+            {
+                var c = Caller(ctx);
+                var ids = c.ServerIds.ToList();
+                var servers = await db.Servers.AsNoTracking().Where(s => ids.Count == 0 || ids.Contains(s.Id)).OrderBy(s => s.Name).ToListAsync();
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+                cts.CancelAfter(AgentWait);
+                var rows = await Task.WhenAll(servers.Select(async s =>
+                {
+                    if (!s.IsEnrolled) return new ApiServerUnits(s.Name, s.Id, null, "not enrolled yet");
+                    var r = await agents.GetAsync(s, "v1/units", ProtocolJson.Default.ListUnitSummary, cts.Token);
+                    return new ApiServerUnits(s.Name, s.Id, r.Value, r.Ok ? null : r.Error);
+                }));
+                return Results.Ok(rows);
+            })
+            .Scope(ApiScopes.UnitsRead)
+            .Doc("listAllUnits", TagUnits, "List units of all servers",
+                "Asks all agents at once (at most 8 s); a server whose agent did not answer has units = null and an error. Best first call to get an overview.")
+            .Produces<ApiServerUnits[]>();
+
+        api.MapGet("/servers/{server}/units", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, AgentClient agents) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var r = await agents.GetAsync(s, "v1/units", ProtocolJson.Default.ListUnitSummary, ctx.RequestAborted);
+                return r.Ok ? Results.Ok(r.Value) : AgentError(r);
+            })
+            .Scope(ApiScopes.UnitsRead)
+            .Doc("listUnits", TagUnits, "List units of a server", "Dockerweb stages and compose projects on the server with state, health and containers.")
+            .Produces<List<UnitSummary>>().Errors(404, 409, 502);
+
+        api.MapGet("/servers/{server}/units/{kind}/{name}", async ([Description("Server name or id.")] string server,
+                [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, HttpContext ctx, HubDbContext db, AgentClient agents) =>
+            {
+                if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var r = await agents.GetAsync(s, UnitPath(kind, name), ProtocolJson.Default.UnitDetail, ctx.RequestAborted);
+                return r.Ok ? Results.Ok(r.Value) : AgentError(r);
+            })
+            .Scope(ApiScopes.UnitsRead)
+            .Doc("getUnit", TagUnits, "Get a unit",
+                "State, containers, backups (slots 0-9), environment (secrets masked) and allowedActions: the actions the agent permits for this unit. " +
+                "Production units (profile prd) refuse backup deletion and need confirmation for stop, restart and restore.")
+            .Produces<UnitDetail>().Errors(404, 409, 502);
+
+        api.MapGet("/servers/{server}/units/{kind}/{name}/logs", async ([Description("Server name or id.")] string server,
+                [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name,
+                [Description("Number of last lines per container (10-5000, default 200).")] int? tail, HttpContext ctx, HubDbContext db, AgentClient agents) =>
+            {
+                if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var t = Math.Clamp(tail ?? 200, 10, 5000);
+                var r = await agents.GetAsync(s, $"{UnitPath(kind, name)}/logs?tail={t}", ProtocolJson.Default.LogResult, ctx.RequestAborted);
+                return r.Ok ? Results.Ok(r.Value) : AgentError(r);
+            })
+            .Scope(ApiScopes.LogsRead)
+            .Doc("getUnitLogs", TagUnits, "Read container logs", "The last lines of the unit's container logs (docker compose logs), as one text.")
+            .Produces<LogResult>().Errors(404, 409, 502);
+
+        foreach (var action in new[] { "start", "stop", "restart" })
+        {
+            api.MapPost($"/servers/{{server}}/units/{{kind}}/{{name}}/{action}", async ([Description("Server name or id.")] string server,
+                    [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [FromBody] ActionRequest? body,
+                    HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit) =>
+                {
+                    if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
+                    if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                    if (!s.IsEnrolled) return NotEnrolled(s);
+                    var r = await agents.SendAsync(s, HttpMethod.Post, $"{UnitPath(kind, name)}/{action}", new ActionRequest(body?.Confirm?.Trim()),
+                        ProtocolJson.Default.JobInfo, ctx.RequestAborted);
+                    return await JobStartedAsync(audit, s, kind, name, action, r);
+                })
+                .Scope(ApiScopes.UnitsControl)
+                .Doc(action + "Unit", TagUnits, $"{char.ToUpperInvariant(action[0])}{action[1..]} a unit",
+                    $"Starts a '{action}' job on the agent and answers 202 with it at once; follow it with getJob (use ?wait=). " +
+                    "On production units stop and restart need {\"confirm\": \"<unit name>\"} in the body, otherwise 428. " +
+                    "409: another job of the unit is still running.")
+                .Accepts<ActionRequest>(isOptional: true, "application/json")
+                .Produces<JobInfo>(202).Errors(403, 404, 409, 428, 502);
+        }
+    }
+
+    private static void MapBackupsAndJobs(RouteGroupBuilder api)
+    {
+        foreach (var (op, scope, doc) in new[]
+                 {
+                     ("save", ApiScopes.BackupsWrite, "Saves the unit's database and webroot into the slot (overwrites what is in it)."),
+                     ("restore", ApiScopes.BackupsRestore,
+                         "Restores the slot into the unit: overwrites its database and files. Always needs {\"confirm\": \"<unit name>\"} in the body, otherwise 428."),
+                 })
+        {
+            api.MapPost($"/servers/{{server}}/units/{{kind}}/{{name}}/backups/{{slot:int}}/{op}", async ([Description("Server name or id.")] string server,
+                    [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [Description("Backup slot 0-9.")] int slot,
+                    [FromBody] ActionRequest? body, HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit) =>
+                {
+                    if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
+                    if (slot is < 0 or > 9) return Error(400, "backup slot must be 0-9");
+                    if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                    if (!s.IsEnrolled) return NotEnrolled(s);
+                    var r = await agents.SendAsync(s, HttpMethod.Post, $"{UnitPath(kind, name)}/backups/{slot}/{op}", new ActionRequest(body?.Confirm?.Trim()),
+                        ProtocolJson.Default.JobInfo, ctx.RequestAborted);
+                    return await JobStartedAsync(audit, s, kind, name, $"backup-{op} {slot}", r);
+                })
+                .Scope(scope)
+                .Doc(op == "save" ? "saveBackup" : "restoreBackup", TagBackups, op == "save" ? "Save a backup" : "Restore a backup",
+                    doc + " Dockerweb stages only. Answers 202 with the job; follow it with getJob. 409: another job of the unit is still running.")
+                .Accepts<ActionRequest>(isOptional: true, "application/json")
+                .Produces<JobInfo>(202).Errors(400, 403, 404, 409, 428, 502);
+        }
+
+        api.MapDelete("/servers/{server}/units/{kind}/{name}/backups/{slot:int}", async ([Description("Server name or id.")] string server,
+                [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [Description("Backup slot 0-9.")] int slot,
+                HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit) =>
+            {
+                if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
+                if (slot is < 0 or > 9) return Error(400, "backup slot must be 0-9");
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var r = await agents.SendAsync(s, HttpMethod.Delete, $"{UnitPath(kind, name)}/backups/{slot}", null, ProtocolJson.Default.ErrorResult, ctx.RequestAborted);
+                await audit.WriteAsync($"backup-delete {slot}", r.Ok, server: s.Name, unit: $"{kind}/{name}", detail: r.Ok ? r.Value?.Error : r.Error);
+                return r.Ok ? Results.Ok(new ApiMessage(r.Value?.Error ?? "deleted")) : AgentError(r);
+            })
+            .Scope(ApiScopes.BackupsWrite)
+            .Doc("deleteBackup", TagBackups, "Delete a backup",
+                "Deletes the files of the slot. Refused (403) on production units and (409) while a job of the unit runs.")
+            .Produces<ApiMessage>().Errors(400, 403, 404, 409, 502);
+
+        api.MapGet("/servers/{server}/jobs/{jobId}", async ([Description("Server name or id.")] string server,
+                [Description("Job id from the 202 answer of an action.")] string jobId,
+                [Description("Seconds to wait while the job is running (0-60, default 0): answers as soon as it has finished.")] int? wait,
+                HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited) =>
+            {
+                if (jobId is not { Length: 32 } || !jobId.All(char.IsAsciiHexDigit)) return Error(400, "job id must be 32 hex characters");
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(wait ?? 0, 0, 60));
+                while (true)
+                {
+                    var r = await agents.GetAsync(s, $"v1/jobs/{jobId}", ProtocolJson.Default.JobInfo, ctx.RequestAborted);
+                    if (!r.Ok || r.Value is not { } job) return AgentError(r);
+                    if (job.State != JobStates.Running)
+                    {
+                        if (audited.TryMarkAudited(s.Id, jobId))
+                            await audit.WriteAsync($"{job.Action}-done", job.State == JobStates.Succeeded, server: s.Name, unit: $"{job.Kind}/{job.Name}",
+                                detail: $"exit {job.ExitCode}");
+                        return Results.Ok(job);
+                    }
+                    if (DateTimeOffset.UtcNow >= deadline) return Results.Ok(job);
+                    await Task.Delay(TimeSpan.FromSeconds(1), ctx.RequestAborted);
+                }
+            })
+            .Scope(ApiScopes.UnitsRead)
+            .Doc("getJob", TagJobs, "Get a job",
+                "State (running, succeeded, failed), exit code and output of a job. Finished jobs are kept for 24 h; a job is gone (404) after an agent restart.")
+            .Produces<JobInfo>().Errors(400, 404, 409, 502);
+    }
+
+    private static async Task<IResult> JobStartedAsync(AuditService audit, Server s, string kind, string name, string action, AgentResult<JobInfo> r)
+    {
+        await audit.WriteAsync(action, r.Ok, server: s.Name, unit: $"{kind}/{name}", detail: r.Ok ? $"job {r.Value!.Id}" : r.Error);
+        if (!r.Ok || r.Value is not { } job) return AgentError(r);
+        return Results.Json(job, statusCode: 202);
+    }
+
+    private static void MapAudit(RouteGroupBuilder api)
+    {
+        api.MapGet("/audit", async ([Description("Number of entries (1-500, default 100).")] int? limit,
+                [Description("Only entries with a smaller id (paging: the smallest id of the previous page).")] long? before,
+                [Description("Only this server (name).")] string? server, [Description("Only this unit, as kind/name.")] string? unit,
+                [Description("Only actions starting with this text, e.g. backup-restore.")] string? action,
+                HttpContext ctx, HubDbContext db) =>
+            {
+                var c = Caller(ctx);
+                var q = db.Audit.AsNoTracking();
+                if (c.ServerIds.Count > 0)
+                {
+                    var ids = c.ServerIds.ToList();
+                    var names = await db.Servers.Where(s => ids.Contains(s.Id)).Select(s => s.Name).ToListAsync();
+                    q = q.Where(e => e.Server != null && names.Contains(e.Server));
+                }
+                if (before is { } b) q = q.Where(e => e.Id < b);
+                if (!string.IsNullOrWhiteSpace(server)) q = q.Where(e => e.Server == server.Trim().ToLowerInvariant());
+                if (!string.IsNullOrWhiteSpace(unit)) q = q.Where(e => e.Unit == unit.Trim());
+                if (!string.IsNullOrWhiteSpace(action)) q = q.Where(e => e.Action.StartsWith(action.Trim()));
+                var list = await q.OrderByDescending(e => e.Id).Take(Math.Clamp(limit ?? 100, 1, 500))
+                    .Select(e => new ApiAuditEntry(e.Id, e.At, e.User, e.Action, e.Server, e.Unit, e.Detail, e.Success)).ToListAsync();
+                return Results.Ok(list);
+            })
+            .Scope(ApiScopes.AuditRead)
+            .Doc("listAudit", TagAudit, "Read the audit log",
+                "Newest first. Every change made through the UI or the API is logged; API calls appear with the user and \"[token name]\". " +
+                "A token limited to servers sees only entries of those servers.")
+            .Produces<List<ApiAuditEntry>>();
+    }
+
+    private static void MapUsers(RouteGroupBuilder api)
+    {
+        api.MapGet("/users", async (UserAdminService admin) =>
+                Results.Ok((await admin.ListAsync()).Select(u => new ApiUser(u.Id, u.Name, u.Role, u.Passkeys, u.CreatedAt, u.OpenCodeUntil)).ToList()))
+            .Scope(ApiScopes.UsersRead, unrestricted: true)
+            .Doc("listUsers", TagUsers, "List users", "All users with role, number of passkeys and open one-time code.")
+            .Produces<List<ApiUser>>();
+
+        api.MapPost("/users", async (ApiInviteRequest body, HttpContext ctx, InviteService invites, AuditService audit, IOptions<HubOptions> options) =>
+            {
+                if (body.Role is not null && !Roles.IsValid(body.Role)) return Error(400, "role must be admin, operator or viewer");
+                try
+                {
+                    var created = await invites.CreateAsync(body.Name ?? "", ctx.User.Identity?.Name, body.Role ?? Roles.Viewer);
+                    await audit.WriteAsync("user-invite", true, detail: $"{created.User.UserName} ({body.Role ?? "viewer"})");
+                    return Results.Created($"{Prefix}/users/{created.User.UserName}",
+                        new ApiInvite(created.User.UserName!, Secrets.FormatCode(created.Code), created.ExpiresAt, options.Value.PublicBase + "/Enroll"));
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                {
+                    return Error(400, ex.Message);
+                }
+            })
+            .Scope(ApiScopes.UsersWrite, unrestricted: true)
+            .Doc("inviteUser", TagUsers, "Invite a user",
+                "Creates the user if needed and returns a one-time code (valid 24 h) with which they register a passkey at enrollUrl. " +
+                "For an existing user this replaces their open code (lost device).")
+            .Produces<ApiInvite>(201).Errors(400);
+
+        api.MapPut("/users/{user}/role", async ([Description("User name or id.")] string user, ApiRoleRequest body, HttpContext ctx,
+                UserAdminService admin, UserManager<HubUser> users, AuditService audit) =>
+            {
+                if (await admin.FindAsync(user) is not { } u) return Error(404, $"user '{user}' not found");
+                switch (await admin.SetRoleAsync(users.GetUserId(ctx.User)!, u, body.Role))
+                {
+                    case UserAdminService.Refusal.InvalidRole: return Error(400, "role must be admin, operator or viewer");
+                    case UserAdminService.Refusal.Self: return Error(403, "the token's owner cannot change their own role");
+                    case UserAdminService.Refusal.LastAdmin: return Error(409, "there must be at least one admin");
+                }
+                await audit.WriteAsync("user-role", true, detail: $"{u.UserName} → {body.Role}");
+                return Results.Ok(new ApiMessage($"{u.UserName} is now {body.Role}; their web sessions end, their tokens follow the new role at once"));
+            })
+            .Scope(ApiScopes.UsersWrite, unrestricted: true)
+            .Doc("setUserRole", TagUsers, "Change a user's role", "Sets admin, operator or viewer. Not for the token's own owner; the last admin stays admin.")
+            .Produces<ApiMessage>().Errors(400, 403, 404, 409);
+
+        api.MapDelete("/users/{user}", async ([Description("User name or id.")] string user, HttpContext ctx, UserAdminService admin,
+                UserManager<HubUser> users, AuditService audit) =>
+            {
+                if (await admin.FindAsync(user) is not { } u) return Error(404, $"user '{user}' not found");
+                switch (await admin.DeleteAsync(users.GetUserId(ctx.User)!, u))
+                {
+                    case UserAdminService.Refusal.Self: return Error(403, "the token's owner cannot delete themselves");
+                    case UserAdminService.Refusal.LastAdmin: return Error(409, "the last admin cannot be deleted");
+                }
+                await audit.WriteAsync("user-delete", true, detail: u.UserName);
+                return Results.Ok(new ApiMessage($"user {u.UserName} deleted with their passkeys and API tokens"));
+            })
+            .Scope(ApiScopes.UsersWrite, unrestricted: true)
+            .Doc("deleteUser", TagUsers, "Delete a user", "Deletes the user with passkeys, codes and API tokens. Not the token's own owner, not the last admin.")
+            .Produces<ApiMessage>().Errors(403, 404, 409);
+    }
+}

@@ -52,6 +52,32 @@ public sealed class EnrollmentToken
     public DateTimeOffset? UsedAt { get; set; }
 }
 
+/// <summary>
+/// Personal access token for the REST API (/api/v1). Only the SHA-256 is stored. It acts for its owner, with at
+/// most the chosen scopes and never more than the owner's current role; deleting the user deletes the tokens.
+/// </summary>
+public sealed class ApiToken
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string UserId { get; set; } = "";
+    public HubUser? User { get; set; }
+    public string Name { get; set; } = "";
+    public string TokenHash { get; set; } = "";
+    /// <summary>Start of the token (e.g. "hct_AbC123xY"), shown to tell tokens apart; not enough to use it.</summary>
+    public string Prefix { get; set; } = "";
+    /// <summary>Space-separated scopes, see ApiScopes.</summary>
+    public string Scopes { get; set; } = "";
+    /// <summary>Servers the token is limited to; empty: all servers.</summary>
+    public List<Guid> ServerIds { get; set; } = [];
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? ExpiresAt { get; set; }
+    public DateTimeOffset? LastUsedAt { get; set; }
+    public string? LastUsedIp { get; set; }
+    public DateTimeOffset? RevokedAt { get; set; }
+
+    public bool IsActive(DateTimeOffset now) => RevokedAt is null && (ExpiresAt is null || ExpiresAt > now);
+}
+
 public sealed class AuditEntry
 {
     public long Id { get; set; }

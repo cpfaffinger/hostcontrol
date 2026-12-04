@@ -1,0 +1,333 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text.Json;
+using HostControl.Agent;
+using HostControl.Hub.Api;
+using HostControl.Hub.Data;
+using HostControl.Hub.Services;
+using HostControl.Protocol;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace HostControl.Tests;
+
+/// <summary>The REST API with token authentication, against a real agent (fake docker/systemctl) and an in-memory database.</summary>
+public sealed class HubApiTests : IAsyncLifetime
+{
+    private readonly string _root = Directory.CreateTempSubdirectory("hc-api").FullName;
+    private readonly ECDsa _hubKey = Signing.CreateKey();
+    private readonly ECDsa _agentKey = Signing.CreateKey();
+    private readonly AgentRoundTripTests.FakeRunner _runner = new();
+    private readonly Guid _web1 = Guid.NewGuid();
+    private readonly Guid _web2 = Guid.NewGuid();
+    private WebApplication? _agent;
+    private WebApplication? _hub;
+    private string _base = "";
+
+    public async Task InitializeAsync()
+    {
+        var stages = Directory.CreateDirectory(Path.Combine(_root, "stages")).FullName;
+        var compose = Directory.CreateDirectory(Path.Combine(_root, "compose")).FullName;
+        var stage = Directory.CreateDirectory(Path.Combine(stages, "stage01")).FullName;
+        File.WriteAllText(Path.Combine(stage, "docker-compose.yml"), "services: {}");
+        File.WriteAllText(Path.Combine(stage, ".env"), "STAGENAME=stage01\nSTAGE=DEV\nDB_PASSWORD=x\n");
+        var prd = Directory.CreateDirectory(Path.Combine(stages, "shop")).FullName;
+        File.WriteAllText(Path.Combine(prd, "docker-compose.yml"), "services: {}");
+        File.WriteAllText(Path.Combine(prd, ".env"), "STAGENAME=shop\nDOCKERWEB_PROFILE=prd\n");
+        _runner.StageDir = stage;
+
+        var agentPort = AgentRoundTripTests.FreePort();
+        var config = new AgentConfig
+        {
+            ServerId = _web1.ToString(),
+            Name = "web1",
+            Listen = $"127.0.0.1:{agentPort}",
+            HubPublicKeysPem = [Signing.ExportPublicPem(_hubKey)],
+            StagesRoot = stages,
+            ComposeRoot = compose,
+        };
+        _agent = AgentHost.Build(new AgentState(config, _agentKey), _runner, []);
+        await _agent.StartAsync();
+
+        var hubPort = AgentRoundTripTests.FreePort();
+        _base = $"http://127.0.0.1:{hubPort}";
+        var options = new HubOptions { PublicUrl = _base };
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.WebHost.UseUrls(_base);
+        var s = builder.Services;
+        s.Configure<HubOptions>(o => o.PublicUrl = _base);
+        s.AddDbContext<HubDbContext>(o => o.UseInMemoryDatabase("api-" + _web1));
+        s.AddIdentityCore<HubUser>(o => o.Stores.SchemaVersion = IdentitySchemaVersions.Version3)
+            .AddRoles<IdentityRole>().AddEntityFrameworkStores<HubDbContext>();
+        s.AddHttpContextAccessor();
+        s.AddSingleton<IHttpClientFactory>(new AgentRoundTripTests.SimpleHttpFactory());
+        s.AddSingleton<IHubSigningKey>(new AgentRoundTripTests.FixedKey(_hubKey));
+        s.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider());
+        s.AddSingleton<HubKeyService>();
+        s.AddScoped<AgentClient>();
+        s.AddScoped<AuditService>();
+        s.AddScoped<InviteService>();
+        s.AddScoped<ServerService>();
+        s.AddScoped<DnsService>();
+        s.AddSingleton<JobAuditTracker>();
+        s.AddSingleton(new AgentBinaries(Path.Combine(_root, "shipped")));
+        s.AddSingleton<AgentUpdater>();
+        s.AddHubApi(options);
+        _hub = builder.Build();
+        _hub.UseRouting();
+        _hub.UseRateLimiter();
+        _hub.UseAuthentication();
+        _hub.UseAuthorization();
+        HubApi.Map(_hub);
+        await _hub.StartAsync();
+
+        await using var scope = _hub.Services.CreateAsyncScope();
+        var sp = scope.ServiceProvider;
+        var roles = sp.GetRequiredService<RoleManager<IdentityRole>>();
+        foreach (var role in Roles.All) await roles.CreateAsync(new IdentityRole(role));
+        var users = sp.GetRequiredService<UserManager<HubUser>>();
+        foreach (var (name, role) in new[] { ("alice", Roles.Admin), ("olga", Roles.Operator), ("vic", Roles.Viewer) })
+        {
+            var user = new HubUser { UserName = name };
+            await users.CreateAsync(user);
+            await users.AddToRoleAsync(user, role);
+        }
+        var db = sp.GetRequiredService<HubDbContext>();
+        db.Servers.Add(new Server { Id = _web1, Name = "web1", AgentUrl = $"http://127.0.0.1:{agentPort}", AgentPublicKeyPem = Signing.ExportPublicPem(_agentKey) });
+        db.Servers.Add(new Server { Id = _web2, Name = "web2", AgentUrl = "https://web2-agent.example.com" });
+        await db.SaveChangesAsync();
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (_hub is not null) await _hub.DisposeAsync();
+        if (_agent is not null) await _agent.DisposeAsync();
+        Directory.Delete(_root, recursive: true);
+    }
+
+    private async Task<string> TokenAsync(string user, IEnumerable<string> scopes, Guid[]? servers = null, TimeSpan? lifetime = null)
+    {
+        await using var scope = _hub!.Services.CreateAsyncScope();
+        var sp = scope.ServiceProvider;
+        var u = await sp.GetRequiredService<UserManager<HubUser>>().FindByNameAsync(user);
+        var role = await ApiTokenService.RoleOfAsync(sp.GetRequiredService<HubDbContext>(), u!.Id);
+        return (await sp.GetRequiredService<ApiTokenService>().CreateAsync(u, role, "test", scopes, servers ?? [], lifetime)).Secret;
+    }
+
+    private HttpClient Client(string? token = null)
+    {
+        var http = new HttpClient { BaseAddress = new Uri(_base + "/api/v1/") };
+        if (token is not null) http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return http;
+    }
+
+    private static async Task<string> ErrorOf(HttpResponseMessage r) => (await r.Content.ReadFromJsonAsync<ErrorResult>())!.Error;
+
+    [Fact]
+    public async Task Missing_unknown_and_cookie_less_calls_get_401_with_a_reason()
+    {
+        var none = await Client().GetAsync("me");
+        Assert.Equal(HttpStatusCode.Unauthorized, none.StatusCode);
+        Assert.Contains("missing Authorization", await ErrorOf(none));
+        Assert.Contains("Bearer", none.Headers.WwwAuthenticate.ToString());
+
+        var unknown = await Client(ApiTokenService.NewSecret()).GetAsync("servers");
+        Assert.Equal(HttpStatusCode.Unauthorized, unknown.StatusCode);
+        Assert.Equal("token unknown", await ErrorOf(unknown));
+    }
+
+    [Fact]
+    public async Task Me_shows_the_owner_and_usable_scopes()
+    {
+        var token = await TokenAsync("olga", ApiScopes.FullPreset(Roles.Operator));
+        var me = await Client(token).GetFromJsonAsync<JsonElement>("me");
+        Assert.Equal("olga", me.GetProperty("user").GetString());
+        Assert.Equal("operator", me.GetProperty("role").GetString());
+        var scopes = me.GetProperty("scopes").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert.Contains(ApiScopes.UnitsControl, scopes);
+        Assert.DoesNotContain(ApiScopes.ServersWrite, scopes);
+        Assert.Equal(JsonValueKind.Null, me.GetProperty("servers").ValueKind);
+    }
+
+    [Fact]
+    public async Task Scopes_beyond_the_role_cannot_be_granted()
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => TokenAsync("vic", [ApiScopes.UnitsControl]));
+        await Assert.ThrowsAsync<ArgumentException>(() => TokenAsync("olga", [ApiScopes.UsersRead]));
+        await Assert.ThrowsAsync<ArgumentException>(() => TokenAsync("alice", ["root:everything"]));
+        await Assert.ThrowsAsync<ArgumentException>(() => TokenAsync("alice", [ApiScopes.UsersRead], [_web1]));
+    }
+
+    [Fact]
+    public async Task Read_token_lists_units_but_cannot_restart()
+    {
+        var http = Client(await TokenAsync("alice", ApiScopes.ReadPreset(Roles.Admin)));
+        var all = await http.GetFromJsonAsync<JsonElement>("units");
+        var web1 = all.EnumerateArray().Single(r => r.GetProperty("server").GetString() == "web1");
+        Assert.Equal(JsonValueKind.Null, web1.GetProperty("error").ValueKind);
+        Assert.Contains(web1.GetProperty("units").EnumerateArray(), u => u.GetProperty("name").GetString() == "stage01");
+        var web2 = all.EnumerateArray().Single(r => r.GetProperty("server").GetString() == "web2");
+        Assert.Equal("not enrolled yet", web2.GetProperty("error").GetString());
+
+        var detail = await http.GetFromJsonAsync<UnitDetail>("servers/web1/units/dockerweb/stage01");
+        Assert.True(detail!.Env.Single(e => e.Key == "DB_PASSWORD").Masked);
+
+        var restart = await http.PostAsync("servers/web1/units/dockerweb/stage01/restart", null);
+        Assert.Equal(HttpStatusCode.Forbidden, restart.StatusCode);
+        Assert.Contains("lacks scope units:control", await ErrorOf(restart));
+        Assert.DoesNotContain(_runner.Calls, c => c.StartsWith("systemctl restart", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Restart_runs_as_job_and_lands_in_the_audit_log_with_the_token_name()
+    {
+        var http = Client(await TokenAsync("olga", [ApiScopes.UnitsRead, ApiScopes.UnitsControl, ApiScopes.AuditRead]));
+        var started = await http.PostAsync($"servers/{_web1}/units/dockerweb/stage01/restart", null);
+        Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
+        var job = (await started.Content.ReadFromJsonAsync<JobInfo>())!;
+
+        var done = await http.GetFromJsonAsync<JobInfo>($"servers/web1/jobs/{job.Id}?wait=10");
+        Assert.Equal(JobStates.Succeeded, done!.State);
+        Assert.Contains("systemctl restart dockerweb@stage01", done.Output);
+
+        var audit = await http.GetFromJsonAsync<List<ApiAuditEntry>>("audit?server=web1");
+        Assert.Contains(audit!, e => e.Action == "restart" && e.User == "olga [test]" && e.Unit == "dockerweb/stage01" && e.Success);
+        Assert.Contains(audit!, e => e.Action == "restart-done" && e.Success);
+    }
+
+    [Fact]
+    public async Task Production_stop_needs_the_unit_name_as_confirmation()
+    {
+        var http = Client(await TokenAsync("olga", [ApiScopes.UnitsControl]));
+        var refused = await http.PostAsync("servers/web1/units/dockerweb/shop/stop", null);
+        Assert.Equal((HttpStatusCode)428, refused.StatusCode);
+        Assert.Contains("confirmation", await ErrorOf(refused));
+
+        var confirmed = await http.PostAsJsonAsync("servers/web1/units/dockerweb/shop/stop", new ActionRequest("shop"));
+        Assert.Equal(HttpStatusCode.Accepted, confirmed.StatusCode);
+    }
+
+    [Fact]
+    public async Task Demoted_owner_takes_the_write_scopes_of_the_token_along()
+    {
+        var token = await TokenAsync("olga", [ApiScopes.UnitsRead, ApiScopes.UnitsControl]);
+        await using (var scope = _hub!.Services.CreateAsyncScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<HubUser>>();
+            await Roles.SetAsync(users, (await users.FindByNameAsync("olga"))!, Roles.Viewer);
+        }
+        var r = await Client(token).PostAsync("servers/web1/units/dockerweb/stage01/restart", null);
+        Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
+        Assert.Contains("role (viewer) no longer allows", await ErrorOf(r));
+        Assert.Equal(HttpStatusCode.OK, (await Client(token).GetAsync("servers/web1/units")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Token_limited_to_a_server_sees_only_that_one()
+    {
+        var http = Client(await TokenAsync("alice", ApiScopes.FullPreset(Roles.Admin).Where(s => !s.StartsWith("users:", StringComparison.Ordinal)), [_web1]));
+        var servers = await http.GetFromJsonAsync<List<ApiServer>>("servers");
+        Assert.Equal(["web1"], servers!.Select(s => s.Name));
+        Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync("servers/web2")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync($"servers/{_web2}/units")).StatusCode);
+
+        var add = await http.PostAsJsonAsync("servers", new ApiAddServerRequest("web3", "https://web3-agent.example.com"));
+        Assert.Equal(HttpStatusCode.Forbidden, add.StatusCode);
+        Assert.Contains("limited to certain servers", await ErrorOf(add));
+    }
+
+    [Fact]
+    public async Task Revoked_and_expired_tokens_stop_working()
+    {
+        var token = await TokenAsync("vic", [ApiScopes.ServersRead]);
+        Assert.Equal(HttpStatusCode.OK, (await Client(token).GetAsync("servers")).StatusCode);
+        await using (var scope = _hub!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+            var row = await db.ApiTokens.SingleAsync(t => t.TokenHash == Secrets.Hash(token));
+            Assert.NotNull(row.LastUsedAt);
+            await scope.ServiceProvider.GetRequiredService<ApiTokenService>().RevokeAsync(row.Id, row.UserId);
+        }
+        var revoked = await Client(token).GetAsync("servers");
+        Assert.Equal(HttpStatusCode.Unauthorized, revoked.StatusCode);
+        Assert.Equal("token revoked", await ErrorOf(revoked));
+
+        var expiring = await TokenAsync("vic", [ApiScopes.ServersRead], lifetime: TimeSpan.FromMilliseconds(1));
+        await Task.Delay(20);
+        Assert.Equal("token expired", await ErrorOf(await Client(expiring).GetAsync("servers")));
+    }
+
+    [Fact]
+    public async Task Admin_adds_a_server_and_gets_its_install_command()
+    {
+        var http = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite]));
+        var r = await http.PostAsJsonAsync("servers", new ApiAddServerRequest("Web3", "https://web3-agent.example.com/"));
+        Assert.Equal(HttpStatusCode.Created, r.StatusCode);
+        var created = (await r.Content.ReadFromJsonAsync<ApiServerCreated>())!;
+        Assert.Equal("web3", created.Server.Name);
+        Assert.False(created.Server.Enrolled);
+        Assert.Contains("--token ", created.InstallCommand);
+        Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsJsonAsync("servers", new ApiAddServerRequest("web3", "https://x.example.com"))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync("servers", new ApiAddServerRequest("web 4", "https://x.example.com"))).StatusCode);
+
+        Assert.Equal((HttpStatusCode)428, (await http.DeleteAsync("servers/web3")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await http.DeleteAsync("servers/web3?confirm=web3")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Users_keep_at_least_one_admin_and_owners_cannot_change_themselves()
+    {
+        var http = Client(await TokenAsync("alice", [ApiScopes.UsersRead, ApiScopes.UsersWrite]));
+        var self = await http.PutAsJsonAsync("users/alice/role", new ApiRoleRequest(Roles.Viewer));
+        Assert.Equal(HttpStatusCode.Forbidden, self.StatusCode);
+
+        var invite = await http.PostAsJsonAsync("users", new ApiInviteRequest("nina", Roles.Operator));
+        Assert.Equal(HttpStatusCode.Created, invite.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await http.PutAsJsonAsync("users/olga/role", new ApiRoleRequest(Roles.Admin))).StatusCode);
+
+        var users = await http.GetFromJsonAsync<List<ApiUser>>("users");
+        Assert.Equal(Roles.Operator, users!.Single(u => u.Name == "nina").Role);
+        Assert.Equal(Roles.Admin, users!.Single(u => u.Name == "olga").Role);
+        Assert.Equal(HttpStatusCode.OK, (await http.DeleteAsync("users/nina")).StatusCode);
+    }
+
+    [Fact]
+    public async Task OpenApi_document_and_guide_describe_every_operation_and_its_scope()
+    {
+        var http = new HttpClient();
+        var doc = await http.GetFromJsonAsync<JsonElement>(_base + "/api/v1/openapi.json");
+        var operations = doc.GetProperty("paths").EnumerateObject()
+            .SelectMany(p => p.Value.EnumerateObject().Select(o => o.Value)).ToList();
+        var ids = operations.Select(o => o.GetProperty("operationId").GetString()).ToHashSet();
+        foreach (var id in new[] { "getMe", "listServers", "addServer", "listAllUnits", "getUnit", "getUnitLogs", "restartUnit", "saveBackup",
+                     "restoreBackup", "deleteBackup", "getJob", "listAudit", "inviteUser", "updateAgent" })
+            Assert.Contains(id, ids);
+        Assert.All(operations, o => Assert.True(o.TryGetProperty("security", out _)));
+        var restart = operations.Single(o => o.GetProperty("operationId").GetString() == "restartUnit");
+        Assert.Contains("Required scope: `units:control`", restart.GetProperty("description").GetString());
+        Assert.Equal("bearer", doc.GetProperty("components").GetProperty("securitySchemes").GetProperty("token").GetProperty("scheme").GetString());
+        Assert.Contains("| `backups:restore` | operator |", doc.GetProperty("info").GetProperty("description").GetString());
+
+        var guide = await http.GetStringAsync(_base + "/api/v1/guide.md");
+        Assert.Contains(_base + "/api/v1/openapi.json", guide);
+        Assert.DoesNotContain("{{", guide);
+    }
+
+    [Fact]
+    public void Effective_scopes_are_the_granted_ones_the_role_allows()
+    {
+        Assert.Equal([ApiScopes.UnitsRead], ApiScopes.Effective([ApiScopes.UnitsRead, ApiScopes.UnitsControl, ApiScopes.UsersWrite], Roles.Viewer));
+        Assert.DoesNotContain(ApiScopes.UsersRead, ApiScopes.ReadPreset(Roles.Operator));
+        Assert.Contains(ApiScopes.UsersRead, ApiScopes.ReadPreset(Roles.Admin));
+        Assert.All(ApiScopes.ReadPreset(Roles.Admin), s => Assert.False(ApiScopes.Find(s)!.Write));
+        Assert.Equal(ApiScopes.Names, ApiScopes.FullPreset(Roles.Admin));
+    }
+}

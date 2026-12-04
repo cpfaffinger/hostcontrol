@@ -1,0 +1,30 @@
+@model TokensModel.Row
+@{
+    var t = Model.Token;
+    var limitedByRole = Model.Active && Model.Usable.Count < Model.Scopes.Count;
+}
+<div class="row-item">
+    <span class="slot" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4" /><path d="M11 12l9-9M17 6l3 3" /></svg></span>
+    <div class="grow">
+        <div class="row-title">@t.Name <span class="badge @(Model.Active ? "ok" : "neutral")">@Model.Status</span></div>
+        <div class="row-meta"><span class="mono">@t.Prefix…</span>@(Model.Owner != User.Identity?.Name ? " · " + Model.Owner : "") · erstellt @Display.Time(t.CreatedAt) · @(t.ExpiresAt is { } e ? "gültig bis " + Display.Time(e) : "ohne Ablauf")@(t.LastUsedAt is { } u ? " · zuletzt " + Display.Time(u) : " · nie benutzt")</div>
+        <div class="row-meta">
+            @foreach (var s in Model.Scopes)
+            {
+                <span class="mono @(Model.Usable.Contains(s) ? "" : "struck")" title="@(ApiScopes.Find(s)?.Text)">@s</span>
+            }
+            @(Model.Servers.Count > 0 ? " · nur " + string.Join(", ", Model.Servers) : " · alle Server")
+        </div>
+        @if (limitedByRole)
+        {
+            <div class="row-meta faint">Durchgestrichene Berechtigungen erlaubt die aktuelle Rolle nicht mehr.</div>
+        }
+    </div>
+    @if (Model.Active)
+    {
+        <form method="post" asp-page="/Tokens" asp-page-handler="Revoke" class="inline confirm-form" data-confirm="Token @t.Name widerrufen? Werkzeuge, die ihn benutzen, verlieren sofort den Zugriff.">
+            <input type="hidden" name="id" value="@t.Id" />
+            <button type="submit" class="btn sm danger">Widerrufen</button>
+        </form>
+    }
+</div>

@@ -3,13 +3,12 @@ using HostControl.Hub.Services;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
 namespace HostControl.Hub.Pages;
 
 /// <summary>Admin only (convention in Program.cs).</summary>
-public sealed class UsersModel(HubDbContext db, UserManager<HubUser> users, InviteService invites, AuditService audit, IOptions<HubOptions> options) : PageModel
+public sealed class UsersModel(UserManager<HubUser> users, UserAdminService admin, InviteService invites, AuditService audit, IOptions<HubOptions> options) : PageModel
 {
     public sealed record Row(string Id, string Name, string Role, int Passkeys, DateTimeOffset CreatedAt, DateTimeOffset? OpenCodeUntil, bool IsMe);
     public sealed record CodeView(string User, string Code, string Until, string Url);
@@ -23,22 +22,7 @@ public sealed class UsersModel(HubDbContext db, UserManager<HubUser> users, Invi
             NewCode = new CodeView(u, c, until, options.Value.PublicBase + "/Login");
 
         var me = users.GetUserId(User);
-        var now = DateTimeOffset.UtcNow;
-        var list = await db.Users.OrderBy(u => u.UserName).ToListAsync();
-        var passkeys = await db.Set<IdentityUserPasskey<string>>().GroupBy(p => p.UserId).Select(g => new { g.Key, Count = g.Count() }).ToListAsync();
-        var codes = await db.InviteCodes.Where(i => i.UsedAt == null && i.ExpiresAt > now)
-            .GroupBy(i => i.UserId).Select(g => new { g.Key, Until = g.Max(i => i.ExpiresAt) }).ToListAsync();
-        var roleOf = await (from ur in db.UserRoles join r in db.Roles on ur.RoleId equals r.Id select new { ur.UserId, r.Name }).ToListAsync();
-        Rows = list.Select(u => new Row(u.Id, u.UserName!,
-            Pick(roleOf.Where(r => r.UserId == u.Id).Select(r => r.Name!)),
-            passkeys.FirstOrDefault(p => p.Key == u.Id)?.Count ?? 0, u.CreatedAt,
-            codes.FirstOrDefault(c => c.Key == u.Id)?.Until, u.Id == me)).ToList();
-    }
-
-    private static string Pick(IEnumerable<string> roles)
-    {
-        var set = roles.ToHashSet();
-        return set.Contains(Roles.Admin) ? Roles.Admin : set.Contains(Roles.Operator) ? Roles.Operator : Roles.Viewer;
+        Rows = (await admin.ListAsync()).Select(u => new Row(u.Id, u.Name, u.Role, u.Passkeys, u.CreatedAt, u.OpenCodeUntil, u.Id == me)).ToList();
     }
 
     public async Task<IActionResult> OnPostInviteAsync(string name, string? role)
@@ -61,17 +45,15 @@ public sealed class UsersModel(HubDbContext db, UserManager<HubUser> users, Invi
         if (!Roles.IsValid(role)) return BadRequest();
         var user = await users.FindByIdAsync(id);
         if (user is null) return RedirectToPage();
-        if (user.Id == users.GetUserId(User))
+        switch (await admin.SetRoleAsync(users.GetUserId(User)!, user, role))
         {
-            TempData["FlashError"] = "Die eigene Rolle ändert ein anderer Admin.";
-            return RedirectToPage();
+            case UserAdminService.Refusal.Self:
+                TempData["FlashError"] = "Die eigene Rolle ändert ein anderer Admin.";
+                return RedirectToPage();
+            case UserAdminService.Refusal.LastAdmin:
+                TempData["FlashError"] = "Es muss mindestens einen Admin geben.";
+                return RedirectToPage();
         }
-        if (role != Roles.Admin && await users.IsInRoleAsync(user, Roles.Admin) && (await users.GetUsersInRoleAsync(Roles.Admin)).Count <= 1)
-        {
-            TempData["FlashError"] = "Es muss mindestens einen Admin geben.";
-            return RedirectToPage();
-        }
-        await Roles.SetAsync(users, user, role);
         await audit.WriteAsync("user-role", true, detail: $"{user.UserName} → {role}");
         TempData["Flash"] = $"{user.UserName} ist jetzt {Roles.Label(role)} (gilt ab der nächsten Anmeldung).";
         return RedirectToPage();
@@ -81,12 +63,15 @@ public sealed class UsersModel(HubDbContext db, UserManager<HubUser> users, Invi
     {
         var user = await users.FindByIdAsync(id);
         if (user is null) return RedirectToPage();
-        if (user.Id == users.GetUserId(User))
+        switch (await admin.DeleteAsync(users.GetUserId(User)!, user))
         {
-            TempData["FlashError"] = "Das eigene Konto kann hier nicht gelöscht werden.";
-            return RedirectToPage();
+            case UserAdminService.Refusal.Self:
+                TempData["FlashError"] = "Das eigene Konto kann hier nicht gelöscht werden.";
+                return RedirectToPage();
+            case UserAdminService.Refusal.LastAdmin:
+                TempData["FlashError"] = "Der letzte Admin kann nicht gelöscht werden.";
+                return RedirectToPage();
         }
-        await users.DeleteAsync(user);
         await audit.WriteAsync("user-delete", true, detail: user.UserName);
         TempData["Flash"] = $"Benutzer {user.UserName} gelöscht.";
         return RedirectToPage();

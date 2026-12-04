@@ -10,6 +10,7 @@ public sealed class HubDbContext(DbContextOptions<HubDbContext> options) : Ident
     public DbSet<EnrollmentToken> EnrollmentTokens => Set<EnrollmentToken>();
     public DbSet<AuditEntry> Audit => Set<AuditEntry>();
     public DbSet<HubKey> HubKeys => Set<HubKey>();
+    public DbSet<ApiToken> ApiTokens => Set<ApiToken>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -49,5 +50,18 @@ public sealed class HubDbContext(DbContextOptions<HubDbContext> options) : Ident
         });
 
         b.Entity<HubKey>(e => e.ToTable("hub_keys"));
+
+        b.Entity<ApiToken>(e =>
+        {
+            e.ToTable("api_tokens");
+            e.HasIndex(x => x.TokenHash).IsUnique();
+            e.HasIndex(x => x.UserId);
+            e.Property(x => x.TokenHash).HasMaxLength(64);
+            e.Property(x => x.Prefix).HasMaxLength(16);
+            e.Property(x => x.Name).HasMaxLength(60);
+            e.Property(x => x.Scopes).HasMaxLength(500);
+            e.Property(x => x.LastUsedIp).HasMaxLength(64);
+            e.HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+        });
     }
 }

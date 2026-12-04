@@ -55,6 +55,11 @@
     </div>
 
     <aside class="side">
+        <section class="card pad">
+            <h2>API-Token</h2>
+            <p class="muted small mt-xs">Zugriff für Skripte und KI-Agenten in deinem Namen.</p>
+            <a class="btn wide mt" href="/Tokens">API-Token verwalten</a>
+        </section>
         <section class="card pad @(Model.DeviceCode is null ? "" : "focus")" id="device">
             <h2>Neues Gerät anmelden</h2>
             @if (Model.DeviceCode is { } code)

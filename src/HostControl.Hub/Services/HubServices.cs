@@ -11,6 +11,10 @@ public sealed class AuditService(HubDbContext db, IHttpContextAccessor http)
     public async Task WriteAsync(string action, bool success, string? server = null, string? unit = null, string? detail = null, string? user = null)
     {
         var ctx = http.HttpContext;
+        // API calls carry the token name, so a person can tell their own clicks from what a script or agent did.
+        user ??= ctx?.User.Identity?.Name is { } name && ctx.User.FindFirst(HostControl.Hub.Api.ApiTokenAuthenticationHandler.TokenNameClaim)?.Value is { } token
+            ? $"{name} [{token}]"
+            : null;
         db.Audit.Add(new AuditEntry
         {
             Action = action,
@@ -77,8 +81,8 @@ public sealed class InviteService(HubDbContext db, UserManager<HubUser> users, I
     private async Task<Created> NewCodeAsync(HubUser user, string? createdBy, TimeSpan lifetime)
     {
         var now = DateTimeOffset.UtcNow;
-        await db.InviteCodes.Where(i => i.UserId == user.Id && i.UsedAt == null)
-            .ExecuteUpdateAsync(s => s.SetProperty(i => i.ExpiresAt, now));
+        foreach (var open in await db.InviteCodes.Where(i => i.UserId == user.Id && i.UsedAt == null && i.ExpiresAt > now).ToListAsync())
+            open.ExpiresAt = now;
 
         var code = Secrets.NewCode();
         var expires = now.Add(lifetime);
@@ -120,12 +124,41 @@ public sealed class ServerService(HubDbContext db, HubKeyService keys, IOptions<
     public static bool IsValidAgentUrl(string url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme is "https" or "http" && u.PathAndQuery == "/" && string.IsNullOrEmpty(u.UserInfo);
 
+    public enum AddRefusal { None, InvalidName, InvalidUrl, Exists }
+
+    public static string NormalizeName(string? name) => (name ?? "").Trim().ToLowerInvariant();
+
+    public static string NormalizeAgentUrl(string? url) => (url ?? "").Trim().TrimEnd('/');
+
+    /// <summary>Registers a server (not enrolled yet). Used by the add page, the CLI and the API.</summary>
+    public async Task<(Server? Server, AddRefusal Refusal)> AddAsync(string? name, string? agentUrl)
+    {
+        name = NormalizeName(name);
+        agentUrl = NormalizeAgentUrl(agentUrl);
+        if (!IsValidName(name)) return (null, AddRefusal.InvalidName);
+        if (!IsValidAgentUrl(agentUrl + "/")) return (null, AddRefusal.InvalidUrl);
+        if (await db.Servers.AnyAsync(s => s.Name == name)) return (null, AddRefusal.Exists);
+        var server = new Server { Name = name, AgentUrl = agentUrl };
+        db.Servers.Add(server);
+        try
+        {
+            await db.SaveChangesAsync();
+        }
+        catch (DbUpdateException)
+        {
+            // Unique name: another request added it in between.
+            db.Servers.Remove(server);
+            return (null, AddRefusal.Exists);
+        }
+        return (server, AddRefusal.None);
+    }
+
     /// <summary>Creates a new single-use enrollment token for the server (older unused tokens stop working).</summary>
     public async Task<(string Token, DateTimeOffset ExpiresAt)> NewEnrollmentTokenAsync(Server server)
     {
         var now = DateTimeOffset.UtcNow;
-        await db.EnrollmentTokens.Where(t => t.ServerId == server.Id && t.UsedAt == null)
-            .ExecuteUpdateAsync(s => s.SetProperty(t => t.ExpiresAt, now));
+        foreach (var open in await db.EnrollmentTokens.Where(t => t.ServerId == server.Id && t.UsedAt == null && t.ExpiresAt > now).ToListAsync())
+            open.ExpiresAt = now;
         var token = Secrets.NewToken();
         var expires = now.AddHours(options.Value.EnrollmentTokenHours);
         db.EnrollmentTokens.Add(new EnrollmentToken { ServerId = server.Id, TokenHash = Secrets.Hash(token), ExpiresAt = expires });

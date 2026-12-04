@@ -1,5 +1,6 @@
 using System.Threading.RateLimiting;
 using HostControl.Hub;
+using HostControl.Hub.Api;
 using HostControl.Hub.Data;
 using HostControl.Hub.Services;
 using HostControl.Protocol;
@@ -102,6 +103,7 @@ builder.Services.AddScoped<InviteService>();
 builder.Services.AddScoped<ServerService>();
 builder.Services.AddScoped<DnsService>();
 builder.Services.AddAuthorization(o => o.AddPolicy(Roles.AdminPolicy, p => p.RequireRole(Roles.Admin)));
+builder.Services.AddHubApi(hubOptions);
 
 builder.Services.AddRazorPages(o =>
 {
@@ -138,6 +140,12 @@ if (args.FirstOrDefault() == "admin") return await Cli.AdminAsync(app.Services, 
 
 app.UseForwardedHeaders();
 if (!app.Environment.IsDevelopment()) app.UseExceptionHandler("/Error");
+// API callers get JSON, not the error page.
+app.UseWhen(c => c.Request.Path.StartsWithSegments(HubApi.Prefix), a => a.UseExceptionHandler(e => e.Run(async ctx =>
+{
+    ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+    await ctx.Response.WriteAsJsonAsync(new ErrorResult("internal error in the hub"), ProtocolJson.Default.ErrorResult);
+})));
 app.Use(async (ctx, next) =>
 {
     var h = ctx.Response.Headers;
@@ -159,6 +167,7 @@ app.MapGet("/healthz", async (HubDbContext db, CancellationToken ct) =>
     await db.Database.CanConnectAsync(ct) ? Results.Text("ok") : Results.Text("database unreachable", statusCode: 503));
 
 InstallEndpoints.Map(app);
+HubApi.Map(app);
 app.MapRazorPages();
 
 await app.RunAsync();

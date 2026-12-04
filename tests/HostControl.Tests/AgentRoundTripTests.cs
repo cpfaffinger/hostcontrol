@@ -276,24 +276,24 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         Assert.Equal(404, r.Status);
     }
 
-    private static int FreePort()
+    internal static int FreePort()
     {
         using var l = new TcpListener(IPAddress.Loopback, 0);
         l.Start();
         return ((IPEndPoint)l.LocalEndpoint).Port;
     }
 
-    private sealed class FixedKey(ECDsa key) : IHubSigningKey
+    internal sealed class FixedKey(ECDsa key) : IHubSigningKey
     {
         public Task<(ECDsa Key, string KeyId)> ActiveAsync(CancellationToken ct = default) => Task.FromResult((key, Signing.KeyId(key)));
     }
 
-    private sealed class SimpleHttpFactory : IHttpClientFactory
+    internal sealed class SimpleHttpFactory : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => new() { Timeout = TimeSpan.FromSeconds(10) };
     }
 
-    private sealed class FakeRunner : IProcessRunner
+    internal sealed class FakeRunner : IProcessRunner
     {
         public string StageDir { get; set; } = "";
         public List<string> Calls { get; } = [];

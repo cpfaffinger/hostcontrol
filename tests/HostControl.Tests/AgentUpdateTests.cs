@@ -51,6 +51,8 @@ public sealed class AgentUpdateTests : IAsyncLifetime
         services.AddLogging();
         services.AddHttpContextAccessor();
         services.AddDbContext<HubDbContext>(o => o.UseInMemoryDatabase("hub-" + _serverId));
+        // As in the hub: EF builds the model once per process, other tests need the passkey table in it.
+        services.Configure<Microsoft.AspNetCore.Identity.IdentityOptions>(o => o.Stores.SchemaVersion = Microsoft.AspNetCore.Identity.IdentitySchemaVersions.Version3);
         services.AddSingleton<IHttpClientFactory>(new SimpleHttpFactory());
         services.AddSingleton<IHubSigningKey>(new FixedKey(_hubKey));
         services.AddScoped<AgentClient>();
