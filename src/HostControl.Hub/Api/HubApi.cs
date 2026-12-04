@@ -105,7 +105,8 @@ public static class HubApi
     private static IResult NotEnrolled(Server s) => Error(409, $"server {s.Name} is not enrolled yet (run its install command)");
 
     /// <summary>
-    /// Errors the agent decided on keep their status; transport and signature problems become 503. Not 502:
+    /// Errors the agent itself answered with (400, 403, 404, 409, 428) keep their status; transport and signature
+    /// problems become 503. Not 502:
     /// Cloudflare replaces a 502 from the origin with its own plain-text page, and the caller loses the JSON error.
     /// </summary>
     private static IResult AgentError<T>(AgentResult<T> r) => r.Status is 400 or 403 or 404 or 409 or 428

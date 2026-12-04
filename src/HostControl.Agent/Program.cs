@@ -75,7 +75,8 @@ namespace HostControl.Agent
             builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.TypeInfoResolverChain.Insert(0, ProtocolJson.Default));
             builder.Services.AddSingleton(state);
             builder.Services.AddSingleton<NonceCache>();
-            // Hosted services start before Kestrel listens.
+            // Registered services start before the server listens (the web host's own service starts last);
+            // Agent_accepts_connections_only_after_its_start_second checks this by watching the port.
             builder.Services.AddHostedService<StartSecondGate>();
             builder.Services.AddSingleton(runner);
             builder.Services.AddSingleton<HostInventory>();

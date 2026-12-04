@@ -174,6 +174,19 @@ public sealed class HubApiTests : IAsyncLifetime
         await Assert.ThrowsAsync<ArgumentException>(() => TokenAsync("alice", [ApiScopes.UsersRead], [_web1]));
     }
 
+    [Theory]
+    [InlineData("bot [admin]")]
+    [InlineData("line\nbreak")]
+    [InlineData("a|b")]
+    [InlineData("<script>")]
+    public async Task Token_names_that_could_fake_log_entries_are_refused(string name)
+    {
+        await using var scope = _hub!.Services.CreateAsyncScope();
+        var user = await scope.ServiceProvider.GetRequiredService<UserManager<HubUser>>().FindByNameAsync("vic");
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            scope.ServiceProvider.GetRequiredService<ApiTokenService>().CreateAsync(user!, Roles.Viewer, name, [ApiScopes.ServersRead], [], null));
+    }
+
     [Fact]
     public async Task Read_token_lists_units_but_cannot_restart()
     {
