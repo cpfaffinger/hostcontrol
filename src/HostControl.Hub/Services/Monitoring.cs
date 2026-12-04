@@ -130,8 +130,8 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
 /// Fetches every agent's monitor state in the background for the overview, and writes the monitor's events
 /// (restarts, recoveries, ...) into the audit log as user "monitor", each once.
 /// </summary>
-public sealed class MonitorRefreshService(MonitorCache cache, IServiceScopeFactory scopes, IOptions<HubOptions> options, ILogger<MonitorRefreshService> log)
-    : BackgroundService
+public sealed class MonitorRefreshService(IServiceScopeFactory scopes, IOptions<HubOptions> options, IHostApplicationLifetime lifetime,
+    ILogger<MonitorRefreshService> log) : BackgroundService
 {
     // A takeover that could not finish (entries that are no unit, agent errors) is tried again only after this
     // long, so the audit log gets one entry per hour at most instead of one per minute.
@@ -144,7 +144,7 @@ public sealed class MonitorRefreshService(MonitorCache cache, IServiceScopeFacto
         if (interval <= TimeSpan.Zero) return;
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
+            await HubStartup.WhenStartedAsync(lifetime, TimeSpan.FromSeconds(15), stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
                 try

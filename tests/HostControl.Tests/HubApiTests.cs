@@ -411,8 +411,9 @@ public sealed class HubApiTests : IAsyncLifetime
         var conf = Path.Combine(_root, "pulseservice.conf");
         File.WriteAllText(conf, "[shop]\nurl=http://127.0.0.1:1/health\ncommand=systemctl restart dockerweb@shop.service\n" +
                                 "[bridge]\nurl=http://127.0.0.1:2/\ncommand=systemctl restart fiskus-bridge.service\n");
-        MonitorRefreshService Service() => new(_hub!.Services.GetRequiredService<MonitorCache>(), _hub.Services.GetRequiredService<IServiceScopeFactory>(),
-            _hub.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<HubOptions>>(), NullLogger<MonitorRefreshService>.Instance);
+        MonitorRefreshService Service() => new(_hub!.Services.GetRequiredService<IServiceScopeFactory>(),
+            _hub.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<HubOptions>>(),
+            _hub.Services.GetRequiredService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>(), NullLogger<MonitorRefreshService>.Instance);
         var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.AuditRead]));
 
         // fiskus-bridge.service is no unit: switching pulseservice off would leave it unwatched.

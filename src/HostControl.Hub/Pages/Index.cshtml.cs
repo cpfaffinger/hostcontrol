@@ -18,7 +18,9 @@ public sealed class IndexModel(HubDbContext db, UnitCache cache) : PageModel
 
     public sealed record Row(Server Server, UnitSnapshot? Snapshot)
     {
-        public IReadOnlyList<UnitSummary>? Units => Snapshot?.Units;
+        /// <summary>The current list, or after a failed fetch the last known one (marked on the card).</summary>
+        public IReadOnlyList<UnitSummary>? Units => Snapshot?.Units ?? Snapshot?.LastKnownUnits;
+        public bool ShowsLastKnown => Snapshot is { Units: null, LastKnownUnits: not null };
         public string? Error => Server.IsEnrolled ? Snapshot?.Error : null;
         /// <summary>No list yet: the card shows a placeholder until the browser has loaded it.</summary>
         public bool Loading => Server.IsEnrolled && Snapshot is null;
