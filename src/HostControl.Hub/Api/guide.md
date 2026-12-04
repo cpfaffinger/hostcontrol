@@ -5,8 +5,10 @@ to the agents and offers this REST API. Everything the web UI can read or do is 
 
 - Base URL: `{{BASE}}/api/v1`
 - OpenAPI 3.1 description: `{{BASE}}/api/v1/openapi.json` (machine-readable, every operation with its required scope)
-- This guide: `{{BASE}}/api/v1/guide.md`
-- JSON in and out, property names in camelCase, times in ISO 8601 (UTC).
+- This guide: `{{BASE}}/api/v1/guide.md` (also linked from `{{BASE}}/api/v1`, `{{BASE}}/llms.txt`, every 401
+  answer and its `Link` header)
+- JSON in and out, property names in camelCase, times in ISO 8601 (UTC), numbers as JSON numbers.
+- In the OpenAPI document every operation carries `x-required-scope`, `x-minimum-role` and `x-all-servers-only`.
 
 ## Authentication
 
@@ -49,16 +51,26 @@ Missing scope: `403` with a message naming the scope.
   stop, restart and restore need a confirmation, backup deletion is refused.
 - **allowedActions** in `getUnit` lists exactly what the agent permits for the unit. Check it before acting.
 - **Backups**: ten slots `0`-`9` per dockerweb stage. `save` overwrites the slot, `restore` overwrites the stage.
-- **Jobs**: actions run as jobs on the agent. The action answers `202` with a job at once; follow it with
-  `GET /servers/{server}/jobs/{id}?wait=30`, which returns as soon as the job has finished (state `succeeded` or
-  `failed`, with `exitCode` and `output`). Only one job per unit runs at a time (`409` otherwise).
+- **Jobs**: start, stop, restart, backup save and backup restore run as jobs on the agent. The action answers `202`
+  with a job at once; follow it with `GET /servers/{server}/jobs/{id}?wait=60`, which returns as soon as the job
+  has finished (state `succeeded` or `failed`, with `exitCode` and `output`), or after the wait with state
+  `running` (then ask again). Only one job per unit runs at a time (`409` otherwise). The job's `action` is
+  `start`, `stop`, `restart`, `backup-save N` or `backup-restore N` (N = slot). Finished jobs are kept for 24 hours
+  but are lost when the agent restarts (`404`): then read the unit and the audit log instead of repeating the
+  action.
+- **Deleting a backup** is not a job: it answers `200` with a message once the files are gone.
+- **A finished job is not a healthy unit**: start and restart jobs end when systemd has (re)started the unit; the
+  containers then still need time. Afterwards poll `getUnit` every few seconds until `summary.state` is `running`
+  and `summary.health` is `healthy` (or null, when the unit has no health check). This usually takes 5-60 s;
+  `unhealthy` or no change after a few minutes means something is wrong: read the logs.
 - **States** of a unit: `running`, `partial` (some containers down), `stopped`, `missing` (no containers).
   `health`: `healthy`, `unhealthy`, `starting` or null.
 
 ## Typical workflows
 
 **Overview**: `GET /units` lists the units of all servers in one call (agents that do not answer within 8 s show
-`units: null` and an `error`).
+`units: null` and an `error`). Lists are never paged. To look at one unit you know by name, call `getUnit`
+directly: `GET /servers/{server}/units/{kind}/{name}`.
 
 **Restart a unit and wait for it**
 
@@ -66,15 +78,18 @@ Missing scope: `403` with a message naming the scope.
 POST /api/v1/servers/web1/units/dockerweb/shop/restart
 Content-Type: application/json
 
-{"confirm": "shop"}            # only needed for production units; harmless otherwise
-→ 202 {"id": "3f9c...", "state": "running", ...}
+{"confirm": "shop"}            # shop is a production unit; for dev units send no body at all
+→ 202 {"id": "3f9c...", "action": "restart", "state": "running", ...}
 
 GET /api/v1/servers/web1/jobs/3f9c...?wait=60
 → 200 {"state": "succeeded", "exitCode": 0, "output": "..."}
+
+GET /api/v1/servers/web1/units/dockerweb/shop      # repeat until healthy
+→ 200 {"summary": {"state": "running", "health": "healthy", ...}, ...}
 ```
 
-**Back up before a risky change**: `getUnit` → pick a free slot (not in `backups`) → `POST .../backups/{slot}/save`
-→ wait for the job.
+**Back up before a risky change**: `getUnit` → pick a free slot (a number 0-9 not in `backups`) →
+`POST .../backups/{slot}/save` (no body) → wait for the job → `getUnit` shows the slot in `backups`.
 
 **Investigate a problem**: `getUnit` (state, health, containers) → `getUnitLogs?tail=300` → `listAudit?server=web1`
 for recent changes.
@@ -86,8 +101,25 @@ returned `installCommand` as root on the host → poll `GET /servers/web2` until
 
 Destructive actions on production units answer `428 Precondition Required` unless the body contains the unit
 name: `{"confirm": "<unit name>"}`. Restoring a backup always needs it. Removing a server needs
-`?confirm=<server name>`. Do not add a confirmation automatically: only when the person you act for has decided
-to do exactly this.
+`?confirm=<server name>`. Everywhere else the body is optional: send none (no Content-Type needed). Do not add a
+confirmation automatically: only when the person you act for has decided to do exactly this. A 428 is the
+agent asking that question; take it back to the person.
+
+## Audit log
+
+`GET /audit` lists changes newest first, from the web UI and the API alike. `user` is the person, with the token
+name in brackets for API calls (`alice [deploy-bot]`). Action names:
+
+| Action | Written when |
+|---|---|
+| `start`, `stop`, `restart`, `backup-save N`, `backup-restore N` | the action was sent to the agent (`success` false: refused) |
+| the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish (when someone polled it); `detail` has the exit code |
+| `backup-delete N` | a backup was deleted |
+| `server-add`, `server-delete`, `server-token`, `server-check`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
+| `user-invite`, `user-role`, `user-delete`, `login`, `passkey-add`, `api-token-create`, `api-token-revoke`, ... | users and sign-in |
+
+The `action` filter matches the start of the name: `action=backup-restore` finds restores and their `-done`
+entries.
 
 ## Errors
 
@@ -108,6 +140,7 @@ Every error is JSON `{"error": "message"}`.
 
 - Read before you act: `getUnit` shows state and `allowedActions`.
 - Never retry a non-idempotent action blindly after a timeout: check the job or the unit first.
+- After start or restart, wait for health, not only for the job.
 - On `409` because a job is running: wait for that job, then decide again.
 - Actions are logged in the audit log with the user and the token name.
 - Rate limit: 600 requests per minute per client address.

@@ -136,12 +136,16 @@ public sealed class HubApiTests : IAsyncLifetime
     {
         var none = await Client().GetAsync("me");
         Assert.Equal(HttpStatusCode.Unauthorized, none.StatusCode);
-        Assert.Contains("missing Authorization", await ErrorOf(none));
+        var error = await ErrorOf(none);
+        Assert.Contains("missing Authorization", error);
         Assert.Contains("Bearer", none.Headers.WwwAuthenticate.ToString());
+        // An agent that knows nothing but the URL is led to the documentation.
+        Assert.Contains($"{_base}/api/v1/guide.md", error);
+        Assert.Contains("rel=\"service-desc\"", none.Headers.GetValues("Link").Single());
 
         var unknown = await Client(ApiTokenService.NewSecret()).GetAsync("servers");
         Assert.Equal(HttpStatusCode.Unauthorized, unknown.StatusCode);
-        Assert.Equal("token unknown", await ErrorOf(unknown));
+        Assert.StartsWith("token unknown;", await ErrorOf(unknown));
     }
 
     [Fact]
@@ -258,11 +262,11 @@ public sealed class HubApiTests : IAsyncLifetime
         }
         var revoked = await Client(token).GetAsync("servers");
         Assert.Equal(HttpStatusCode.Unauthorized, revoked.StatusCode);
-        Assert.Equal("token revoked", await ErrorOf(revoked));
+        Assert.StartsWith("token revoked;", await ErrorOf(revoked));
 
         var expiring = await TokenAsync("vic", [ApiScopes.ServersRead], lifetime: TimeSpan.FromMilliseconds(1));
         await Task.Delay(20);
-        Assert.Equal("token expired", await ErrorOf(await Client(expiring).GetAsync("servers")));
+        Assert.StartsWith("token expired;", await ErrorOf(await Client(expiring).GetAsync("servers")));
     }
 
     [Fact]
@@ -315,6 +319,26 @@ public sealed class HubApiTests : IAsyncLifetime
         Assert.Contains("Required scope: `units:control`", restart.GetProperty("description").GetString());
         Assert.Equal("bearer", doc.GetProperty("components").GetProperty("securitySchemes").GetProperty("token").GetProperty("scheme").GetString());
         Assert.Contains("| `backups:restore` | operator |", doc.GetProperty("info").GetProperty("description").GetString());
+
+        Assert.Equal("units:control", restart.GetProperty("x-required-scope").GetString());
+        Assert.Equal("operator", restart.GetProperty("x-minimum-role").GetString());
+
+        // Numbers are plain integers with their range, not "integer or string".
+        var getJob = operations.Single(o => o.GetProperty("operationId").GetString() == "getJob");
+        var wait = getJob.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "wait").GetProperty("schema");
+        Assert.Equal("integer", wait.GetProperty("type").GetString());
+        Assert.Equal(60, wait.GetProperty("maximum").GetInt32());
+        var save = operations.Single(o => o.GetProperty("operationId").GetString() == "saveBackup");
+        var slot = save.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "slot").GetProperty("schema");
+        Assert.Equal(0, slot.GetProperty("minimum").GetInt32());
+        Assert.Equal(9, slot.GetProperty("maximum").GetInt32());
+
+        // The action body is optional, and so is "confirm" in it.
+        var actionRequest = doc.GetProperty("components").GetProperty("schemas").GetProperty("ActionRequest");
+        Assert.False(actionRequest.TryGetProperty("required", out var required) && required.EnumerateArray().Any(r => r.GetString() == "confirm"));
+
+        var index = await http.GetFromJsonAsync<JsonElement>(_base + "/api/v1");
+        Assert.Equal(_base + "/api/v1/openapi.json", index.GetProperty("openApi").GetString());
 
         var guide = await http.GetStringAsync(_base + "/api/v1/guide.md");
         Assert.Contains(_base + "/api/v1/openapi.json", guide);

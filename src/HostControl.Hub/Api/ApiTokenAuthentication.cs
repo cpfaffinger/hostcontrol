@@ -12,7 +12,7 @@ namespace HostControl.Hub.Api;
 /// UI never authorizes an API call, so the API needs no CSRF protection.
 /// </summary>
 public sealed class ApiTokenAuthenticationHandler(
-    IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder, ApiTokenService tokens)
+    IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder, ApiTokenService tokens, IOptions<HubOptions> hub)
     : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
 {
     public const string SchemeName = "ApiToken";
@@ -62,9 +62,12 @@ public sealed class ApiTokenAuthenticationHandler(
     protected override async Task HandleChallengeAsync(AuthenticationProperties properties)
     {
         var message = Context.Items[FailureKey] as string ?? "authentication required";
+        var docs = hub.Value.PublicBase + HubApi.Prefix;
         Response.StatusCode = StatusCodes.Status401Unauthorized;
         Response.Headers.WWWAuthenticate = $"Bearer realm=\"hostcontrol\", error=\"invalid_token\", error_description=\"{message}\"";
-        await Response.WriteAsJsonAsync(new ErrorResult(message), ProtocolJson.Default.ErrorResult);
+        // RFC 8631: where a client finds the description of this API.
+        Response.Headers.Link = $"<{docs}/openapi.json>; rel=\"service-desc\", <{docs}/guide.md>; rel=\"service-doc\"";
+        await Response.WriteAsJsonAsync(new ErrorResult($"{message}; API documentation: {docs}/guide.md"), ProtocolJson.Default.ErrorResult);
     }
 
     protected override async Task HandleForbiddenAsync(AuthenticationProperties properties)

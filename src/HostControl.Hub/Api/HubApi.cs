@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
@@ -88,7 +89,18 @@ public static class HubApi
 
     private static string UnitPath(string kind, string name) => $"v1/units/{Uri.EscapeDataString(kind)}/{Uri.EscapeDataString(name)}";
 
-    private static ApiBuild? Build(AgentBuildStatus? s) => s is null ? null : new ApiBuild(s.State, s.Text, s.Revision, s.At);
+    private static ApiBuild? Build(AgentBuildStatus? s) => s is null ? null : new ApiBuild(s.State, BuildText(s.State), s.Text, s.Revision, s.At);
+
+    private static string BuildText(AgentBuildState state) => state switch
+    {
+        AgentBuildState.Current => "up to date",
+        AgentBuildState.Outdated => "update available",
+        AgentBuildState.Updating => "update in progress",
+        AgentBuildState.Failed => "last update failed (see detail); order it again with updateAgent",
+        AgentBuildState.Unsupported => "agent too old for remote updates: run the install command once on the host (without --token)",
+        AgentBuildState.Unreachable => "agent not reachable (see detail)",
+        _ => "not checked yet, or the hub ships no agent program for this architecture",
+    };
 
     private static ApiServer ToApi(Server s, AgentUpdater updater) => new(s.Id, s.Name, s.AgentUrl, s.IsEnrolled, s.Hostname, s.Os, s.Arch,
         s.AgentVersion, s.CreatedAt, s.EnrolledAt, s.LastSeenAt, s.LastError, Build(updater.StatusOf(s.Id)));
@@ -116,7 +128,12 @@ public static class HubApi
                     await ctx.HttpContext.Response.WriteAsJsonAsync(new ErrorResult("rate limit exceeded, retry in a minute"), ProtocolJson.Default.ErrorResult, cancellationToken: ct);
             };
         });
-        services.ConfigureHttpJsonOptions(o => o.SerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase)));
+        services.ConfigureHttpJsonOptions(o =>
+        {
+            o.SerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+            // Numbers are numbers: the web default also accepts "5", which makes every integer "integer or string" in the schema.
+            o.SerializerOptions.NumberHandling = JsonNumberHandling.Strict;
+        });
         services.AddOpenApi(ApiOpenApi.DocumentName, o => ApiOpenApi.Configure(o, hub));
         return services;
     }
@@ -125,6 +142,12 @@ public static class HubApi
     public static void Map(WebApplication app)
     {
         app.MapOpenApi(Prefix + "/openapi.json").AllowAnonymous();
+        // Entry points an agent may guess; all lead to the documentation.
+        foreach (var path in new[] { "/api", Prefix })
+            app.MapGet(path, (IOptions<HubOptions> o) => Results.Ok(ApiDocs.Index(o.Value.PublicBase))).AllowAnonymous().ExcludeFromDescription();
+        app.MapGet("/openapi.json", () => Results.Redirect(Prefix + "/openapi.json")).AllowAnonymous().ExcludeFromDescription();
+        app.MapGet("/.well-known/openapi.json", () => Results.Redirect(Prefix + "/openapi.json")).AllowAnonymous().ExcludeFromDescription();
+        app.MapGet("/docs", () => Results.Redirect(Prefix + "/guide.md")).AllowAnonymous().ExcludeFromDescription();
         app.MapGet(Prefix + "/guide.md", (IOptions<HubOptions> o) => Results.Text(ApiDocs.Guide(o.Value.PublicBase), "text/markdown; charset=utf-8"))
             .AllowAnonymous().ExcludeFromDescription();
         app.MapGet("/llms.txt", (IOptions<HubOptions> o) => Results.Text(ApiDocs.LlmsTxt(o.Value.PublicBase), "text/plain; charset=utf-8"))
@@ -245,7 +268,7 @@ public static class HubApi
             .Produces<ApiAgentStatus>().Errors(404, 409, 502);
 
         api.MapPost("/servers/{server}/agent/update", async ([Description("Server name or id.")] string server,
-                [Description("Seconds to wait for the update to finish (0-120, default 0).")] int? wait, HttpContext ctx, HubDbContext db, AgentUpdater updater) =>
+                [Description("Seconds to wait for the update to finish (0-120, default 0)."), Range(0, 120)] int? wait, HttpContext ctx, HubDbContext db, AgentUpdater updater) =>
             {
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
@@ -339,7 +362,7 @@ public static class HubApi
 
         api.MapGet("/servers/{server}/units/{kind}/{name}/logs", async ([Description("Server name or id.")] string server,
                 [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name,
-                [Description("Number of last lines per container (10-5000, default 200).")] int? tail, HttpContext ctx, HubDbContext db, AgentClient agents) =>
+                [Description("Number of last lines per container (10-5000, default 200)."), Range(10, 5000)] int? tail, HttpContext ctx, HubDbContext db, AgentClient agents) =>
             {
                 if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
@@ -385,7 +408,7 @@ public static class HubApi
                  })
         {
             api.MapPost($"/servers/{{server}}/units/{{kind}}/{{name}}/backups/{{slot:int}}/{op}", async ([Description("Server name or id.")] string server,
-                    [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [Description("Backup slot 0-9.")] int slot,
+                    [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [Description("Backup slot 0-9."), Range(0, 9)] int slot,
                     [FromBody] ActionRequest? body, HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit) =>
                 {
                     if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
@@ -404,7 +427,7 @@ public static class HubApi
         }
 
         api.MapDelete("/servers/{server}/units/{kind}/{name}/backups/{slot:int}", async ([Description("Server name or id.")] string server,
-                [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [Description("Backup slot 0-9.")] int slot,
+                [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [Description("Backup slot 0-9."), Range(0, 9)] int slot,
                 HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit) =>
             {
                 if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
@@ -422,7 +445,7 @@ public static class HubApi
 
         api.MapGet("/servers/{server}/jobs/{jobId}", async ([Description("Server name or id.")] string server,
                 [Description("Job id from the 202 answer of an action.")] string jobId,
-                [Description("Seconds to wait while the job is running (0-60, default 0): answers as soon as it has finished.")] int? wait,
+                [Description("Seconds to wait while the job is running (0-60, default 0): answers as soon as it has finished."), Range(0, 60)] int? wait,
                 HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited) =>
             {
                 if (jobId is not { Length: 32 } || !jobId.All(char.IsAsciiHexDigit)) return Error(400, "job id must be 32 hex characters");
@@ -459,7 +482,7 @@ public static class HubApi
 
     private static void MapAudit(RouteGroupBuilder api)
     {
-        api.MapGet("/audit", async ([Description("Number of entries (1-500, default 100).")] int? limit,
+        api.MapGet("/audit", async ([Description("Number of entries (1-500, default 100)."), Range(1, 500)] int? limit,
                 [Description("Only entries with a smaller id (paging: the smallest id of the previous page).")] long? before,
                 [Description("Only this server (name).")] string? server, [Description("Only this unit, as kind/name.")] string? unit,
                 [Description("Only actions starting with this text, e.g. backup-restore.")] string? action,

@@ -34,7 +34,8 @@ public sealed record ApiServer(
 [Description("Whether the agent runs the build the hub ships.")]
 public sealed record ApiBuild(
     [property: Description("unknown, current, outdated, updating, failed, unsupported (needs the install command once) or unreachable.")] AgentBuildState State,
-    [property: Description("Human-readable status (German).")] string Text,
+    [property: Description("What the state means.")] string Text,
+    [property: Description("The hub's own message, with the reason when an update failed or the agent was unreachable (German).")] string? Detail,
     [property: Description("Short commit id of the agent build.")] string? Revision,
     DateTimeOffset CheckedAt);
 
