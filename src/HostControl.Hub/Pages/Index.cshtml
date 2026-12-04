@@ -2,8 +2,9 @@
 @model IndexModel
 @{
     ViewData["Title"] = "Übersicht";
+    // Initial numbers from the hub's lists; the page script recounts whenever a server card is reloaded.
     var allUnits = Model.Rows.Where(r => r.Units is not null).SelectMany(r => r.Units!).ToList();
-    var connected = Model.Rows.Count(r => r.Server.IsEnrolled && r.Error is null);
+    var connected = Model.Rows.Count(r => r.Connected);
     var running = allUnits.Count(u => u.State == "running");
     var dormant = allUnits.Count(Display.IsDormant);
     var problems = allUnits.Count(Display.IsProblem);
@@ -12,7 +13,7 @@
 <div class="page-head">
     <div>
         <h1>Übersicht</h1>
-        <p class="sub">@Model.Rows.Count Server · @allUnits.Count Units · Stand @DateTime.Now.ToString("HH:mm:ss")</p>
+        <p class="sub">@Model.Rows.Count Server · <span id="units-total">@allUnits.Count</span> Units</p>
     </div>
     <div class="toolbar">
         <label class="search">
@@ -20,18 +21,18 @@
             <input type="search" id="unit-filter" placeholder="Unit, Server oder Adresse suchen" aria-label="Suchen" />
         </label>
         <div class="segmented" role="group" aria-label="Filter" id="unit-scope">
-            <button type="button" data-scope="all" aria-pressed="true">Alle<span class="count">@allUnits.Count</span></button>
-            <button type="button" data-scope="problem" aria-pressed="false">Auffällig<span class="count">@problems</span></button>
-            <button type="button" data-scope="stopped" aria-pressed="false">Gestoppt<span class="count">@stopped</span></button>
+            <button type="button" data-scope="all" aria-pressed="true">Alle<span class="count" id="count-all">@allUnits.Count</span></button>
+            <button type="button" data-scope="problem" aria-pressed="false">Auffällig<span class="count" id="count-problem">@problems</span></button>
+            <button type="button" data-scope="stopped" aria-pressed="false">Gestoppt<span class="count" id="count-stopped">@stopped</span></button>
         </div>
     </div>
 </div>
 
 <section class="kpis" aria-label="Kennzahlen">
-    <div class="kpi"><div class="kpi-label">Server verbunden</div><div class="kpi-value">@connected<span class="of"> / @Model.Rows.Count</span></div></div>
-    <div class="kpi"><div class="kpi-label">Units laufen</div><div class="kpi-value ok">@running</div></div>
-    <div class="kpi"><div class="kpi-label">Ohne Container</div><div class="kpi-value off">@dormant</div></div>
-    <div class="kpi"><div class="kpi-label">Auffällig</div><div class="kpi-value @(problems > 0 ? "bad" : "")">@problems</div></div>
+    <div class="kpi"><div class="kpi-label">Server verbunden</div><div class="kpi-value"><span id="kpi-connected">@connected</span><span class="of"> / @Model.Rows.Count</span></div></div>
+    <div class="kpi"><div class="kpi-label">Units laufen</div><div class="kpi-value ok" id="kpi-running">@running</div></div>
+    <div class="kpi"><div class="kpi-label">Ohne Container</div><div class="kpi-value off" id="kpi-dormant">@dormant</div></div>
+    <div class="kpi"><div class="kpi-label">Auffällig</div><div class="kpi-value @(problems > 0 ? "bad" : "")" id="kpi-problems">@problems</div></div>
 </section>
 
 @if (Model.Rows.Count == 0)
@@ -46,62 +47,14 @@
     </section>
 }
 
-@foreach (var row in Model.Rows)
-{
-    var s = row.Server;
-    var units = (row.Units ?? []).OrderBy(u => u.Kind).ThenBy(u => u.Name).ToList();
-    var active = units.Where(u => !Display.IsDormant(u)).ToList();
-    var sleeping = units.Where(Display.IsDormant).ToList();
-    <section class="card clip server-card">
-        <div class="server-head">
-            <span class="server-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01" /></svg></span>
-            <div class="grow1">
-                <div class="title-row gap-10">
-                    <h2><a class="inherit" href="/Servers/@s.Id">@s.Name</a></h2>
-                    @if (!s.IsEnrolled) { <span class="badge warn"><span class="dot"></span>wartet auf Onboarding</span> }
-                    else if (row.Error is not null) { <span class="badge bad"><span class="dot"></span>nicht erreichbar</span> }
-                    else { <span class="badge ok"><span class="dot"></span>verbunden</span> }
-                </div>
-                <div class="meta">
-                    @if (row.Error is not null) { <span class="error-text">@row.Error</span> }
-                    else { <span>@DnsHost(s.AgentUrl) · @(s.Arch ?? "–") · Agent @(s.AgentVersion ?? "–") · @units.Count Units</span> }
-                </div>
-            </div>
-            <a class="btn sm" href="/Servers/@s.Id">Server öffnen
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg></a>
-        </div>
-        @if (units.Count > 0)
-        {
-            <div class="unit-list" role="list">
-                @if (active.Count > 0) { <div class="unit-header" aria-hidden="true"><span>Unit</span><span>Art</span><span>Zustand</span><span>Letztes Backup</span><span></span></div> }
-                @foreach (var u in active) { <partial name="_UnitRow" model="(s, u)" /> }
-                @if (sleeping.Count > 0)
-                {
-                    <button type="button" class="group-toggle" aria-expanded="false" aria-controls="dormant-@s.Id">
-                        <span><strong>@sleeping.Count @(sleeping.Count == 1 ? "Unit" : "Units") ohne Container</strong> <span class="faint">· Unit deaktiviert</span></span>
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
-                    </button>
-                    <div id="dormant-@s.Id" class="dormant" hidden>
-                        @foreach (var u in sleeping) { <partial name="_UnitRow" model="(s, u)" /> }
-                    </div>
-                }
-            </div>
-        }
-        else if (s.IsEnrolled && row.Error is null)
-        {
-            <p class="empty-state">Keine Stages oder Compose-Projekte gefunden.</p>
-        }
-        else if (!s.IsEnrolled)
-        {
-            <p class="empty-state"><a href="/Servers/@s.Id">Onboarding fortsetzen</a></p>
-        }
-    </section>
-}
+<div id="server-cards" data-live="?handler=Server&amp;id=">
+    @foreach (var row in Model.Rows)
+    {
+        <partial name="_ServerCard" model="row" />
+    }
+</div>
 <p class="empty-state hidden" id="no-match">Keine Unit passt zum Filter.</p>
 
-@functions {
-    private static string DnsHost(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : url;
-}
 @section Scripts {
     <script src="~/js/app.js" asp-append-version="true"></script>
 }

@@ -37,9 +37,6 @@ public static class HubApi
     private const string TagAudit = "Audit";
     private const string TagUsers = "Users";
 
-    /// <summary>How long the list over all servers waits for the agents (like the overview page).</summary>
-    private static readonly TimeSpan AgentWait = TimeSpan.FromSeconds(8);
-
     internal static IResult Error(int status, string message) => Results.Json(new ErrorResult(message), statusCode: status);
 
     private static ApiCaller Caller(HttpContext ctx) =>
@@ -263,12 +260,13 @@ public static class HubApi
             .Produces<ApiServer>().Errors(404);
 
         api.MapDelete("/servers/{server}", async ([Description("Server name or id.")] string server,
-                [Description("Must be the server's name, as confirmation.")] string? confirm, HttpContext ctx, HubDbContext db, AuditService audit) =>
+                [Description("Must be the server's name, as confirmation.")] string? confirm, HttpContext ctx, HubDbContext db, AuditService audit, UnitCache cache) =>
             {
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (confirm?.Trim() != s.Name) return Error(428, $"removing a server needs ?confirm={s.Name}");
                 db.Servers.Remove(s);
                 await db.SaveChangesAsync();
+                cache.Forget(s.Id);
                 await audit.WriteAsync("server-delete", true, server: s.Name);
                 return Results.Ok(new ApiMessage($"server {s.Name} removed from the hub (the agent on the host keeps running until uninstalled)"));
             })
@@ -371,32 +369,35 @@ public static class HubApi
 
     private static void MapUnits(RouteGroupBuilder api)
     {
-        api.MapGet("/units", async (HttpContext ctx, HubDbContext db, AgentClient agents) =>
+        api.MapGet("/units", async ([Description("Oldest list to accept, in seconds (0-300, default 15). The hub keeps the lists of all servers and refreshes them every minute; 0 asks every agent now."), Range(0, 300)] int? maxAge,
+                HttpContext ctx, HubDbContext db, UnitCache cache) =>
             {
                 var c = Caller(ctx);
                 var ids = c.ServerIds.ToList();
                 var servers = await db.Servers.AsNoTracking().Where(s => ids.Count == 0 || ids.Contains(s.Id)).OrderBy(s => s.Name).ToListAsync();
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
-                cts.CancelAfter(AgentWait);
+                var age = TimeSpan.FromSeconds(Math.Clamp(maxAge ?? 15, 0, 300));
                 var rows = await Task.WhenAll(servers.Select(async s =>
                 {
-                    if (!s.IsEnrolled) return new ApiServerUnits(s.Name, s.Id, null, "not enrolled yet");
-                    var r = await agents.GetAsync(s, "v1/units", ProtocolJson.Default.ListUnitSummary, cts.Token);
-                    return new ApiServerUnits(s.Name, s.Id, r.Value, r.Ok ? null : r.Error);
+                    if (!s.IsEnrolled) return new ApiServerUnits(s.Name, s.Id, null, "not enrolled yet", null);
+                    var snapshot = await cache.GetAsync(s.Id, age, ctx.RequestAborted);
+                    return new ApiServerUnits(s.Name, s.Id, snapshot.Units, snapshot.Error, snapshot.FetchedAt);
                 }));
                 return Results.Ok(rows);
             })
             .Scope(ApiScopes.UnitsRead)
             .Doc("listAllUnits", TagUnits, "List units of all servers",
-                "Asks all agents at once (at most 8 s); a server whose agent did not answer has units = null and an error. Best first call to get an overview.")
+                "The units of every server in one call, from the hub's lists (at most maxAge seconds old, see fetchedAt); older lists are fetched from " +
+                "all agents at once (at most 8 s each). A server whose agent did not answer has units = null and an error. Best first call to get an overview; " +
+                "for the exact current state of one unit use getUnit.")
             .Produces<ApiServerUnits[]>();
 
-        api.MapGet("/servers/{server}/units", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, AgentClient agents) =>
+        api.MapGet("/servers/{server}/units", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, UnitCache cache) =>
             {
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
-                var r = await agents.GetAsync(s, "v1/units", ProtocolJson.Default.ListUnitSummary, ctx.RequestAborted);
-                return r.Ok ? Results.Ok(r.Value) : AgentError(r);
+                // Live: a list fetched after this request arrived (the hub keeps it for the overview too).
+                var snapshot = await cache.GetAsync(s.Id, TimeSpan.Zero, ctx.RequestAborted);
+                return snapshot.Units is { } units ? Results.Ok(units) : Error(AgentUnavailable, "agent: " + snapshot.Error);
             })
             .Scope(ApiScopes.UnitsRead)
             .Doc("listUnits", TagUnits, "List units of a server", "Dockerweb stages and compose projects on the server with state, health and containers.")
@@ -436,7 +437,7 @@ public static class HubApi
         {
             api.MapPost($"/servers/{{server}}/units/{{kind}}/{{name}}/{action}", async ([Description("Server name or id.")] string server,
                     [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [FromBody] ActionRequest? body,
-                    HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit) =>
+                    HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, UnitCache cache) =>
                 {
                     if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
                     if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
@@ -444,7 +445,7 @@ public static class HubApi
                     if (await ProductionGuardAsync(ctx, agents, s, kind, name, action, body?.Confirm) is { } refused) return refused;
                     var r = await agents.SendAsync(s, HttpMethod.Post, $"{UnitPath(kind, name)}/{action}", new ActionRequest(body?.Confirm?.Trim()),
                         ProtocolJson.Default.JobInfo, ctx.RequestAborted);
-                    return await JobStartedAsync(audit, s, kind, name, action, r);
+                    return await JobStartedAsync(audit, cache, s, kind, name, action, r);
                 })
                 .Scope(ApiScopes.UnitsControl, production: true)
                 .Doc(action + "Unit", TagUnits, $"{char.ToUpperInvariant(action[0])}{action[1..]} a unit",
@@ -467,7 +468,7 @@ public static class HubApi
         {
             api.MapPost($"/servers/{{server}}/units/{{kind}}/{{name}}/backups/{{slot:int}}/{op}", async ([Description("Server name or id.")] string server,
                     [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [Description("Backup slot 0-9."), Range(0, 9)] int slot,
-                    [FromBody] ActionRequest? body, HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit) =>
+                    [FromBody] ActionRequest? body, HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, UnitCache cache) =>
                 {
                     if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
                     if (slot is < 0 or > 9) return Error(400, "backup slot must be 0-9");
@@ -476,7 +477,7 @@ public static class HubApi
                     if (await ProductionGuardAsync(ctx, agents, s, kind, name, $"backup-{op}", body?.Confirm) is { } refused) return refused;
                     var r = await agents.SendAsync(s, HttpMethod.Post, $"{UnitPath(kind, name)}/backups/{slot}/{op}", new ActionRequest(body?.Confirm?.Trim()),
                         ProtocolJson.Default.JobInfo, ctx.RequestAborted);
-                    return await JobStartedAsync(audit, s, kind, name, $"backup-{op} {slot}", r);
+                    return await JobStartedAsync(audit, cache, s, kind, name, $"backup-{op} {slot}", r);
                 })
                 .Scope(scope, production: true)
                 .Doc(op == "save" ? "saveBackup" : "restoreBackup", TagBackups, op == "save" ? "Save a backup" : "Restore a backup",
@@ -487,7 +488,7 @@ public static class HubApi
 
         api.MapDelete("/servers/{server}/units/{kind}/{name}/backups/{slot:int}", async ([Description("Server name or id.")] string server,
                 [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [Description("Backup slot 0-9."), Range(0, 9)] int slot,
-                HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit) =>
+                HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, UnitCache cache) =>
             {
                 if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
                 if (slot is < 0 or > 9) return Error(400, "backup slot must be 0-9");
@@ -496,6 +497,7 @@ public static class HubApi
                 if (await ProductionGuardAsync(ctx, agents, s, kind, name, "backup-delete", null) is { } refused) return refused;
                 var r = await agents.SendAsync(s, HttpMethod.Delete, $"{UnitPath(kind, name)}/backups/{slot}", null, ProtocolJson.Default.ErrorResult, ctx.RequestAborted);
                 await audit.WriteAsync($"backup-delete {slot}", r.Ok, server: s.Name, unit: $"{kind}/{name}", detail: r.Ok ? r.Value?.Error : r.Error);
+                cache.Invalidate(s.Id);
                 return r.Ok ? Results.Ok(new ApiMessage(r.Value?.Error ?? "deleted")) : AgentError(r);
             })
             .Scope(ApiScopes.BackupsWrite, production: true)
@@ -506,7 +508,7 @@ public static class HubApi
         api.MapGet("/servers/{server}/jobs/{jobId}", async ([Description("Server name or id.")] string server,
                 [Description("Job id from the 202 answer of an action.")] string jobId,
                 [Description("Seconds to wait while the job is running (0-60, default 0): answers as soon as it has finished."), Range(0, 60)] int? wait,
-                HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited) =>
+                HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited, UnitCache cache) =>
             {
                 if (jobId is not { Length: 32 } || !jobId.All(char.IsAsciiHexDigit)) return Error(400, "job id must be 32 hex characters");
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
@@ -519,8 +521,11 @@ public static class HubApi
                     if (job.State != JobStates.Running)
                     {
                         if (audited.TryMarkAudited(s.Id, jobId))
+                        {
+                            cache.Invalidate(s.Id);
                             await audit.WriteAsync($"{job.Action}-done", job.State == JobStates.Succeeded, server: s.Name, unit: $"{job.Kind}/{job.Name}",
                                 detail: $"job {job.Id}, exit {job.ExitCode}");
+                        }
                         return Results.Ok(job);
                     }
                     if (DateTimeOffset.UtcNow >= deadline) return Results.Ok(job);
@@ -533,8 +538,9 @@ public static class HubApi
             .Produces<JobInfo>().Errors(400, 404, 409, 503);
     }
 
-    private static async Task<IResult> JobStartedAsync(AuditService audit, Server s, string kind, string name, string action, AgentResult<JobInfo> r)
+    private static async Task<IResult> JobStartedAsync(AuditService audit, UnitCache cache, Server s, string kind, string name, string action, AgentResult<JobInfo> r)
     {
+        cache.Invalidate(s.Id);
         await audit.WriteAsync(action, r.Ok, server: s.Name, unit: $"{kind}/{name}", detail: r.Ok ? $"job {r.Value!.Id}" : r.Error);
         if (!r.Ok || r.Value is not { } job) return AgentError(r);
         return Results.Json(job, statusCode: 202);

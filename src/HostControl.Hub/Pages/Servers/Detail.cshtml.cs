@@ -7,7 +7,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 namespace HostControl.Hub.Pages.Servers;
 
 public sealed class DetailModel(HubDbContext db, ServerService servers, AgentClient agents, DnsService dns, AuditService audit,
-    AgentUpdater updater, Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
+    AgentUpdater updater, UnitCache units, Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
 {
     /// <summary>What the hub last learned about the agent's build (null until the first check after a hub start).</summary>
     public AgentBuildStatus? Build => Server is null ? null : updater.StatusOf(Server.Id);
@@ -141,6 +141,7 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         }
         db.Servers.Remove(Server);
         await db.SaveChangesAsync();
+        units.Forget(Server.Id);
         await audit.WriteAsync("server-delete", true, server: Server.Name);
         TempData["Flash"] = $"Server {Server.Name} entfernt.";
         return RedirectToPage("/Servers/Index");

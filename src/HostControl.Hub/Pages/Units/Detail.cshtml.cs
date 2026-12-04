@@ -6,7 +6,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace HostControl.Hub.Pages.Units;
 
-public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited) : PageModel
+public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited, UnitCache units) : PageModel
 {
     [BindProperty(SupportsGet = true)] public Guid ServerId { get; set; }
     [BindProperty(SupportsGet = true)] public string Kind { get; set; } = "";
@@ -66,6 +66,7 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         var job = r.Value!;
         if (job.State != JobStates.Running && audited.TryMarkAudited(ServerId, id))
         {
+            units.Invalidate(ServerId);
             await audit.WriteAsync($"{job.Action}-done", job.State == JobStates.Succeeded, server: Server!.Name, unit: UnitLabel,
                 detail: $"job {id}, exit {job.ExitCode}");
         }
@@ -114,6 +115,7 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         }
         var r = await agents.SendAsync(Server!, HttpMethod.Delete, $"{UnitPath}/backups/{slot}", null, ProtocolJson.Default.ErrorResult, HttpContext.RequestAborted);
         await audit.WriteAsync($"backup-delete {slot}", r.Ok, server: Server!.Name, unit: UnitLabel, detail: r.Ok ? r.Value?.Error : r.Error);
+        units.Invalidate(ServerId);
         if (r.Ok) TempData["Flash"] = $"Backup {slot}: {r.Value?.Error}";
         else TempData["FlashError"] = r.Error;
         return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name });
@@ -121,6 +123,7 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
 
     private async Task<IActionResult> AfterJobAsync(string action, AgentResult<JobInfo> r)
     {
+        units.Invalidate(ServerId);
         await audit.WriteAsync(action, r.Ok, server: Server!.Name, unit: UnitLabel, detail: r.Ok ? $"job {r.Value!.Id}" : r.Error);
         if (!r.Ok)
         {

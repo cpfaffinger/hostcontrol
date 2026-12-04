@@ -6,7 +6,8 @@
     var search = $"{s.Name} {u.Name} {u.Hostname} {u.Kind} {u.Profile}".ToLowerInvariant();
 }
 <a class="unit-row" role="listitem" href="/Units/@s.Id/@u.Kind/@u.Name"
-   data-search="@search" data-problem="@(Display.IsProblem(u) ? "1" : "0")" data-stopped="@(u.State is "stopped" or "missing" ? "1" : "0")">
+   data-search="@search" data-problem="@(Display.IsProblem(u) ? "1" : "0")" data-stopped="@(u.State is "stopped" or "missing" ? "1" : "0")"
+   data-running="@(u.State == "running" ? "1" : "0")" data-dormant="@(Display.IsDormant(u) ? "1" : "0")">
     <span class="unit-dot @tone" aria-hidden="true"></span>
     <span class="unit-main">
         <span class="unit-name">@u.Name</span>

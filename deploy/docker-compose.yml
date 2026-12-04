@@ -25,6 +25,8 @@ services:
       Hub__AgentUpdateIntervalMinutes: ${HOSTCONTROL_AGENT_UPDATE_INTERVAL_MINUTES:-30}
       # Production servers get automatic agent updates only this long after a new hub build started.
       Hub__AgentProductionUpdateDelayMinutes: ${HOSTCONTROL_AGENT_PRODUCTION_UPDATE_DELAY_MINUTES:-60}
+      # The hub refreshes the unit lists of all servers this often, so the overview opens at once (0: off).
+      Hub__UnitRefreshSeconds: ${HOSTCONTROL_UNIT_REFRESH_SECONDS:-60}
       # Optional: create agent DNS records automatically (Cloudflare API token with DNS edit on that zone).
       Hub__Dns__CloudflareApiToken: ${HOSTCONTROL_DNS_CLOUDFLARE_TOKEN:-}
       Hub__Dns__ZoneId: ${HOSTCONTROL_DNS_ZONE_ID:-}
