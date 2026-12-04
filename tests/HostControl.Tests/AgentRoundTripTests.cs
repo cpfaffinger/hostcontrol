@@ -6,6 +6,7 @@ using HostControl.Hub.Data;
 using HostControl.Hub.Services;
 using HostControl.Protocol;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -192,6 +193,27 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         Assert.True(nonces.IsBeforeStart(nonces.StartedAt));
         // The agent took no request before that second was over, so every request now is signed after it.
         Assert.False(nonces.IsBeforeStart(Signing.Now()));
+    }
+
+    [Fact]
+    public async Task Agent_watches_no_files()
+    {
+        // A config file watch in the working directory "/" costs one inotify watch per directory of the host.
+        var config = new AgentConfig
+        {
+            ServerId = Guid.NewGuid().ToString(),
+            Name = "watch",
+            Listen = $"127.0.0.1:{FreePort()}",
+            HubPublicKeysPem = [Signing.ExportPublicPem(_hubKey)],
+            StagesRoot = _root,
+            ComposeRoot = _root,
+        };
+        await using var agent = AgentHost.Build(new AgentState(config, _agentKey), _runner, []);
+        var sources = ((IConfigurationBuilder)agent.Configuration).Sources.OfType<FileConfigurationSource>().ToList();
+        Assert.NotEmpty(sources);
+        Assert.All(sources, s => Assert.False(s.ReloadOnChange, s.Path));
+        Assert.Equal(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory),
+            Path.TrimEndingDirectorySeparator(agent.Environment.ContentRootPath));
     }
 
     [Fact]

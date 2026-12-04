@@ -58,7 +58,14 @@ namespace HostControl.Agent
         public static WebApplication Build(AgentState state, IProcessRunner runner, string[] args, string? listenOverride = null,
             SelfUpdateOptions? selfUpdate = null)
         {
-            var builder = WebApplication.CreateSlimBuilder(args);
+            // systemd starts the agent in "/". Watching appsettings.json there makes .NET put an inotify watch on
+            // every directory of the host (all root watches on a web server with many sites), so the content root
+            // is the program's own directory and the agent never reloads its configuration from files.
+            var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
+            {
+                Args = [.. args, "--hostBuilder:reloadConfigOnChange=false"],
+                ContentRootPath = AppContext.BaseDirectory,
+            });
             builder.Logging.AddSimpleConsole(o =>
             {
                 o.SingleLine = true;
