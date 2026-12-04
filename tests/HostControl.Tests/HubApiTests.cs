@@ -103,6 +103,8 @@ public sealed class HubApiTests : IAsyncLifetime
         var db = sp.GetRequiredService<HubDbContext>();
         db.Servers.Add(new Server { Id = _web1, Name = "web1", AgentUrl = $"http://127.0.0.1:{agentPort}", AgentPublicKeyPem = Signing.ExportPublicPem(_agentKey) });
         db.Servers.Add(new Server { Id = _web2, Name = "web2", AgentUrl = "https://web2-agent.example.com" });
+        // Enrolled, but nothing listens on its port: an agent that is down or restarting.
+        db.Servers.Add(new Server { Name = "down", AgentUrl = $"http://127.0.0.1:{AgentRoundTripTests.FreePort()}", AgentPublicKeyPem = Signing.ExportPublicPem(_agentKey) });
         await db.SaveChangesAsync();
     }
 
@@ -204,7 +206,16 @@ public sealed class HubApiTests : IAsyncLifetime
 
         var audit = await http.GetFromJsonAsync<List<ApiAuditEntry>>("audit?server=web1");
         Assert.Contains(audit!, e => e.Action == "restart" && e.User == "olga [test]" && e.Unit == "dockerweb/stage01" && e.Success);
-        Assert.Contains(audit!, e => e.Action == "restart-done" && e.Success);
+        Assert.Contains(audit!, e => e.Action == "restart-done" && e.Success && e.Detail == $"job {job.Id}, exit 0");
+    }
+
+    [Fact]
+    public async Task Unreachable_agent_answers_503_with_a_json_error()
+    {
+        // 503, not 502: Cloudflare replaces an origin 502 with its own plain-text page.
+        var r = await Client(await TokenAsync("vic", [ApiScopes.ServersRead])).GetAsync("servers/down/agent");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, r.StatusCode);
+        Assert.StartsWith("agent:", await ErrorOf(r));
     }
 
     [Fact]
