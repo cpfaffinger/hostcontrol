@@ -153,7 +153,7 @@ public sealed class HubApiTests : IAsyncLifetime
     [Fact]
     public async Task Me_shows_the_owner_and_usable_scopes()
     {
-        var token = await TokenAsync("olga", ApiScopes.FullPreset(Roles.Operator));
+        var token = await TokenAsync("olga", ApiScopes.WritePreset(Roles.Operator));
         var me = await Client(token).GetFromJsonAsync<JsonElement>("me");
         Assert.Equal("olga", me.GetProperty("user").GetString());
         Assert.Equal("operator", me.GetProperty("role").GetString());
@@ -221,13 +221,46 @@ public sealed class HubApiTests : IAsyncLifetime
     [Fact]
     public async Task Production_stop_needs_the_unit_name_as_confirmation()
     {
-        var http = Client(await TokenAsync("olga", [ApiScopes.UnitsControl]));
+        // shop is a stage with profile prd: without production:control the hub refuses before the agent is asked.
+        var plain = await Client(await TokenAsync("olga", [ApiScopes.UnitsControl])).PostAsJsonAsync("servers/web1/units/dockerweb/shop/stop", new ActionRequest("shop"));
+        Assert.Equal(HttpStatusCode.Forbidden, plain.StatusCode);
+        Assert.Contains("production:control", await ErrorOf(plain));
+
+        var http = Client(await TokenAsync("olga", [ApiScopes.UnitsControl, ApiScopes.ProductionControl]));
         var refused = await http.PostAsync("servers/web1/units/dockerweb/shop/stop", null);
         Assert.Equal((HttpStatusCode)428, refused.StatusCode);
         Assert.Contains("confirmation", await ErrorOf(refused));
 
         var confirmed = await http.PostAsJsonAsync("servers/web1/units/dockerweb/shop/stop", new ActionRequest("shop"));
         Assert.Equal(HttpStatusCode.Accepted, confirmed.StatusCode);
+    }
+
+    [Fact]
+    public async Task Production_server_guards_all_its_units()
+    {
+        var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite]));
+        var marked = await admin.PutAsJsonAsync("servers/web1/production", new ApiProductionRequest(true));
+        Assert.Equal(HttpStatusCode.OK, marked.StatusCode);
+        Assert.True((await marked.Content.ReadFromJsonAsync<ApiServer>())!.Production);
+
+        // stage01 is a dev stage, but on a production server.
+        var plain = await Client(await TokenAsync("olga", [ApiScopes.UnitsControl, ApiScopes.BackupsWrite])).PostAsync("servers/web1/units/dockerweb/stage01/restart", null);
+        Assert.Equal(HttpStatusCode.Forbidden, plain.StatusCode);
+        Assert.Contains("marked as production", await ErrorOf(plain));
+
+        var prod = Client(await TokenAsync("olga", [ApiScopes.UnitsControl, ApiScopes.BackupsWrite, ApiScopes.ProductionControl]));
+        var unconfirmed = await prod.PostAsync("servers/web1/units/dockerweb/stage01/restart", null);
+        Assert.Equal((HttpStatusCode)428, unconfirmed.StatusCode);
+        Assert.Contains("production server web1", await ErrorOf(unconfirmed));
+        Assert.Equal(HttpStatusCode.Accepted, (await prod.PostAsJsonAsync("servers/web1/units/dockerweb/stage01/restart", new ActionRequest("stage01"))).StatusCode);
+        var delete = await prod.DeleteAsync("servers/web1/units/dockerweb/stage01/backups/3");
+        Assert.Equal(HttpStatusCode.Forbidden, delete.StatusCode);
+
+        // Taking the mark away needs production:control as well.
+        var unmark = await admin.PutAsJsonAsync("servers/web1/production", new ApiProductionRequest(false));
+        Assert.Equal(HttpStatusCode.Forbidden, unmark.StatusCode);
+        var adminProd = Client(await TokenAsync("alice", [ApiScopes.ServersWrite, ApiScopes.ProductionControl]));
+        Assert.Equal(HttpStatusCode.OK, (await adminProd.PutAsJsonAsync("servers/web1/production", new ApiProductionRequest(false))).StatusCode);
     }
 
     [Fact]
@@ -248,7 +281,7 @@ public sealed class HubApiTests : IAsyncLifetime
     [Fact]
     public async Task Token_limited_to_a_server_sees_only_that_one()
     {
-        var http = Client(await TokenAsync("alice", ApiScopes.FullPreset(Roles.Admin).Where(s => !s.StartsWith("users:", StringComparison.Ordinal)), [_web1]));
+        var http = Client(await TokenAsync("alice", ApiScopes.AllowedFor(Roles.Admin).Where(s => !s.StartsWith("users:", StringComparison.Ordinal)), [_web1]));
         var servers = await http.GetFromJsonAsync<List<ApiServer>>("servers");
         Assert.Equal(["web1"], servers!.Select(s => s.Name));
         Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync("servers/web2")).StatusCode);
@@ -289,7 +322,9 @@ public sealed class HubApiTests : IAsyncLifetime
         var created = (await r.Content.ReadFromJsonAsync<ApiServerCreated>())!;
         Assert.Equal("web3", created.Server.Name);
         Assert.False(created.Server.Enrolled);
-        Assert.Contains("--token ", created.InstallCommand);
+        // The token travels in the environment, not on the command line of the script.
+        Assert.Contains("HOSTCONTROL_ENROLL_TOKEN=", created.InstallCommand);
+        Assert.DoesNotContain("--token", created.InstallCommand);
         Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsJsonAsync("servers", new ApiAddServerRequest("web3", "https://x.example.com"))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync("servers", new ApiAddServerRequest("web 4", "https://x.example.com"))).StatusCode);
 
@@ -363,6 +398,10 @@ public sealed class HubApiTests : IAsyncLifetime
         Assert.DoesNotContain(ApiScopes.UsersRead, ApiScopes.ReadPreset(Roles.Operator));
         Assert.Contains(ApiScopes.UsersRead, ApiScopes.ReadPreset(Roles.Admin));
         Assert.All(ApiScopes.ReadPreset(Roles.Admin), s => Assert.False(ApiScopes.Find(s)!.Write));
-        Assert.Equal(ApiScopes.Names, ApiScopes.FullPreset(Roles.Admin));
+        Assert.Equal(ApiScopes.Names, ApiScopes.AllowedFor(Roles.Admin));
+        // Production is never part of a preset.
+        Assert.DoesNotContain(ApiScopes.ProductionControl, ApiScopes.WritePreset(Roles.Admin));
+        Assert.Contains(ApiScopes.ProductionControl, ApiScopes.AllowedFor(Roles.Operator));
+        Assert.DoesNotContain(ApiScopes.ProductionControl, ApiScopes.AllowedFor(Roles.Viewer));
     }
 }

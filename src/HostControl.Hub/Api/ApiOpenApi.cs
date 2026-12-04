@@ -51,7 +51,8 @@ public static class ApiOpenApi
             var needs = scope is null
                 ? "Required scope: none (any valid token)."
                 : $"Required scope: `{scope.Scope}` (lowest role: {ApiScopes.Find(scope.Scope)?.Role})." +
-                  (scope.Unrestricted ? " Not available to tokens limited to servers." : "");
+                  (scope.Unrestricted ? " Not available to tokens limited to servers." : "") +
+                  (scope.Production ? $" On production units also `{ApiScopes.ProductionControl}`." : "");
             op.Description = string.IsNullOrEmpty(op.Description) ? needs : op.Description + "\n\n" + needs;
 
             // Machine-readable as well: clients can pick operations by the scopes they hold.
@@ -61,6 +62,8 @@ public static class ApiOpenApi
                 op.Extensions["x-required-scope"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(scope.Scope));
                 op.Extensions["x-minimum-role"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(ApiScopes.Find(scope.Scope)!.Role));
                 op.Extensions["x-all-servers-only"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(scope.Unrestricted));
+                if (scope.Production)
+                    op.Extensions["x-production-scope"] = new JsonNodeExtension(System.Text.Json.Nodes.JsonValue.Create(ApiScopes.ProductionControl));
             }
 
             op.Security ??= [];

@@ -11,6 +11,10 @@ public sealed class UserAdminService(HubDbContext db, UserManager<HubUser> users
 
     public enum Refusal { None, Self, LastAdmin, InvalidRole }
 
+    // One change at a time: two admins demoting each other at the same moment would both see "another admin is
+    // left" and leave none. The hub runs as a single process, so a process-wide lock is enough.
+    private static readonly SemaphoreSlim AdminChange = new(1, 1);
+
     public async Task<List<UserRow>> ListAsync()
     {
         var now = DateTimeOffset.UtcNow;
@@ -40,18 +44,34 @@ public sealed class UserAdminService(HubDbContext db, UserManager<HubUser> users
     {
         if (!Roles.IsValid(role)) return Refusal.InvalidRole;
         if (user.Id == actorId) return Refusal.Self;
-        if (role != Roles.Admin && await users.IsInRoleAsync(user, Roles.Admin) && (await users.GetUsersInRoleAsync(Roles.Admin)).Count <= 1)
-            return Refusal.LastAdmin;
-        await Roles.SetAsync(users, user, role);
-        return Refusal.None;
+        await AdminChange.WaitAsync();
+        try
+        {
+            if (role != Roles.Admin && await users.IsInRoleAsync(user, Roles.Admin) && (await users.GetUsersInRoleAsync(Roles.Admin)).Count <= 1)
+                return Refusal.LastAdmin;
+            await Roles.SetAsync(users, user, role);
+            return Refusal.None;
+        }
+        finally
+        {
+            AdminChange.Release();
+        }
     }
 
     /// <summary>Deletes the user with passkeys, codes and API tokens; never the acting user.</summary>
     public async Task<Refusal> DeleteAsync(string actorId, HubUser user)
     {
         if (user.Id == actorId) return Refusal.Self;
-        if (await users.IsInRoleAsync(user, Roles.Admin) && (await users.GetUsersInRoleAsync(Roles.Admin)).Count <= 1) return Refusal.LastAdmin;
-        await users.DeleteAsync(user);
-        return Refusal.None;
+        await AdminChange.WaitAsync();
+        try
+        {
+            if (await users.IsInRoleAsync(user, Roles.Admin) && (await users.GetUsersInRoleAsync(Roles.Admin)).Count <= 1) return Refusal.LastAdmin;
+            await users.DeleteAsync(user);
+            return Refusal.None;
+        }
+        finally
+        {
+            AdminChange.Release();
+        }
     }
 }

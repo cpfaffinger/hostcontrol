@@ -85,6 +85,10 @@ public sealed class AgentUpdater(IServiceScopeFactory scopes, AgentBinaries bina
     private AgentBuildStatus Set(Guid serverId, AgentBuildState state, string text, string? revision) =>
         _status[serverId] = new AgentBuildStatus(state, text, revision, DateTimeOffset.UtcNow);
 
+    /// <summary>An outdated agent that the automatic run leaves alone for now (production servers wait); <paramref name="why"/> is shown.</summary>
+    public AgentBuildStatus Hold(Guid serverId, string why) =>
+        Set(serverId, AgentBuildState.Outdated, "Update verfügbar – " + why, StatusOf(serverId)?.Revision);
+
     /// <summary>Compares what the agent reports about itself with the program the hub ships.</summary>
     public AgentBuildStatus Observe(Server server, AgentInfo info)
     {
@@ -92,7 +96,7 @@ public sealed class AgentUpdater(IServiceScopeFactory scopes, AgentBinaries bina
         if (expected is null) return Set(server.Id, AgentBuildState.Unknown, $"Der Hub liefert kein Agent-Programm für {info.Arch} aus", info.Revision);
         if (info.BinarySha256 == expected) return Set(server.Id, AgentBuildState.Current, "aktuell", info.Revision);
         if (info.ApiVersion < ProtocolInfo.SelfUpdateApiVersion || info.BinarySha256 is null)
-            return Set(server.Id, AgentBuildState.Unsupported, "zu alt für die Fernaktualisierung – einmal den Installationsbefehl ohne --token ausführen", info.Revision);
+            return Set(server.Id, AgentBuildState.Unsupported, "zu alt für die Fernaktualisierung – einmal den Installationsbefehl ohne Token ausführen", info.Revision);
         return Set(server.Id, AgentBuildState.Outdated, "Update verfügbar", info.Revision);
     }
 
@@ -210,6 +214,12 @@ public sealed class AgentAutoUpdateService(AgentUpdater updater, IServiceScopeFa
 {
     private static readonly TimeSpan StartDelay = TimeSpan.FromSeconds(45);
 
+    /// <summary>
+    /// When this hub, and with it the agent build it ships, started. Production servers get automatic updates only
+    /// once the build has run this long on the other servers.
+    /// </summary>
+    internal DateTimeOffset Started { get; set; } = DateTimeOffset.UtcNow;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var o = options.Value;
@@ -229,28 +239,42 @@ public sealed class AgentAutoUpdateService(AgentUpdater updater, IServiceScopeFa
         }
     }
 
-    private async Task RunOnceAsync(bool update, CancellationToken ct)
+    internal async Task RunOnceAsync(bool update, CancellationToken ct)
     {
-        List<Guid> ids;
+        List<(Guid Id, bool Production)> servers;
         await using (var scope = scopes.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
-            ids = await db.Servers.Where(s => s.AgentPublicKeyPem != null).OrderBy(s => s.Name).Select(s => s.Id).ToListAsync(ct);
+            servers = (await db.Servers.Where(s => s.AgentPublicKeyPem != null).OrderBy(s => s.Name)
+                .Select(s => new { s.Id, s.Production }).ToListAsync(ct)).Select(s => (s.Id, s.Production)).ToList();
         }
+
+        // Other servers first; production servers in a second round, and only when the build has proven itself.
+        await CheckAllAsync(servers.Where(s => !s.Production).Select(s => s.Id), update, null, ct);
+        var openAt = Started.AddMinutes(Math.Max(0, options.Value.AgentProductionUpdateDelayMinutes));
+        var failedElsewhere = servers.Any(s => !s.Production && updater.StatusOf(s.Id)?.State == AgentBuildState.Failed);
+        var hold = !update ? null
+            : failedElsewhere ? "für Produktion zurückgehalten, weil das Update auf einem anderen Server fehlgeschlagen ist"
+            : DateTimeOffset.UtcNow < openAt ? $"kommt für Produktion automatisch ab {openAt.ToLocalTime():dd.MM. HH:mm}"
+            : null;
+        await CheckAllAsync(servers.Where(s => s.Production).Select(s => s.Id), update && hold is null, hold, ct);
+    }
+
+    private Task CheckAllAsync(IEnumerable<Guid> ids, bool update, string? hold, CancellationToken ct) =>
         // A few at a time: one dead agent (30 s timeout) or one slow update (minutes) must not hold up the rest,
         // and not every agent of the fleet should restart in the same moment.
-        await Parallel.ForEachAsync(ids, new ParallelOptions { MaxDegreeOfParallelism = Concurrency, CancellationToken = ct }, async (id, token) =>
+        Parallel.ForEachAsync(ids, new ParallelOptions { MaxDegreeOfParallelism = Concurrency, CancellationToken = ct }, async (id, token) =>
         {
             try
             {
-                await updater.CheckAsync(id, update, retryFailed: false, actor: "auto", token);
+                var status = await updater.CheckAsync(id, update, retryFailed: false, actor: "auto", token);
+                if (hold is not null && status.State == AgentBuildState.Outdated) updater.Hold(id, hold);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 log.LogError(ex, "agent update check of server {Server} failed", id);
             }
         });
-    }
 
     private const int Concurrency = 4;
 }

@@ -131,14 +131,14 @@ public sealed class ServerService(HubDbContext db, HubKeyService keys, IOptions<
     public static string NormalizeAgentUrl(string? url) => (url ?? "").Trim().TrimEnd('/');
 
     /// <summary>Registers a server (not enrolled yet). Used by the add page, the CLI and the API.</summary>
-    public async Task<(Server? Server, AddRefusal Refusal)> AddAsync(string? name, string? agentUrl)
+    public async Task<(Server? Server, AddRefusal Refusal)> AddAsync(string? name, string? agentUrl, bool production = false)
     {
         name = NormalizeName(name);
         agentUrl = NormalizeAgentUrl(agentUrl);
         if (!IsValidName(name)) return (null, AddRefusal.InvalidName);
         if (!IsValidAgentUrl(agentUrl + "/")) return (null, AddRefusal.InvalidUrl);
         if (await db.Servers.AnyAsync(s => s.Name == name)) return (null, AddRefusal.Exists);
-        var server = new Server { Name = name, AgentUrl = agentUrl };
+        var server = new Server { Name = name, AgentUrl = agentUrl, Production = production };
         db.Servers.Add(server);
         try
         {
@@ -169,7 +169,9 @@ public sealed class ServerService(HubDbContext db, HubKeyService keys, IOptions<
     public string InstallCommand(string token)
     {
         var o = options.Value;
-        var cmd = $"curl -fsSL {o.PublicBase}/install/agent.sh | bash -s -- --hub {o.PublicBase} --token {token}";
+        // The token goes to the script through its environment, not its arguments: "ps" shows every user the
+        // command line of the running bash, but the environment only to root.
+        var cmd = $"curl -fsSL {o.PublicBase}/install/agent.sh | HOSTCONTROL_ENROLL_TOKEN={token} bash -s -- --hub {o.PublicBase}";
         if (!string.IsNullOrWhiteSpace(o.AgentTlsCert) && !string.IsNullOrWhiteSpace(o.AgentTlsKey))
             cmd += $" --tls-cert {o.AgentTlsCert} --tls-key {o.AgentTlsKey}";
         return cmd;

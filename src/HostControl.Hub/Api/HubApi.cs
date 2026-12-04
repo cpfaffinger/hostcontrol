@@ -16,7 +16,8 @@ namespace HostControl.Hub.Api;
 
 /// <summary>Marks an API endpoint with the scope it needs; read by the scope filter and the OpenAPI document.</summary>
 /// <param name="Unrestricted">The call is not about one server, so a token limited to servers cannot make it.</param>
-public sealed record RequiredScope(string Scope, bool Unrestricted = false);
+/// <param name="Production">On production units the call also needs production:control (checked by the endpoint).</param>
+public sealed record RequiredScope(string Scope, bool Unrestricted = false, bool Production = false);
 
 /// <summary>
 /// REST API for scripts and AI agents: everything the web UI can read and do, authorized by personal access
@@ -44,8 +45,8 @@ public static class HubApi
     private static ApiCaller Caller(HttpContext ctx) =>
         ApiTokenAuthenticationHandler.CallerOf(ctx) ?? throw new InvalidOperationException("API call without token");
 
-    private static RouteHandlerBuilder Scope(this RouteHandlerBuilder b, string scope, bool unrestricted = false) =>
-        b.WithMetadata(new RequiredScope(scope, unrestricted)).AddEndpointFilter(async (ctx, next) =>
+    private static RouteHandlerBuilder Scope(this RouteHandlerBuilder b, string scope, bool unrestricted = false, bool production = false) =>
+        b.WithMetadata(new RequiredScope(scope, unrestricted, production)).AddEndpointFilter(async (ctx, next) =>
         {
             var caller = Caller(ctx.HttpContext);
             if (!caller.Scopes.Contains(scope))
@@ -76,6 +77,32 @@ public static class HubApi
         return server is not null && (caller.ServerIds.Count == 0 || caller.ServerIds.Contains(server.Id)) ? server : null;
     }
 
+    /// <summary>
+    /// Production protection before a unit action: production units need production:control, and on a production
+    /// server the hub enforces confirmation and refuses backup deletion (prd stages are guarded by the agent too).
+    /// </summary>
+    private static async Task<IResult?> ProductionGuardAsync(HttpContext ctx, AgentClient agents, Server s, string kind, string name, string action, string? confirm)
+    {
+        var allowed = Caller(ctx).Scopes.Contains(ApiScopes.ProductionControl);
+        var production = s.Production;
+        if (!production && !allowed)
+        {
+            // Only the agent knows the stage's profile.
+            var unit = await agents.GetAsync(s, UnitPath(kind, name), ProtocolJson.Default.UnitDetail, ctx.RequestAborted);
+            if (!unit.Ok || unit.Value is not { } detail) return AgentError(unit);
+            production = ProductionRules.IsProduction(s, detail.Summary.Profile);
+        }
+        if (production && !allowed)
+            return Error(403, $"{kind}/{name} is a production unit ({(s.Production ? $"server {s.Name} is marked as production" : "profile prd")}); " +
+                              $"the token additionally needs scope {ApiScopes.ProductionControl}");
+        return ProductionRules.Check(s, name, action, confirm) switch
+        {
+            ProductionRules.Refusal.DeleteForbidden => Error(403, $"backups are not deleted on production server {s.Name}"),
+            ProductionRules.Refusal.NeedsConfirmation => Error(428, $"'{action}' on production server {s.Name} needs the unit name as confirmation: {{\"confirm\": \"{name}\"}}"),
+            _ => null,
+        };
+    }
+
     private static IResult ServerNotFound(string key) => Error(404, $"server '{key}' not found");
 
     private static IResult NotEnrolled(Server s) => Error(409, $"server {s.Name} is not enrolled yet (run its install command)");
@@ -103,12 +130,12 @@ public static class HubApi
         AgentBuildState.Outdated => "update available",
         AgentBuildState.Updating => "update in progress",
         AgentBuildState.Failed => "last update failed (see detail); order it again with updateAgent",
-        AgentBuildState.Unsupported => "agent too old for remote updates: run the install command once on the host (without --token)",
+        AgentBuildState.Unsupported => "agent too old for remote updates: run the install command once on the host (without a token)",
         AgentBuildState.Unreachable => "agent not reachable (see detail)",
         _ => "not checked yet, or the hub ships no agent program for this architecture",
     };
 
-    private static ApiServer ToApi(Server s, AgentUpdater updater) => new(s.Id, s.Name, s.AgentUrl, s.IsEnrolled, s.Hostname, s.Os, s.Arch,
+    private static ApiServer ToApi(Server s, AgentUpdater updater) => new(s.Id, s.Name, s.AgentUrl, s.IsEnrolled, s.Production, s.Hostname, s.Os, s.Arch,
         s.AgentVersion, s.CreatedAt, s.EnrolledAt, s.LastSeenAt, s.LastError, Build(updater.StatusOf(s.Id)));
 
     /// <summary>Services of the API: token authentication, its policy and rate limit, JSON options and the OpenAPI document.</summary>
@@ -200,7 +227,7 @@ public static class HubApi
 
         api.MapPost("/servers", async (ApiAddServerRequest body, HttpContext ctx, ServerService servers, DnsService dns, AuditService audit, AgentUpdater updater) =>
             {
-                var (server, refusal) = await servers.AddAsync(body.Name, body.AgentUrl);
+                var (server, refusal) = await servers.AddAsync(body.Name, body.AgentUrl, body.Production == true);
                 if (server is null)
                     return refusal switch
                     {
@@ -208,7 +235,7 @@ public static class HubApi
                         ServerService.AddRefusal.InvalidUrl => Error(400, "agentUrl must be an http(s) URL without path"),
                         _ => Error(409, $"server {ServerService.NormalizeName(body.Name)} already exists"),
                     };
-                await audit.WriteAsync("server-add", true, server: server.Name, detail: server.AgentUrl);
+                await audit.WriteAsync("server-add", true, server: server.Name, detail: server.AgentUrl + (server.Production ? ", production" : ""));
                 string? dnsResult = null;
                 if (dns.TargetFor(server.Name) is { } target)
                 {
@@ -249,6 +276,27 @@ public static class HubApi
             .Doc("deleteServer", TagServers, "Remove a server",
                 "Removes the server from the hub. The agent on the host is not uninstalled and no longer accepted. Needs ?confirm=<server name>.")
             .Produces<ApiMessage>().Errors(404, 428);
+
+        api.MapPut("/servers/{server}/production", async ([Description("Server name or id.")] string server, ApiProductionRequest body, HttpContext ctx,
+                HubDbContext db, AuditService audit, AgentUpdater updater) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (s.Production && !body.Production && !Caller(ctx).Scopes.Contains(ApiScopes.ProductionControl))
+                    return Error(403, $"removing the production mark needs scope {ApiScopes.ProductionControl} as well");
+                if (s.Production != body.Production)
+                {
+                    s.Production = body.Production;
+                    await db.SaveChangesAsync();
+                    await audit.WriteAsync("server-production", true, server: s.Name, detail: body.Production ? "marked" : "unmarked");
+                }
+                return Results.Ok(ToApi(s, updater));
+            })
+            .Scope(ApiScopes.ServersWrite)
+            .Doc("setServerProduction", TagServers, "Mark or unmark a production server",
+                "On a production server all units follow the production rules (confirmation for stop, restart and restore; no backup deletion), " +
+                "API actions on its units need scope production:control, and automatic agent updates reach it only after the other servers. " +
+                "Removing the mark also needs production:control.")
+            .Produces<ApiServer>().Errors(403, 404);
 
         api.MapGet("/servers/{server}/agent", async ([Description("Server name or id.")] string server, HttpContext ctx, HubDbContext db, AgentClient agents, AgentUpdater updater) =>
             {
@@ -393,14 +441,15 @@ public static class HubApi
                     if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
                     if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                     if (!s.IsEnrolled) return NotEnrolled(s);
+                    if (await ProductionGuardAsync(ctx, agents, s, kind, name, action, body?.Confirm) is { } refused) return refused;
                     var r = await agents.SendAsync(s, HttpMethod.Post, $"{UnitPath(kind, name)}/{action}", new ActionRequest(body?.Confirm?.Trim()),
                         ProtocolJson.Default.JobInfo, ctx.RequestAborted);
                     return await JobStartedAsync(audit, s, kind, name, action, r);
                 })
-                .Scope(ApiScopes.UnitsControl)
+                .Scope(ApiScopes.UnitsControl, production: true)
                 .Doc(action + "Unit", TagUnits, $"{char.ToUpperInvariant(action[0])}{action[1..]} a unit",
                     $"Starts a '{action}' job on the agent and answers 202 with it at once; follow it with getJob (use ?wait=). " +
-                    "On production units stop and restart need {\"confirm\": \"<unit name>\"} in the body, otherwise 428. " +
+                    "On production units (server marked as production, or profile prd) stop and restart need {\"confirm\": \"<unit name>\"} in the body, otherwise 428. " +
                     "409: another job of the unit is still running.")
                 .Accepts<ActionRequest>(isOptional: true, "application/json")
                 .Produces<JobInfo>(202).Errors(403, 404, 409, 428, 503);
@@ -424,11 +473,12 @@ public static class HubApi
                     if (slot is < 0 or > 9) return Error(400, "backup slot must be 0-9");
                     if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                     if (!s.IsEnrolled) return NotEnrolled(s);
+                    if (await ProductionGuardAsync(ctx, agents, s, kind, name, $"backup-{op}", body?.Confirm) is { } refused) return refused;
                     var r = await agents.SendAsync(s, HttpMethod.Post, $"{UnitPath(kind, name)}/backups/{slot}/{op}", new ActionRequest(body?.Confirm?.Trim()),
                         ProtocolJson.Default.JobInfo, ctx.RequestAborted);
                     return await JobStartedAsync(audit, s, kind, name, $"backup-{op} {slot}", r);
                 })
-                .Scope(scope)
+                .Scope(scope, production: true)
                 .Doc(op == "save" ? "saveBackup" : "restoreBackup", TagBackups, op == "save" ? "Save a backup" : "Restore a backup",
                     doc + " Dockerweb stages only. Answers 202 with the job; follow it with getJob. 409: another job of the unit is still running.")
                 .Accepts<ActionRequest>(isOptional: true, "application/json")
@@ -443,11 +493,12 @@ public static class HubApi
                 if (slot is < 0 or > 9) return Error(400, "backup slot must be 0-9");
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
+                if (await ProductionGuardAsync(ctx, agents, s, kind, name, "backup-delete", null) is { } refused) return refused;
                 var r = await agents.SendAsync(s, HttpMethod.Delete, $"{UnitPath(kind, name)}/backups/{slot}", null, ProtocolJson.Default.ErrorResult, ctx.RequestAborted);
                 await audit.WriteAsync($"backup-delete {slot}", r.Ok, server: s.Name, unit: $"{kind}/{name}", detail: r.Ok ? r.Value?.Error : r.Error);
                 return r.Ok ? Results.Ok(new ApiMessage(r.Value?.Error ?? "deleted")) : AgentError(r);
             })
-            .Scope(ApiScopes.BackupsWrite)
+            .Scope(ApiScopes.BackupsWrite, production: true)
             .Doc("deleteBackup", TagBackups, "Delete a backup",
                 "Deletes the files of the slot. Refused (403) on production units and (409) while a job of the unit runs.")
             .Produces<ApiMessage>().Errors(400, 403, 404, 409, 503);

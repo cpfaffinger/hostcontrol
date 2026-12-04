@@ -21,6 +21,7 @@ public sealed record ApiServer(
     [property: Description("Unique name (a-z, 0-9, '-'); used in URLs.")] string Name,
     [property: Description("URL under which the hub reaches the agent.")] string AgentUrl,
     [property: Description("True once the agent has been installed and enrolled. Unit calls need an enrolled server.")] bool Enrolled,
+    [property: Description("Production server: all its units follow the production rules and actions on them need scope production:control.")] bool Production,
     string? Hostname,
     string? Os,
     string? Arch,
@@ -54,7 +55,10 @@ public sealed record ApiServerUnits(
 
 public sealed record ApiAddServerRequest(
     [property: Description("Server name: lower-case letters, digits and '-', at most 63 characters.")] string Name,
-    [property: Description("http(s) URL of the agent without path, e.g. https://web1-agent.example.com.")] string AgentUrl);
+    [property: Description("http(s) URL of the agent without path, e.g. https://web1-agent.example.com.")] string AgentUrl,
+    [property: Description("Mark as production server (default false).")] bool? Production = null);
+
+public sealed record ApiProductionRequest([property: Description("True: production server. Removing the mark also needs scope production:control.")] bool Production);
 
 [Description("A new server and the command that installs and enrolls its agent.")]
 public sealed record ApiServerCreated(

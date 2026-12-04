@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Installs or updates the HostControl agent on a Linux host and registers it with a hub.
 #
-#   curl -fsSL https://HUB/install/agent.sh | bash -s -- --hub https://HUB --token TOKEN [options]   # register
-#   curl -fsSL https://HUB/install/agent.sh | bash -s -- --hub https://HUB [options]                 # update, keeps the registration
+#   curl -fsSL https://HUB/install/agent.sh | HOSTCONTROL_ENROLL_TOKEN=TOKEN bash -s -- --hub https://HUB [options]  # register
+#   curl -fsSL https://HUB/install/agent.sh | bash -s -- --hub https://HUB [options]                                 # update, keeps the registration
 #
 # Options:
-#   --token TOKEN                    one-time token from the hub (also read from $HOSTCONTROL_ENROLL_TOKEN); registers
-#                                    the host again with a new key. Without it an already registered host is updated.
+#   --token TOKEN                    one-time token from the hub; better passed as $HOSTCONTROL_ENROLL_TOKEN, which
+#                                    other users cannot see in "ps". Registers the host again with a new key. Without a
+#                                    token an already registered host is updated.
 #   --tls-cert PATH --tls-key PATH   certificate for the agent's nginx vhost (default: guessed, see below)
 #   --allow-from cloudflare|any      who may connect to the vhost (default cloudflare: the agent URL is proxied by
 #                                    Cloudflare; use "any" when the hub connects to this host directly)
@@ -50,7 +51,7 @@ main() {
   command -v curl >/dev/null || die "curl is required"
   command -v docker >/dev/null || echo "warning: docker not found - the agent will report no containers" >&2
   if [ -z "$TOKEN" ] && ! { [ -s "$CONF_DIR/agent.json" ] && [ -s "$CONF_DIR/agent.key" ]; }; then
-    die "this host is not registered yet - pass --token (create one in the hub under Server hinzufügen / neu anbinden)"
+    die "this host is not registered yet - use the install command from the hub, it carries a token (Server hinzufügen / neu anbinden)"
   fi
 
   local RID
@@ -101,8 +102,8 @@ main() {
     say "registering with the hub"
     out="$(HOSTCONTROL_ENROLL_TOKEN="$TOKEN" "$BIN" enroll --hub "$HUB" --dir "$CONF_DIR")" || die "enrollment failed"
   else
-    say "already registered - keeping the registration (pass --token to register again)"
-    out="$("$BIN" identity --dir "$CONF_DIR")" || die "cannot read the registration in $CONF_DIR - pass --token"
+    say "already registered - keeping the registration (a token registers it again)"
+    out="$("$BIN" identity --dir "$CONF_DIR")" || die "cannot read the registration in $CONF_DIR - use a new install command from the hub"
   fi
   local AGENT_URL PORT NAME
   AGENT_URL="$(printf '%s\n' "$out" | sed -n 's/^AGENT_URL=//p')"
@@ -152,7 +153,7 @@ EOF
     say "done - check the connection in the hub"
     return
   fi
-  local again="(the agent is registered and running; fix this and run the command again without --token)"
+  local again="(the agent is registered and running; fix this and run the command again without the token, i.e. without HOSTCONTROL_ENROLL_TOKEN=... or --token)"
 
   if [ -z "$TLS_CERT" ]; then
     # Guess: Cloudflare origin certificate of a parent zone, e.g. /etc/ssl/cloudflare/example.com/example.com.crt

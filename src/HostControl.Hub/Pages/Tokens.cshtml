@@ -71,12 +71,12 @@
                 <fieldset class="choice mt-l">
                     <legend>Berechtigungen</legend>
                     <label class="check"><input type="radio" name="access" value="read" checked /> <span><strong>Nur lesen</strong><br /><span class="muted small">@string.Join(", ", ApiScopes.ReadPreset(Model.Role))</span></span></label>
-                    <label class="check"><input type="radio" name="access" value="write" /> <span><strong>Lesen und schreiben</strong><br /><span class="muted small">alles, was deine Rolle darf</span></span></label>
-                    <label class="check"><input type="radio" name="access" value="custom" /> <span><strong>Eigene Auswahl</strong><br /><span class="muted small">nur die unten angehakten Berechtigungen</span></span></label>
+                    <label class="check"><input type="radio" name="access" value="write" /> <span><strong>Lesen und schreiben</strong><br /><span class="muted small">alles, was deine Rolle darf, außer Aktionen auf Produktion</span></span></label>
+                    <label class="check"><input type="radio" name="access" value="custom" /> <span><strong>Eigene Auswahl</strong><br /><span class="muted small">nur die unten angehakten Berechtigungen; Produktion nur hier</span></span></label>
                     <div class="checks indent">
                         @foreach (var s in ApiScopes.All.Where(s => ApiScopes.Allows(Model.Role, s.Name)))
                         {
-                            <label class="check"><input type="checkbox" name="scopes" value="@s.Name" checked="@(!s.Write)" data-write="@(s.Write ? "true" : "false")" /> <span><span class="mono">@s.Name</span><br /><span class="muted small">@s.Text</span></span></label>
+                            <label class="check"><input type="checkbox" name="scopes" value="@s.Name" checked="@(!s.Write)" data-write="@(s.Write ? "true" : "false")" data-production="@(s.Name == ApiScopes.ProductionControl ? "true" : "false")" /> <span><span class="mono">@s.Name</span><br /><span class="muted small">@s.Text</span></span></label>
                         }
                     </div>
                 </fieldset>

@@ -57,7 +57,7 @@ public sealed class TokensModel(UserManager<HubUser> users, HubDbContext db, Api
         IEnumerable<string> chosen = access switch
         {
             "read" => ApiScopes.ReadPreset(role),
-            "write" => ApiScopes.FullPreset(role),
+            "write" => ApiScopes.WritePreset(role),
             _ => scopes ?? [],
         };
         // Users are not tied to a server: the presets leave those scopes out for a token limited to servers.

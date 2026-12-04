@@ -149,6 +149,34 @@ public sealed class AgentUpdateTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Automatic_run_updates_a_production_server_only_after_the_delay()
+    {
+        await using (var scope = _hub.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+            (await db.Servers.SingleAsync()).Production = true;
+            await db.SaveChangesAsync();
+        }
+        var auto = new AgentAutoUpdateService(Updater, _hub.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Options.Options.Create(new HubOptions { AgentProductionUpdateDelayMinutes = 60 }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentAutoUpdateService>.Instance);
+
+        // The hub (with its new agent build) has just started: production waits.
+        await auto.RunOnceAsync(update: true, default);
+        var held = Updater.StatusOf(_serverId)!;
+        Assert.Equal(AgentBuildState.Outdated, held.State);
+        Assert.Contains("für Produktion automatisch ab", held.Text);
+        Assert.Equal(0, _downloads);
+        Assert.Equal(_oldProgram, File.ReadAllBytes(_programPath));
+
+        // An hour later the build has proven itself elsewhere.
+        auto.Started = DateTimeOffset.UtcNow.AddHours(-2);
+        await auto.RunOnceAsync(update: true, default);
+        Assert.Equal(AgentBuildState.Current, Updater.StatusOf(_serverId)!.State);
+        Assert.Equal(_newProgram, File.ReadAllBytes(_programPath));
+    }
+
+    [Fact]
     public async Task Check_alone_reports_the_outdated_build_and_changes_nothing()
     {
         var status = await Updater.CheckAsync(_serverId, update: false, retryFailed: false, actor: "auto", default);

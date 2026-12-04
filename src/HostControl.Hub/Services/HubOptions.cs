@@ -24,6 +24,12 @@ public sealed class HubOptions
     /// <summary>Minutes between two checks of all agents.</summary>
     public int AgentUpdateIntervalMinutes { get; set; } = 30;
 
+    /// <summary>
+    /// Automatic updates reach production servers only this many minutes after the hub (with its new agent build)
+    /// started, and only while no update of that build failed on another server. By hand it is always possible.
+    /// </summary>
+    public int AgentProductionUpdateDelayMinutes { get; set; } = 60;
+
     /// <summary>Directory for Data Protection keys (must survive container updates).</summary>
     public string DataPath { get; set; } = "/data";
 

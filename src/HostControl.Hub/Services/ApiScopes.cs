@@ -16,6 +16,7 @@ public static class ApiScopes
     public const string AuditRead = "audit:read";
     public const string UsersRead = "users:read";
     public const string UsersWrite = "users:write";
+    public const string ProductionControl = "production:control";
 
     /// <param name="Role">Lowest role that may use the scope.</param>
     /// <param name="Text">German, for the token page.</param>
@@ -31,6 +32,8 @@ public static class ApiScopes
         new(UnitsControl, Roles.Operator, true, "Units starten, stoppen, neu starten", "Start, stop and restart units."),
         new(BackupsWrite, Roles.Operator, true, "Backups speichern und löschen", "Save backups into a slot and delete backups."),
         new(BackupsRestore, Roles.Operator, true, "Backups wiederherstellen (überschreibt Daten)", "Restore a backup slot (overwrites the unit's database and files)."),
+        new(ProductionControl, Roles.Operator, true, "Aktionen auch auf Produktions-Units (zusätzlich zur jeweiligen Berechtigung)",
+            "Additionally needed for any action on a production unit: a unit on a server marked as production, or a dockerweb stage with profile prd. Also needed to unmark a production server."),
         new(ServersWrite, Roles.Admin, true, "Server anlegen und entfernen, Install-Befehl, DNS, Agent-Update", "Add and remove servers, create install commands, DNS records, order agent updates."),
         new(UsersRead, Roles.Admin, false, "Benutzer und Rollen lesen", "List users and their roles."),
         new(UsersWrite, Roles.Admin, true, "Benutzer einladen, Rollen ändern, löschen", "Invite users (one-time codes), change roles, delete users."),
@@ -52,8 +55,11 @@ public static class ApiScopes
     /// <summary>Scopes of the "read" preset that this role may hold.</summary>
     public static IReadOnlyList<string> ReadPreset(string role) => All.Where(s => !s.Write && Allows(role, s.Name)).Select(s => s.Name).ToArray();
 
-    /// <summary>Every scope this role may hold ("read/write" preset).</summary>
-    public static IReadOnlyList<string> FullPreset(string role) => All.Where(s => Allows(role, s.Name)).Select(s => s.Name).ToArray();
+    /// <summary>The "read/write" preset: every scope this role may hold except production:control, which is only given on purpose.</summary>
+    public static IReadOnlyList<string> WritePreset(string role) => All.Where(s => s.Name != ProductionControl && Allows(role, s.Name)).Select(s => s.Name).ToArray();
+
+    /// <summary>Every scope this role may hold.</summary>
+    public static IReadOnlyList<string> AllowedFor(string role) => All.Where(s => Allows(role, s.Name)).Select(s => s.Name).ToArray();
 
     public static string[] Parse(string? value) =>
         (value ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct().ToArray();

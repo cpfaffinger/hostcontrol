@@ -28,7 +28,7 @@
             <a class="row-item row-link" href="/Servers/@s.Id">
                 <span class="server-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01" /></svg></span>
                 <div class="grow">
-                    <div class="row-title">@s.Name</div>
+                    <div class="row-title">@s.Name@if (s.Production) { <text> </text><span class="badge prd">Produktion</span> }</div>
                     <div class="row-meta wrap-any">@s.AgentUrl · @(s.Arch ?? "–") · Agent @(s.AgentVersion ?? "–") · zuletzt erreicht @Display.Ago(s.LastSeenAt)</div>
                 </div>
                 @if (s.IsEnrolled && Model.BuildOf(s) is { State: AgentBuildState.Outdated or AgentBuildState.Updating or AgentBuildState.Failed or AgentBuildState.Unsupported } build)

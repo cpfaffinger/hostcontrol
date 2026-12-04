@@ -23,7 +23,21 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
     /// <summary>Lowest free backup slot, or null when all ten are used.</summary>
     public int? FreeSlot => Detail is null ? null : Enumerable.Range(0, 10).Cast<int?>().FirstOrDefault(s => Detail.Backups.All(b => b.Slot != s));
 
-    public bool NeedsConfirm(string action) => action == "backup-restore" || Detail?.Summary.Profile == "prd" && action is "stop" or "restart";
+    public bool IsProduction => Server is not null && ProductionRules.IsProduction(Server, Detail?.Summary.Profile);
+
+    public bool NeedsConfirm(string action) => action == "backup-restore" || IsProduction && ProductionRules.NeedsConfirmation(action);
+
+    /// <summary>What the agent allows, minus what the hub forbids on a production server.</summary>
+    public bool Allows(string action) =>
+        Detail is not null && Detail.AllowedActions.Contains(action) && !(Server!.Production && action == "backup-delete");
+
+    /// <summary>German message when the production rules of the server refuse the action, else null.</summary>
+    private string? Refused(string action, string? confirm) => ProductionRules.Check(Server!, Name, action, confirm) switch
+    {
+        ProductionRules.Refusal.DeleteForbidden => $"Auf dem Produktionsserver {Server!.Name} werden keine Backups gelöscht.",
+        ProductionRules.Refusal.NeedsConfirmation => "Produktionsserver: zur Bestätigung den Unit-Namen eingeben.",
+        _ => null,
+    };
 
     public async Task<IActionResult> OnGetAsync(string? job)
     {
@@ -63,6 +77,11 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         if (!await LoadServerAsync()) return NotFound();
         if (!Roles.CanOperate(User)) return Forbid();
         if (action is not ("start" or "stop" or "restart")) return BadRequest();
+        if (Refused(action, confirm) is { } refusedAction)
+        {
+            TempData["FlashError"] = refusedAction;
+            return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name });
+        }
         var r = await agents.SendAsync(Server!, HttpMethod.Post, $"{UnitPath}/{action}", new ActionRequest(confirm?.Trim()),
             ProtocolJson.Default.JobInfo, HttpContext.RequestAborted);
         return await AfterJobAsync(action, r);
@@ -73,6 +92,11 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         if (!await LoadServerAsync()) return NotFound();
         if (!Roles.CanOperate(User)) return Forbid();
         if (slot is < 0 or > 9 || op is not ("save" or "restore")) return BadRequest();
+        if (Refused($"backup-{op}", confirm) is { } refusedBackup)
+        {
+            TempData["FlashError"] = refusedBackup;
+            return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name });
+        }
         var r = await agents.SendAsync(Server!, HttpMethod.Post, $"{UnitPath}/backups/{slot}/{op}", new ActionRequest(confirm?.Trim()),
             ProtocolJson.Default.JobInfo, HttpContext.RequestAborted);
         return await AfterJobAsync($"backup-{op} {slot}", r);
@@ -83,6 +107,11 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         if (!await LoadServerAsync()) return NotFound();
         if (!Roles.CanOperate(User)) return Forbid();
         if (slot is < 0 or > 9) return BadRequest();
+        if (Refused("backup-delete", null) is { } refusedDelete)
+        {
+            TempData["FlashError"] = refusedDelete;
+            return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name });
+        }
         var r = await agents.SendAsync(Server!, HttpMethod.Delete, $"{UnitPath}/backups/{slot}", null, ProtocolJson.Default.ErrorResult, HttpContext.RequestAborted);
         await audit.WriteAsync($"backup-delete {slot}", r.Ok, server: Server!.Name, unit: UnitLabel, detail: r.Ok ? r.Value?.Error : r.Error);
         if (r.Ok) TempData["Flash"] = $"Backup {slot}: {r.Value?.Error}";
