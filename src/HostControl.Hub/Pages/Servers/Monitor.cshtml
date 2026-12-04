@@ -55,7 +55,8 @@
                     <text>Der pulseservice-Cron ist aus. </text>
                 }
                 <code>/etc/pulseservice.conf</code> hat @pulse.Checks.Count @(pulse.Checks.Count == 1 ? "Prüfung, die" : "Prüfungen, die") zu Units dieses Servers @(pulse.Checks.Count == 1 ? "passt" : "passen").
-                @if (pulse.Unmapped.Count > 0) { <text>@pulse.Unmapped.Count Einträge starten etwas anderes als eine Unit und werden nicht übernommen:</text> }
+                @if (pulse.Unmapped.Count > 0) { <text>@pulse.Unmapped.Count Einträge starten etwas anderes als eine Unit. Deshalb lässt der Hub pulseservice hier an, statt es automatisch abzulösen – diese Dienste am besten als <code>docker-compose@@</code>-Projekt einrichten:</text> }
+                else if (pulse.CronActive) { <text>Der Hub übernimmt das in der nächsten Minute von selbst (Prüfungen übernehmen, Überwachung an, Cron aus).</text> }
             </p>
             @if (pulse.Unmapped.Count > 0)
             {

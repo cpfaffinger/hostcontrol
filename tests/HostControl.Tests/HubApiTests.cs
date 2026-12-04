@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HostControl.Tests;
 
@@ -54,7 +55,10 @@ public sealed class HubApiTests : IAsyncLifetime
             StagesRoot = stages,
             ComposeRoot = compose,
         };
-        _agent = AgentHost.Build(new AgentState(config, _agentKey), _runner, [], monitor: new MonitorOptions(Directory.CreateDirectory(Path.Combine(_root, "monitor")).FullName));
+        _agent = AgentHost.Build(new AgentState(config, _agentKey), _runner, [], monitor: new MonitorOptions(Directory.CreateDirectory(Path.Combine(_root, "monitor")).FullName)
+        {
+            PulseserviceConfig = Path.Combine(_root, "pulseservice.conf"),
+        });
         await _agent.StartAsync();
 
         var hubPort = AgentRoundTripTests.FreePort();
@@ -397,6 +401,44 @@ public sealed class HubApiTests : IAsyncLifetime
         Assert.Equal(["monitor-recovered", "monitor-restarted", "monitor-settings", "monitor-settings"], entries!.Select(e => e.Action));
         Assert.Equal("monitor", entries[1].User);
         Assert.Equal("dockerweb/shop", entries[1].Unit);
+    }
+
+    [Fact]
+    public async Task Hub_retires_pulseservice_by_itself_only_when_every_entry_is_a_unit()
+    {
+        const string cron = "*/5 * * * * /usr/local/bin/pulseservice.sh >> /var/log/pulseservice.log 2>&1\n";
+        _runner.Crontab = cron;
+        var conf = Path.Combine(_root, "pulseservice.conf");
+        File.WriteAllText(conf, "[shop]\nurl=http://127.0.0.1:1/health\ncommand=systemctl restart dockerweb@shop.service\n" +
+                                "[bridge]\nurl=http://127.0.0.1:2/\ncommand=systemctl restart fiskus-bridge.service\n");
+        MonitorRefreshService Service() => new(_hub!.Services.GetRequiredService<MonitorCache>(), _hub.Services.GetRequiredService<IServiceScopeFactory>(),
+            _hub.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<HubOptions>>(), NullLogger<MonitorRefreshService>.Instance);
+        var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.AuditRead]));
+
+        // fiskus-bridge.service is no unit: switching pulseservice off would leave it unwatched.
+        await Service().RunOnceAsync(default);
+        Assert.Equal(cron, _runner.Crontab);
+        Assert.False((await admin.GetFromJsonAsync<MonitorStatus>("servers/web1/monitor"))!.Settings.Enabled);
+        var refused = (await admin.GetFromJsonAsync<List<ApiAuditEntry>>("audit?action=pulseservice-takeover"))!.Single();
+        Assert.False(refused.Success);
+        Assert.Contains("fiskus-bridge.service", refused.Detail);
+
+        File.WriteAllText(conf, "[shop]\nurl=http://127.0.0.1:1/health\ncommand=systemctl restart dockerweb@shop.service\n");
+        await Service().RunOnceAsync(default);
+        Assert.StartsWith("#hostcontrol-off# */5", _runner.Crontab);
+        var status = (await admin.GetFromJsonAsync<MonitorStatus>("servers/web1/monitor"))!;
+        Assert.True(status.Settings.Enabled);
+        Assert.Equal("http://127.0.0.1:1/health", status.Settings.Checks!.Single(c => c.Unit == "dockerweb/shop").Url);
+        Assert.Equal(["ops@example.com"], status.Settings.MailTo);
+        Assert.False(status.Pulseservice!.CronActive);
+        var done = (await admin.GetFromJsonAsync<List<ApiAuditEntry>>("audit?action=pulseservice-takeover"))!.First();
+        Assert.True(done.Success);
+        Assert.Equal("auto", done.User);
+
+        // Nothing more to do in the next round.
+        var calls = _runner.Calls.Count(c => c.StartsWith("crontab -u", StringComparison.Ordinal));
+        await Service().RunOnceAsync(default);
+        Assert.Equal(calls, _runner.Calls.Count(c => c.StartsWith("crontab -u", StringComparison.Ordinal)));
     }
 
     [Fact]
