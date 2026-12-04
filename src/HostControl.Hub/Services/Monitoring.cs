@@ -72,7 +72,7 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
     public static MonitorSettings MergePulseservice(MonitorSettings settings, PulseserviceInfo pulse)
     {
         var checks = (settings.Checks ?? []).Where(c => pulse.Checks.All(p => p.Unit != c.Unit)).ToList();
-        checks.AddRange(pulse.Checks.Select(p => new MonitorCheck(p.Unit, p.Url, AutoRestart: true, Enabled: true)));
+        checks.AddRange(pulse.Checks.Select(p => new MonitorCheck(p.Unit, p.Url, AutoRestart: true, Enabled: true, MoreUrls: p.MoreUrls)));
         return settings with { Enabled = true, Checks = checks.OrderBy(c => c.Unit, StringComparer.Ordinal).ToList() };
     }
 

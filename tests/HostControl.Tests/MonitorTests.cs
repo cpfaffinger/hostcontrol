@@ -164,6 +164,31 @@ public sealed class MonitorTests : IDisposable
     }
 
     [Fact]
+    public async Task All_urls_of_a_unit_must_answer()
+    {
+        await using var app = WebApplication.CreateSlimBuilder().Build();
+        var ingestUp = true;
+        var url = $"http://127.0.0.1:{AgentRoundTripTests.FreePort()}";
+        app.Urls.Add(url);
+        app.MapGet("/web", () => Results.Ok());
+        app.MapGet("/ingest", () => ingestUp ? Results.Ok() : Results.StatusCode(502));
+        await app.StartAsync();
+        Configure(new MonitorSettings(Enabled: true, WatchAll: false,
+            Checks: [new MonitorCheck("compose/wiki", url + "/web", AutoRestart: false, MoreUrls: [url + "/ingest", url + "/web"])]));
+
+        await _monitor.RunOnceAsync(default);
+        var wiki = Unit("compose/wiki");
+        Assert.Equal(("ok", "url"), (wiki.Status, wiki.Mode));
+        Assert.Equal([url + "/ingest"], wiki.MoreUrls); // the duplicate is gone
+
+        ingestUp = false;
+        await _monitor.RunOnceAsync(default);
+        wiki = Unit("compose/wiki");
+        Assert.Equal("failing", wiki.Status);
+        Assert.Equal($"{url}/ingest: HTTP 502", wiki.Detail);
+    }
+
+    [Fact]
     public void Settings_are_checked()
     {
         Assert.Equal("intervalSeconds must be 60-3600", UnitMonitor.Normalize(new MonitorSettings(IntervalSeconds: 5)).Error);
@@ -171,6 +196,9 @@ public sealed class MonitorTests : IDisposable
         Assert.Contains("kind/name", UnitMonitor.Normalize(new MonitorSettings(Checks: [new MonitorCheck("shop")])).Error);
         Assert.Contains("http(s)", UnitMonitor.Normalize(new MonitorSettings(Checks: [new MonitorCheck("dockerweb/shop", "file:///etc/passwd")])).Error);
         Assert.Contains("twice", UnitMonitor.Normalize(new MonitorSettings(Checks: [new MonitorCheck("dockerweb/shop"), new MonitorCheck("dockerweb/shop")])).Error);
+        Assert.Contains("http(s)", UnitMonitor.Normalize(new MonitorSettings(Checks: [new MonitorCheck("dockerweb/shop", "http://127.0.0.1/", MoreUrls: ["ftp://x"])])).Error);
+        Assert.Contains("at most 10", UnitMonitor.Normalize(new MonitorSettings(Checks: [new MonitorCheck("dockerweb/shop", "http://127.0.0.1/0",
+            MoreUrls: [.. Enumerable.Range(1, 10).Select(i => $"http://127.0.0.1/{i}")])])).Error);
         var (s, _) = UnitMonitor.Normalize(new MonitorSettings(MailTo: [" a@example.com ", "A@example.com", ""], MailFrom: "{host}@example.com"));
         Assert.Equal(["a@example.com"], s!.MailTo);
     }
@@ -181,11 +209,13 @@ public sealed class MonitorTests : IDisposable
         var form = new HostControl.Hub.Pages.Servers.MonitorModel.SettingsForm { Enabled = true, IntervalMinutes = 5, MailTo = "a@example.com; b@example.com" };
         HostControl.Hub.Pages.Servers.MonitorModel.RowForm Row(string unit, string mode, string? url = null, bool auto = true) => new() { Unit = unit, Mode = mode, Url = url, AutoRestart = auto };
         var (s, error) = HostControl.Hub.Pages.Servers.MonitorModel.Build(form,
-            [Row("dockerweb/a", "containers"), Row("dockerweb/b", "url", " http://127.0.0.1:28001/health.php "), Row("compose/c", "off"), Row("compose/d", "containers", auto: false)]);
+            [Row("dockerweb/a", "containers"), Row("dockerweb/b", "url", " http://127.0.0.1:28001/health.php "), Row("compose/c", "off"), Row("compose/d", "containers", auto: false),
+             Row("compose/e", "url", "http://127.0.0.1:5000/api/health, http://127.0.0.1:5001/api/health")]);
         Assert.Null(error);
         Assert.Equal(300, s!.IntervalSeconds);
         Assert.Equal(["a@example.com", "b@example.com"], s.MailTo);
-        Assert.Equal(["dockerweb/b url", "compose/c off", "compose/d no-restart"],
+        Assert.Equal(["http://127.0.0.1:5000/api/health", "http://127.0.0.1:5001/api/health"], MonitorCheck.AllUrls(s.Checks!.Single(c => c.Unit == "compose/e")));
+        Assert.Equal(["dockerweb/b url", "compose/c off", "compose/d no-restart", "compose/e url"],
             s.Checks!.Select(c => $"{c.Unit} {(!c.Enabled ? "off" : c.Url is not null ? "url" : !c.AutoRestart ? "no-restart" : "?")}"));
         Assert.Equal("http://127.0.0.1:28001/health.php", s.Checks![0].Url);
         Assert.Contains("Adresse", HostControl.Hub.Pages.Servers.MonitorModel.Build(form, [Row("dockerweb/b", "url")]).Error);
@@ -204,6 +234,10 @@ public sealed class MonitorTests : IDisposable
             url=http://127.0.0.1:33004/healthz
             command=systemctl restart docker-compose@wiki.service
 
+            [compose_wiki_ingest]
+            url=http://127.0.0.1:33005/api/health
+            command=systemctl restart docker-compose@wiki.service
+
             [gone]
             url=http://127.0.0.1:28009/
             command=systemctl restart dockerweb@old_stage.service
@@ -217,7 +251,8 @@ public sealed class MonitorTests : IDisposable
         var info = await _pulse.ReadAsync(default);
         Assert.NotNull(info);
         Assert.True(info.CronActive);
-        Assert.Equal(["dockerweb/shop http://127.0.0.1:28001/health.php", "compose/wiki http://127.0.0.1:33004/healthz"], info.Checks.Select(c => $"{c.Unit} {c.Url}"));
+        Assert.Equal(["dockerweb/shop http://127.0.0.1:28001/health.php", "compose/wiki http://127.0.0.1:33004/healthz http://127.0.0.1:33005/api/health"],
+            info.Checks.Select(c => $"{c.Unit} {string.Join(' ', MonitorCheck.AllUrls(c))}"));
         Assert.Equal(2, info.Unmapped.Count);
 
         var (ok, text) = await _pulse.SetCronAsync(false, default);

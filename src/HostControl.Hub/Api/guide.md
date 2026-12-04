@@ -105,7 +105,7 @@ Compare builds by `info.revision` (commit id); `info.version` changes only with 
 ## Monitoring
 
 Every agent watches the units of its host itself, also while the hub is down (`GET /servers/{server}/monitor`).
-A unit is checked by a local `url` (must answer 2xx) or, without one, by its containers (running, not
+A unit is checked by a local `url` plus optional `moreUrls` (all must answer 2xx) or, without any, by its containers (running, not
 `unhealthy`). After `attempts` failures in a row the agent restarts it through its systemd service, at most
 `maxRestarts` times per `restartWindowMinutes`, and mails `mailTo`. `units[].status`:
 

@@ -83,8 +83,10 @@ public sealed class MonitorModel(HubDbContext db, MonitorService monitors, UnitC
         Rows = list.OrderBy(l => l.Kind).ThenBy(l => l.Name, StringComparer.Ordinal).Select(l =>
         {
             var c = checks.GetValueOrDefault(l.Key);
-            var mode = c is null ? (s.WatchAll ? "containers" : "off") : !c.Enabled ? "off" : c.Url is null ? "containers" : "url";
-            return new Row(l.Key, l.Kind, l.Name, l.Hostname, mode, c?.Url, c?.AutoRestart ?? true, Status.Units.FirstOrDefault(u => u.Unit == l.Key));
+            var urls = c is null ? [] : MonitorCheck.AllUrls(c);
+            var mode = c is null ? (s.WatchAll ? "containers" : "off") : !c.Enabled ? "off" : urls.Count == 0 ? "containers" : "url";
+            return new Row(l.Key, l.Kind, l.Name, l.Hostname, mode, urls.Count == 0 ? null : string.Join(" ", urls), c?.AutoRestart ?? true,
+                Status.Units.FirstOrDefault(u => u.Unit == l.Key));
         }).ToList();
         return true;
     }
@@ -114,13 +116,14 @@ public sealed class MonitorModel(HubDbContext db, MonitorService monitors, UnitC
         var checks = new List<MonitorCheck>();
         foreach (var r in rows)
         {
-            var url = string.IsNullOrWhiteSpace(r.Url) ? null : r.Url.Trim();
+            // Several URLs are separated by spaces, commas or line breaks; all of them must answer.
+            var urls = (r.Url ?? "").Split([' ', ',', ';', '\n', '\r', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             switch (r.Mode)
             {
-                case "url" when url is null:
+                case "url" when urls.Length == 0:
                     return (null, $"{r.Unit}: für die URL-Prüfung eine Adresse eintragen, z. B. http://127.0.0.1:28001/health.php");
                 case "url":
-                    checks.Add(new MonitorCheck(r.Unit, url, r.AutoRestart));
+                    checks.Add(new MonitorCheck(r.Unit, urls[0], r.AutoRestart, MoreUrls: urls.Length > 1 ? urls[1..] : null));
                     break;
                 case "off":
                     if (f.WatchAll) checks.Add(new MonitorCheck(r.Unit, null, r.AutoRestart, Enabled: false));
