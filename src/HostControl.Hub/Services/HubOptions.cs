@@ -30,6 +30,12 @@ public sealed class HubOptions
     /// </summary>
     public int AgentProductionUpdateDelayMinutes { get; set; } = 60;
 
+    /// <summary>
+    /// Seconds between two background refreshes of all servers' unit lists (the overview shows them at once and
+    /// reloads older ones per server). 0: no background refresh.
+    /// </summary>
+    public int UnitRefreshSeconds { get; set; } = 60;
+
     /// <summary>Directory for Data Protection keys (must survive container updates).</summary>
     public string DataPath { get; set; } = "/data";
 

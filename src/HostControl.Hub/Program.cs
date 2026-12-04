@@ -99,6 +99,8 @@ builder.Services.AddSingleton<JobAuditTracker>();
 builder.Services.AddSingleton(new AgentBinaries());
 builder.Services.AddSingleton<AgentUpdater>();
 builder.Services.AddHostedService<AgentAutoUpdateService>();
+builder.Services.AddSingleton<UnitCache>();
+builder.Services.AddHostedService<UnitRefreshService>();
 builder.Services.AddScoped<InviteService>();
 builder.Services.AddScoped<ServerService>();
 builder.Services.AddScoped<DnsService>();

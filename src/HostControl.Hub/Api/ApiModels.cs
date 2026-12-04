@@ -51,7 +51,8 @@ public sealed record ApiServerUnits(
     string Server,
     Guid ServerId,
     [property: Description("Null when the server is not enrolled or its agent did not answer (see error).")] IReadOnlyList<UnitSummary>? Units,
-    [property: Description("Why the units are missing; null on success.")] string? Error);
+    [property: Description("Why the units are missing; null on success.")] string? Error,
+    [property: Description("When the hub got this list from the agent; null for servers that are not enrolled.")] DateTimeOffset? FetchedAt);
 
 public sealed record ApiAddServerRequest(
     [property: Description("Server name: lower-case letters, digits and '-', at most 63 characters.")] string Name,

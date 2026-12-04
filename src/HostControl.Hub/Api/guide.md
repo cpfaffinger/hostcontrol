@@ -102,8 +102,10 @@ Compare builds by `info.revision` (commit id); `info.version` changes only with 
 
 In the workflows, paths are relative to `/api/v1`.
 
-**Overview**: `GET /units` lists the units of all servers in one call (agents that do not answer within 8 s show
-`units: null` and an `error`). Lists are never paged. To look at one unit you know by name, call `getUnit`
+**Overview**: `GET /units` lists the units of all servers in one call. The hub keeps these lists and refreshes
+them every minute; the answer is at most `maxAge` seconds old (default 15, `fetchedAt` per server, `maxAge=0`
+asks every agent now). Agents that do not answer within 8 s show `units: null` and an `error`. For the current
+state of one unit, e.g. after an action, call `getUnit`, which always asks the agent. Lists are never paged. To look at one unit you know by name, call `getUnit`
 directly: `GET /servers/{server}/units/{kind}/{name}`.
 
 **Restart a unit and wait for it**

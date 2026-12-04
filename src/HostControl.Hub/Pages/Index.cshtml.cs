@@ -1,50 +1,45 @@
 using HostControl.Hub.Data;
 using HostControl.Hub.Services;
 using HostControl.Protocol;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.EntityFrameworkCore;
 
 namespace HostControl.Hub.Pages;
 
-public sealed class IndexModel(HubDbContext db, AgentClient agents) : PageModel
+/// <summary>
+/// The overview answers at once from the hub's unit lists (<see cref="UnitCache"/>) and does not wait for any agent.
+/// Lists older than <see cref="MaxAge"/> are reloaded by the browser, every server on its own (handler "Server"),
+/// so a slow or dead agent delays only its own card.
+/// </summary>
+public sealed class IndexModel(HubDbContext db, UnitCache cache) : PageModel
 {
-    /// <summary>
-    /// How long the overview waits for the agents. All are asked at once, so one dead agent (behind Cloudflare it
-    /// may take 15 s and more to fail) delays the page by this much at most and the others still show.
-    /// </summary>
-    private static readonly TimeSpan AgentWait = TimeSpan.FromSeconds(8);
+    public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(20);
 
-    public sealed record Row(Server Server, List<UnitSummary>? Units, string? Error);
+    public sealed record Row(Server Server, UnitSnapshot? Snapshot)
+    {
+        public IReadOnlyList<UnitSummary>? Units => Snapshot?.Units;
+        public string? Error => Server.IsEnrolled ? Snapshot?.Error : null;
+        /// <summary>No list yet: the card shows a placeholder until the browser has loaded it.</summary>
+        public bool Loading => Server.IsEnrolled && Snapshot is null;
+        public bool Stale => Server.IsEnrolled && (Snapshot is null || Snapshot.Age > MaxAge);
+        public bool Connected => Server.IsEnrolled && Snapshot is { Error: null };
+    }
 
     public List<Row> Rows { get; private set; } = [];
 
     public async Task OnGetAsync()
     {
         var servers = await db.Servers.AsNoTracking().OrderBy(s => s.Name).ToListAsync();
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted);
-        cts.CancelAfter(AgentWait);
-        var tasks = servers.Select(async s =>
-        {
-            if (!s.IsEnrolled) return new Row(s, null, null);
-            var r = await agents.GetAsync(s, "v1/units", ProtocolJson.Default.ListUnitSummary, cts.Token);
-            return new Row(s, r.Value, r.Ok ? null : r.Error);
-        }).ToList();
-        Rows = (await Task.WhenAll(tasks)).ToList();
+        Rows = servers.Select(s => new Row(s, cache.Get(s.Id))).ToList();
+    }
 
-        // A user who left the page cut the requests short: that says nothing about the agents.
-        if (HttpContext.RequestAborted.IsCancellationRequested) return;
-
-        // Update only the two fields, row by row: a server deleted meanwhile must not fail the page.
-        var now = DateTimeOffset.UtcNow;
-        foreach (var row in Rows.Where(r => r.Server.IsEnrolled))
-        {
-            row.Server.LastError = row.Error;
-            if (row.Error is null) row.Server.LastSeenAt = now;
-            var id = row.Server.Id;
-            if (row.Error is null)
-                await db.Servers.Where(s => s.Id == id).ExecuteUpdateAsync(u => u.SetProperty(s => s.LastError, (string?)null).SetProperty(s => s.LastSeenAt, now));
-            else
-                await db.Servers.Where(s => s.Id == id).ExecuteUpdateAsync(u => u.SetProperty(s => s.LastError, row.Error));
-        }
+    /// <summary>One server's card, with a list at most <see cref="MaxAge"/> old (fetched now if needed).</summary>
+    public async Task<IActionResult> OnGetServerAsync(Guid id)
+    {
+        var server = await db.Servers.AsNoTracking().FirstOrDefaultAsync(s => s.Id == id);
+        if (server is null) return NotFound();
+        var snapshot = server.IsEnrolled ? await cache.GetAsync(id, MaxAge, HttpContext.RequestAborted) : null;
+        return Partial("_ServerCard", new Row(server, snapshot));
     }
 }

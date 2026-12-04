@@ -1,0 +1,143 @@
+using System.Collections.Concurrent;
+using HostControl.Hub.Data;
+using HostControl.Protocol;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+
+namespace HostControl.Hub.Services;
+
+/// <summary>What the hub last learned about the units of one server.</summary>
+/// <param name="Units">Null when the agent did not answer (see <paramref name="Error"/>).</param>
+public sealed record UnitSnapshot(IReadOnlyList<UnitSummary>? Units, string? Error, DateTimeOffset FetchedAt)
+{
+    public TimeSpan Age => DateTimeOffset.UtcNow - FetchedAt;
+}
+
+/// <summary>
+/// Unit lists of all servers, kept by the hub so that the overview does not wait for every agent on every view.
+/// Readers ask for a maximum age; an older list is fetched again, once per server however many readers ask at the
+/// same time (they all wait for the same call). <see cref="UnitRefreshService"/> keeps the lists warm.
+/// </summary>
+public sealed class UnitCache(IServiceScopeFactory scopes, ILogger<UnitCache> log)
+{
+    /// <summary>How long one fetch waits for an agent. A dead agent behind Cloudflare can take far longer to fail.</summary>
+    public static readonly TimeSpan AgentWait = TimeSpan.FromSeconds(8);
+
+    private readonly ConcurrentDictionary<Guid, UnitSnapshot> _snapshots = new();
+    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _gates = new();
+
+    public UnitSnapshot? Get(Guid serverId) => _snapshots.GetValueOrDefault(serverId);
+
+    /// <summary>
+    /// The cached list when it is at most <paramref name="maxAge"/> old, else a fresh one. Readers of the same
+    /// server queue up: whoever comes after a fetch that started after their own request takes its result.
+    /// </summary>
+    public async Task<UnitSnapshot> GetAsync(Guid serverId, TimeSpan maxAge, CancellationToken ct)
+    {
+        var asked = DateTimeOffset.UtcNow;
+        if (Get(serverId) is { } known && known.Age <= maxAge) return known;
+        var gate = _gates.GetOrAdd(serverId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (Get(serverId) is { } meanwhile && (meanwhile.Age <= maxAge || meanwhile.FetchedAt >= asked)) return meanwhile;
+            // Not bound to the reader: a fetch that has started finishes for those who wait behind it.
+            return await FetchAsync(serverId);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>The server's units changed (an action ran): the next reader fetches them again, the old list stays visible meanwhile.</summary>
+    public void Invalidate(Guid serverId)
+    {
+        if (_snapshots.TryGetValue(serverId, out var known))
+            _snapshots.TryUpdate(serverId, known with { FetchedAt = DateTimeOffset.MinValue }, known);
+    }
+
+    public void Forget(Guid serverId) => _snapshots.TryRemove(serverId, out _);
+
+    private async Task<UnitSnapshot> FetchAsync(Guid serverId)
+    {
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+            var server = await db.Servers.FirstOrDefaultAsync(s => s.Id == serverId);
+            if (server is null)
+            {
+                Forget(serverId);
+                return new UnitSnapshot(null, "server not found", DateTimeOffset.UtcNow);
+            }
+            if (!server.IsEnrolled) return Store(serverId, new UnitSnapshot(null, "not enrolled yet", DateTimeOffset.UtcNow));
+
+            using var timeout = new CancellationTokenSource(AgentWait);
+            var agents = scope.ServiceProvider.GetRequiredService<AgentClient>();
+            var r = await agents.GetAsync(server, "v1/units", ProtocolJson.Default.ListUnitSummary, timeout.Token);
+            var now = DateTimeOffset.UtcNow;
+            var snapshot = new UnitSnapshot(r.Ok ? r.Value : null, r.Ok ? null : r.Error ?? "agent error", now);
+
+            // The overview shows when an agent was last reached and why not.
+            server.LastError = snapshot.Error;
+            if (snapshot.Error is null) server.LastSeenAt = now;
+            try
+            {
+                await db.SaveChangesAsync();
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                // deleted meanwhile
+            }
+            return Store(serverId, snapshot);
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "unit list of server {Server} failed", serverId);
+            return Store(serverId, new UnitSnapshot(null, "hub error: " + ex.Message, DateTimeOffset.UtcNow));
+        }
+    }
+
+    private UnitSnapshot Store(Guid serverId, UnitSnapshot snapshot) => _snapshots[serverId] = snapshot;
+}
+
+/// <summary>Refreshes the unit lists of all enrolled servers in the background, so the overview opens with a recent state.</summary>
+public sealed class UnitRefreshService(UnitCache cache, IServiceScopeFactory scopes, IOptions<HubOptions> options, ILogger<UnitRefreshService> log)
+    : BackgroundService
+{
+    private const int Concurrency = 8;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var interval = TimeSpan.FromSeconds(options.Value.UnitRefreshSeconds);
+        if (interval <= TimeSpan.Zero) return;
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try
+                {
+                    List<Guid> ids;
+                    await using (var scope = scopes.CreateAsyncScope())
+                        ids = await scope.ServiceProvider.GetRequiredService<HubDbContext>().Servers
+                            .Where(s => s.AgentPublicKeyPem != null).Select(s => s.Id).ToListAsync(stoppingToken);
+                    // Slightly below the interval: a list a viewer fetched a moment ago is not fetched again.
+                    var maxAge = interval * 0.8;
+                    await Parallel.ForEachAsync(ids, new ParallelOptions { MaxDegreeOfParallelism = Concurrency, CancellationToken = stoppingToken },
+                        async (id, ct) => await cache.GetAsync(id, maxAge, ct));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    log.LogWarning(ex, "background refresh of the unit lists failed");
+                }
+                await Task.Delay(interval, stoppingToken);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // hub is shutting down
+        }
+    }
+}

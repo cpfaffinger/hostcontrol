@@ -27,6 +27,7 @@ public sealed class HubApiTests : IAsyncLifetime
     private readonly AgentRoundTripTests.FakeRunner _runner = new();
     private readonly Guid _web1 = Guid.NewGuid();
     private readonly Guid _web2 = Guid.NewGuid();
+    private readonly Guid _down = Guid.NewGuid();
     private WebApplication? _agent;
     private WebApplication? _hub;
     private string _base = "";
@@ -80,6 +81,7 @@ public sealed class HubApiTests : IAsyncLifetime
         s.AddSingleton<JobAuditTracker>();
         s.AddSingleton(new AgentBinaries(Path.Combine(_root, "shipped")));
         s.AddSingleton<AgentUpdater>();
+        s.AddSingleton<UnitCache>();
         s.AddHubApi(options);
         _hub = builder.Build();
         _hub.UseRouting();
@@ -104,7 +106,7 @@ public sealed class HubApiTests : IAsyncLifetime
         db.Servers.Add(new Server { Id = _web1, Name = "web1", AgentUrl = $"http://127.0.0.1:{agentPort}", AgentPublicKeyPem = Signing.ExportPublicPem(_agentKey) });
         db.Servers.Add(new Server { Id = _web2, Name = "web2", AgentUrl = "https://web2-agent.example.com" });
         // Enrolled, but nothing listens on its port: an agent that is down or restarting.
-        db.Servers.Add(new Server { Name = "down", AgentUrl = $"http://127.0.0.1:{AgentRoundTripTests.FreePort()}", AgentPublicKeyPem = Signing.ExportPublicPem(_agentKey) });
+        db.Servers.Add(new Server { Id = _down, Name = "down", AgentUrl = $"http://127.0.0.1:{AgentRoundTripTests.FreePort()}", AgentPublicKeyPem = Signing.ExportPublicPem(_agentKey) });
         await db.SaveChangesAsync();
     }
 
@@ -207,6 +209,48 @@ public sealed class HubApiTests : IAsyncLifetime
         var audit = await http.GetFromJsonAsync<List<ApiAuditEntry>>("audit?server=web1");
         Assert.Contains(audit!, e => e.Action == "restart" && e.User == "olga [test]" && e.Unit == "dockerweb/stage01" && e.Success);
         Assert.Contains(audit!, e => e.Action == "restart-done" && e.Success && e.Detail == $"job {job.Id}, exit 0");
+    }
+
+    private int UnitListCalls()
+    {
+        lock (_runner.Calls) return _runner.Calls.Count(c => c == "docker ps -aq --no-trunc");
+    }
+
+    [Fact]
+    public async Task Unit_lists_come_from_the_hub_until_they_are_too_old()
+    {
+        var http = Client(await TokenAsync("vic", [ApiScopes.UnitsRead]));
+        var first = await http.GetFromJsonAsync<List<ApiServerUnits>>("units");
+        var calls = UnitListCalls();
+        Assert.Equal(1, calls);
+        Assert.NotNull(first!.Single(r => r.Server == "web1").FetchedAt);
+
+        // Within maxAge the hub answers from its list; maxAge=0 asks the agent again.
+        await http.GetFromJsonAsync<List<ApiServerUnits>>("units");
+        Assert.Equal(calls, UnitListCalls());
+        await http.GetFromJsonAsync<List<ApiServerUnits>>("units?maxAge=0");
+        Assert.Equal(calls + 1, UnitListCalls());
+
+        // An action makes the list stale at once.
+        _hub!.Services.GetRequiredService<UnitCache>().Invalidate(_web1);
+        await http.GetFromJsonAsync<List<ApiServerUnits>>("units");
+        Assert.Equal(calls + 2, UnitListCalls());
+    }
+
+    [Fact]
+    public async Task Readers_at_the_same_moment_share_one_agent_call()
+    {
+        var cache = _hub!.Services.GetRequiredService<UnitCache>();
+        var all = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => cache.GetAsync(_web1, TimeSpan.Zero, default)));
+        Assert.All(all, s => Assert.Null(s.Error));
+        Assert.Equal(1, UnitListCalls());
+
+        // An agent that does not answer gives an error in the list, the server shows it.
+        var down = await cache.GetAsync(_down, TimeSpan.Zero, default);
+        Assert.Null(down.Units);
+        Assert.NotNull(down.Error);
+        await using var scope = _hub.Services.CreateAsyncScope();
+        Assert.Equal(down.Error, (await scope.ServiceProvider.GetRequiredService<HubDbContext>().Servers.FindAsync(_down))!.LastError);
     }
 
     [Fact]

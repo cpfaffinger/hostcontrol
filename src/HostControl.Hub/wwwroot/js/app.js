@@ -57,14 +57,14 @@
         });
     });
 
-    // Collapsible groups (stages without containers).
-    document.querySelectorAll(".group-toggle").forEach(button => {
-        button.addEventListener("click", () => {
-            const target = document.getElementById(button.getAttribute("aria-controls"));
-            const open = button.getAttribute("aria-expanded") !== "true";
-            button.setAttribute("aria-expanded", String(open));
-            if (target) target.hidden = !open;
-        });
+    // Collapsible groups (stages without containers); delegated, the overview replaces its cards.
+    document.addEventListener("click", e => {
+        const button = e.target.closest?.(".group-toggle");
+        if (!button) return;
+        const target = document.getElementById(button.getAttribute("aria-controls"));
+        const open = button.getAttribute("aria-expanded") !== "true";
+        button.setAttribute("aria-expanded", String(open));
+        if (target) target.hidden = !open;
     });
 
     // Overview: search and scope (all / problem / stopped).
@@ -105,6 +105,59 @@
             apply();
         });
     });
+
+    // Overview: the page shows the hub's stored lists at once; each server card that is older is reloaded on its
+    // own (a slow agent delays only its card), and while the page is open every card is refreshed periodically.
+    const cardsBox = document.getElementById("server-cards");
+    if (cardsBox) {
+        const cards = () => [...cardsBox.querySelectorAll(".server-card[data-server]")];
+        const set = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = String(value); };
+        const recount = () => {
+            const rows = [...cardsBox.querySelectorAll(".unit-row")];
+            const count = key => rows.filter(r => r.dataset[key] === "1").length;
+            set("units-total", rows.length);
+            set("count-all", rows.length);
+            set("count-problem", count("problem"));
+            set("count-stopped", count("stopped"));
+            set("kpi-running", count("running"));
+            set("kpi-dormant", count("dormant"));
+            set("kpi-problems", count("problem"));
+            document.getElementById("kpi-problems")?.classList.toggle("bad", count("problem") > 0);
+            set("kpi-connected", cards().filter(c => c.dataset.connected === "1").length);
+        };
+        const reload = async card => {
+            if (card.dataset.loading === "1") return;
+            card.dataset.loading = "1";
+            card.classList.add("refreshing");
+            try {
+                const r = await fetch(cardsBox.dataset.live + encodeURIComponent(card.dataset.server), { credentials: "same-origin" });
+                if (!r.ok) return;
+                const template = document.createElement("template");
+                template.innerHTML = (await r.text()).trim();
+                const fresh = template.content.querySelector(".server-card");
+                if (!fresh) return;
+                // Keep a group the user opened open.
+                const opened = card.querySelector(".group-toggle[aria-expanded=true]");
+                if (opened) {
+                    const toggle = fresh.querySelector(".group-toggle");
+                    const target = toggle && fresh.querySelector("#" + CSS.escape(toggle.getAttribute("aria-controls")));
+                    if (toggle && target) { toggle.setAttribute("aria-expanded", "true"); target.hidden = false; }
+                }
+                card.replaceWith(fresh);
+                apply();
+                recount();
+            } catch {
+                // offline or the hub restarts: the next round tries again
+            } finally {
+                card.classList.remove("refreshing");
+                card.dataset.loading = "0";
+            }
+        };
+        cards().filter(c => c.dataset.refresh === "1").forEach(reload);
+        setInterval(() => {
+            if (!document.hidden) cards().filter(c => c.dataset.enrolled === "1").forEach(reload);
+        }, 30000);
+    }
 
     // Add server: suggest the agent URL from the name.
     const name = document.getElementById("name");
