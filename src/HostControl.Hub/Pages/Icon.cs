@@ -40,6 +40,8 @@ public static class Icon
         ["fingerprint"] = "<path d=\"M12 11v3c0 2.5-.7 4.8-2 6.7M8 14a4 4 0 0 1 8 0v1M7.2 7.5A7 7 0 0 1 19 12v2c0 1.4-.2 2.7-.5 4M5 12a7 7 0 0 1 .4-2.4M16 19.5c.4-.9.6-1.9.8-3\"/>",
         ["ban"] = "<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M5.7 5.7l12.6 12.6\"/>",
         ["user"] = "<circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 21a8 8 0 0 1 16 0\"/>",
+        ["unfold"] = "<path d=\"M7 15l5 5 5-5M7 9l5-5 5 5\"/>",
+        ["fold"] = "<path d=\"M7 20l5-5 5 5M7 4l5 5 5-5\"/>",
         ["server"] = "<rect x=\"3\" y=\"4\" width=\"18\" height=\"7\" rx=\"2\"/><rect x=\"3\" y=\"13\" width=\"18\" height=\"7\" rx=\"2\"/><path d=\"M7 7.5h.01M7 16.5h.01\"/>",
     };
 
