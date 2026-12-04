@@ -61,7 +61,8 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
         if (settings.Enabled && settings.MailTo is not { Count: > 0 } && o.MonitorMailToList.Count > 0) settings = settings with { MailTo = o.MonitorMailToList };
         if (string.IsNullOrWhiteSpace(settings.MailFrom) && !string.IsNullOrWhiteSpace(o.MonitorMailFrom)) settings = settings with { MailFrom = o.MonitorMailFrom };
         var r = await agents.SetMonitorAsync(server, settings, ct);
-        await audit.WriteAsync("monitor-settings", r.Ok, server: server.Name, detail: r.Ok ? auditDetail : r.Error);
+        var mail = settings.MailTo is { Count: > 0 } to ? string.Join(", ", to) : "–";
+        await audit.WriteAsync("monitor-settings", r.Ok, server: server.Name, detail: r.Ok ? $"{auditDetail}; Mail an {mail}" : r.Error);
         if (!r.Ok || r.Value is null) return (null, r.Error ?? "Agent nicht erreichbar", r.Status == 400);
         cache.Set(server.Id, r.Value);
         return (r.Value, null, false);

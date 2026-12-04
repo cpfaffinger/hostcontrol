@@ -196,8 +196,8 @@ else
                 <div class="mini-kpis mt">
                     <div><span>Überwacht</span><strong>@watched</strong></div>
                     <div><span>Gestört</span><strong class="@(mon.Problems > 0 ? "bad" : "")">@mon.Problems</strong></div>
-                    <div><span>Neustarts (Fenster)</span><strong>@st.Units.Sum(u => u.Restarts)</strong></div>
-                    <div><span>Letzte Runde</span><strong class="sm-text">@(st.LastRunAt is null ? "–" : Display.Ago(st.LastRunAt))</strong></div>
+                    <div title="automatische Neustarts im Neustart-Fenster"><span>Neustarts</span><strong>@st.Units.Sum(u => u.Restarts)</strong></div>
+                    <div><span>Geprüft</span><strong class="sm-text">@(st.LastRunAt is null ? "–" : Display.Ago(st.LastRunAt))</strong></div>
                 </div>
                 var trouble = st.Units.Where(u => Display.IsMonitorProblem(u.Status)).ToList();
                 @if (trouble.Count > 0)
@@ -235,7 +235,7 @@ else
                 <div class="mini-kpis mt">
                     <div><span>Units</span><strong>@ul.Count</strong></div>
                     <div><span>Laufen</span><strong class="ok">@ul.Count(u => u.State == "running")</strong></div>
-                    <div><span>Ohne Container</span><strong>@ul.Count(Display.IsDormant)</strong></div>
+                    <div title="Units ohne Container, systemd-Dienst nicht aktiv"><span>Inaktiv</span><strong>@ul.Count(Display.IsDormant)</strong></div>
                     <div><span>Auffällig</span><strong class="@(problemUnits.Count > 0 ? "bad" : "")">@problemUnits.Count</strong></div>
                 </div>
                 @if (problemUnits.Count > 0)
