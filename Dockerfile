@@ -8,10 +8,12 @@ COPY global.json Directory.Build.props Directory.Packages.props hostcontrol.slnx
 COPY src/HostControl.Protocol/HostControl.Protocol.csproj src/HostControl.Protocol/
 COPY src/HostControl.Agent/HostControl.Agent.csproj src/HostControl.Agent/
 COPY src/HostControl.Hub/HostControl.Hub.csproj src/HostControl.Hub/
-RUN dotnet restore src/HostControl.Hub/HostControl.Hub.csproj
+RUN dotnet restore src/HostControl.Hub/HostControl.Hub.csproj -r linux-x64 -p:PublishReadyToRun=true
 
 COPY src/ src/
-RUN dotnet publish src/HostControl.Hub -c Release --no-restore -o /out/hub \
+# ReadyToRun: precompiled code instead of JIT at start. On a loaded host the hub needed over 20 s of CPU to start,
+# and its first calls to the agents ran into their timeouts (the image is built for linux/amd64 only).
+RUN dotnet publish src/HostControl.Hub -c Release --no-restore -r linux-x64 --self-contained false -p:PublishReadyToRun=true -o /out/hub \
       -p:UseAppHost=false -p:Version=$VERSION -p:InformationalVersion=$VERSION+$REVISION \
  && for rid in linux-x64 linux-arm64; do \
       dotnet publish src/HostControl.Agent -c Release -r $rid -o /out/agent/$rid \

@@ -31,8 +31,9 @@
             </div>
             <div class="meta">
                 @if (row.Error is not null) { <span class="error-text">@row.Error</span> }
+                @if (row.ShowsLastKnown && row.Snapshot!.LastKnownAt is { } knownAt) { <span class="faint"> · zeigt den Stand von @knownAt.ToLocalTime().ToString("HH:mm:ss")</span> }
                 else if (!row.Loading) { <span>@DnsHost(s.AgentUrl) · @(s.Arch ?? "–") · Agent @(s.AgentVersion ?? "–")</span> }
-                @if (row.Snapshot is { } snap)
+                @if (row.Snapshot is { } snap && !row.ShowsLastKnown)
                 {
                     <span class="faint" title="Stand der Unit-Liste"> · Stand @snap.FetchedAt.ToLocalTime().ToString("HH:mm:ss")</span>
                 }

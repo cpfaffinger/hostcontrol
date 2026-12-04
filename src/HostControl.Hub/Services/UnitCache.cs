@@ -8,9 +8,27 @@ namespace HostControl.Hub.Services;
 
 /// <summary>What the hub last learned about the units of one server.</summary>
 /// <param name="Units">Null when the agent did not answer (see <paramref name="Error"/>).</param>
-public sealed record UnitSnapshot(IReadOnlyList<UnitSummary>? Units, string? Error, DateTimeOffset FetchedAt)
+/// <param name="LastKnownUnits">After a failed fetch: the list of the last successful one, for the web UI (not the API).</param>
+public sealed record UnitSnapshot(IReadOnlyList<UnitSummary>? Units, string? Error, DateTimeOffset FetchedAt,
+    IReadOnlyList<UnitSummary>? LastKnownUnits = null, DateTimeOffset? LastKnownAt = null)
 {
     public TimeSpan Age => DateTimeOffset.UtcNow - FetchedAt;
+}
+
+public static class HubStartup
+{
+    /// <summary>
+    /// Waits until the web host has started, and a little longer. Background work that starts earlier competes for
+    /// the CPU with the hub's own start (a loaded host needs well over 20 s for it) and runs into its timeouts.
+    /// </summary>
+    public static async Task WhenStartedAsync(IHostApplicationLifetime lifetime, TimeSpan extra, CancellationToken ct)
+    {
+        var started = new TaskCompletionSource();
+        await using (lifetime.ApplicationStarted.Register(() => started.TrySetResult()))
+        await using (ct.Register(() => started.TrySetCanceled(ct)))
+            await started.Task;
+        await Task.Delay(extra, ct);
+    }
 }
 
 /// <summary>
@@ -22,6 +40,7 @@ public sealed class UnitCache(IServiceScopeFactory scopes, IHostApplicationLifet
 {
     /// <summary>How long one fetch waits for an agent. A dead agent behind Cloudflare can take far longer to fail.</summary>
     public static readonly TimeSpan AgentWait = TimeSpan.FromSeconds(8);
+    // A failed fetch waits up to twice AgentWait (one retry after a timeout).
 
     private readonly ConcurrentDictionary<Guid, UnitSnapshot> _snapshots = new();
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _gates = new();
@@ -67,13 +86,11 @@ public sealed class UnitCache(IServiceScopeFactory scopes, IHostApplicationLifet
 
     private async Task<UnitSnapshot> FetchAsync(Guid serverId)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
-        timeout.CancelAfter(AgentWait);
         try
         {
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
-            var server = await db.Servers.FirstOrDefaultAsync(s => s.Id == serverId, timeout.Token);
+            var server = await db.Servers.FirstOrDefaultAsync(s => s.Id == serverId, lifetime.ApplicationStopping);
             if (server is null)
             {
                 Forget(serverId);
@@ -82,9 +99,23 @@ public sealed class UnitCache(IServiceScopeFactory scopes, IHostApplicationLifet
             if (!server.IsEnrolled) return Store(serverId, new UnitSnapshot(null, "not enrolled yet", DateTimeOffset.UtcNow));
 
             var agents = scope.ServiceProvider.GetRequiredService<AgentClient>();
-            var r = await agents.GetAsync(server, "v1/units", ProtocolJson.Default.ListUnitSummary, timeout.Token);
+            AgentResult<List<UnitSummary>> r = null!;
+            // A single slow answer (a loaded hub or host) is tried once more before the server counts as unreachable.
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
+                timeout.CancelAfter(AgentWait);
+                r = await agents.GetAsync(server, "v1/units", ProtocolJson.Default.ListUnitSummary, timeout.Token);
+                lifetime.ApplicationStopping.ThrowIfCancellationRequested();
+                if (r.Ok || !timeout.IsCancellationRequested) break;
+                if (attempt == 1) log.LogInformation("unit list of {Server}: no answer within {Seconds} s, trying once more", server.Name, AgentWait.TotalSeconds);
+            }
             var now = DateTimeOffset.UtcNow;
-            var snapshot = new UnitSnapshot(r.Ok ? r.Value : null, r.Ok ? null : r.Error ?? "agent error", now);
+            var previous = Get(serverId);
+            var snapshot = r.Ok
+                ? new UnitSnapshot(r.Value, null, now)
+                : new UnitSnapshot(null, r.Error ?? "agent error", now, previous?.Units ?? previous?.LastKnownUnits,
+                    previous?.Units is not null ? previous.FetchedAt : previous?.LastKnownAt);
 
             // The overview shows when an agent was last reached and why not.
             server.LastError = snapshot.Error;
@@ -116,8 +147,8 @@ public sealed class UnitCache(IServiceScopeFactory scopes, IHostApplicationLifet
 }
 
 /// <summary>Refreshes the unit lists of all enrolled servers in the background, so the overview opens with a recent state.</summary>
-public sealed class UnitRefreshService(UnitCache cache, IServiceScopeFactory scopes, IOptions<HubOptions> options, ILogger<UnitRefreshService> log)
-    : BackgroundService
+public sealed class UnitRefreshService(UnitCache cache, IServiceScopeFactory scopes, IOptions<HubOptions> options, IHostApplicationLifetime lifetime,
+    ILogger<UnitRefreshService> log) : BackgroundService
 {
     private const int Concurrency = 8;
 
@@ -127,7 +158,7 @@ public sealed class UnitRefreshService(UnitCache cache, IServiceScopeFactory sco
         if (interval <= TimeSpan.Zero) return;
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+            await HubStartup.WhenStartedAsync(lifetime, TimeSpan.FromSeconds(5), stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
                 try
