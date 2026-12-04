@@ -37,7 +37,7 @@
             if (l.time) {
                 const ts = document.createElement("span");
                 ts.className = "ts";
-                ts.textContent = L.formatTime(l.time);
+                ts.textContent = L.formatTime(l.time) + " "; // the space keeps copied lines readable
                 ts.title = l.time;
                 el.append(ts);
             }
@@ -45,7 +45,7 @@
                 containers.add(l.container);
                 const c = document.createElement("span");
                 c.className = "ctr";
-                c.textContent = l.container;
+                c.textContent = l.container + " ";
                 c.style.color = `hsl(${L.hueOf(l.container)} 65% 68%)`;
                 el.append(c);
             }

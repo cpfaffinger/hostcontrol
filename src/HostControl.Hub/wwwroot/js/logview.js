@@ -19,6 +19,14 @@
     const COLON_WARN = /\b(?:WARNING|WARN):/;
     const COLON_INFO = /\b(?:LOG|INFO|NOTICE|DEBUG\d?|STATEMENT|DETAIL|HINT):/;
 
+    // "script.sh: info: ...", "warning: ..." - a level word followed by a colon, any case, at the start or after a separator.
+    const PREFIX_ERROR = /(?:^|[\s:\]])(?:error|err|fatal|critical|crit|panic|emerg):\s/i;
+    const PREFIX_WARN = /(?:^|[\s:\]])(?:warn|warning):\s/i;
+    const PREFIX_INFO = /(?:^|[\s:\]])(?:info|notice|debug|trace):\s/i;
+
+    // Start-up chatter of the official images (nginx, postgres, mariadb, php): information, not "other".
+    const STARTUP = /docker-entrypoint|entrypoint\.sh:|Configuration complete; ready for start up|database system is ready to accept connections|ready for connections/i;
+
     // Words that mark a line on their own (whole words, upper case or well-known phrases, so "0 errors" stays plain).
     const WORD_ERROR = /\b(?:ERROR|ERR|FATAL|PANIC|CRITICAL|CRIT|EXCEPTION)\b|PHP (?:Fatal|Parse) error|Uncaught |Traceback \(most recent call last\)|Unhandled exception|\bfail(?:ed|ure)\b|\b\w*Exception\b|\bSegmentation fault\b|\bOOM\b|out of memory/;
     const WORD_WARN = /\b(?:WARN|WARNING|DEPRECATED|DEPRECATION)\b|PHP (?:Warning|Deprecated|Notice)|\w*Deprecation(?:Warning)?\b|\bdeprecated\b|\btimed? ?out\b|\bretry(?:ing)?\b/i;
@@ -61,6 +69,12 @@
         const json = fromJson(text.trim());
         if (json) return json;
 
+        // Bots probing for /.env, wp-login.php, ...: Apache and nginx log each refused or missing file as an error,
+        // although the same request also has its 403/404 access line. Counting them as errors would bury real ones.
+        if (/AH01630: client denied by server configuration|AH01797: client denied/.test(text)) return { level: "access", status: 403 };
+        if (/script '[^']*' not found or unable to stat|AH00128: File does not exist|open\(\) "[^"]*" failed \(2: No such file or directory\)/.test(text))
+            return { level: "access", status: 404 };
+
         const access = ACCESS.exec(text);
         if (access) {
             const status = Number(access[1]);
@@ -72,9 +86,12 @@
         // "level=error" / "lvl=warn" (logfmt), "[ERROR]" handled above, "E1204 ..." (glog)
         const kv = /\b(?:level|lvl|severity)=["']?(\w+)/i.exec(text);
         if (kv && levelOfWord(kv[1])) return { level: levelOfWord(kv[1]), status: null };
+        if (PREFIX_ERROR.test(text)) return { level: "error", status: null };
+        if (PREFIX_WARN.test(text)) return { level: "warn", status: null };
+        if (PREFIX_INFO.test(text)) return { level: "info", status: null };
         if (WORD_ERROR.test(text)) return { level: "error", status: null };
         if (WORD_WARN.test(text)) return { level: "warn", status: null };
-        if (WORD_INFO.test(text)) return { level: "info", status: null };
+        if (WORD_INFO.test(text) || STARTUP.test(text)) return { level: "info", status: null };
         return { level: "plain", status: null };
     }
 
