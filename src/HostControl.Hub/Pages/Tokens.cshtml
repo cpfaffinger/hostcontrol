@@ -14,7 +14,7 @@
 
 @if (Model.NewToken is { } secret)
 {
-    <section class="card pad focus" role="status">
+    <section class="card pad focus" role="status" id="created">
         <h2>Token „@Model.NewTokenName“</h2>
         <p class="muted small desc">Wird nur jetzt angezeigt. Wie ein Passwort behandeln und im Werkzeug als <span class="mono">Authorization: Bearer …</span> hinterlegen.</p>
         <div class="code-block"><code id="new-token">@secret</code><button type="button" class="btn sm" data-copy="new-token"><span>Kopieren</span></button></div>

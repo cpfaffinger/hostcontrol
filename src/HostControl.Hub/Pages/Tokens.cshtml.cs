@@ -68,12 +68,14 @@ public sealed class TokensModel(UserManager<HubUser> users, HubDbContext db, Api
             await audit.WriteAsync("api-token-create", true,
                 detail: $"{created.Token.Name} ({created.Token.Prefix}…): {created.Token.Scopes}" + (limited ? $"; servers {servers!.Length}" : ""));
             TempData["NewToken"] = $"{created.Secret}|{created.Token.Name}";
+            // To the token, which is shown only now (not to the form further down).
+            return RedirectToPage(null, null, "created");
         }
         catch (ArgumentException ex)
         {
             TempData["FlashError"] = ex.Message;
         }
-        return RedirectToPage(null, null, "new");
+        return RedirectToPage();
     }
 
     public async Task<IActionResult> OnPostRevokeAsync(Guid id)
