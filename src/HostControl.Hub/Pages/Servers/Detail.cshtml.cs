@@ -101,6 +101,28 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         return RedirectToPage(new { id });
     }
 
+    /// <summary>New agent address; the page then shows the command that moves the host's nginx vhost to it.</summary>
+    public async Task<IActionResult> OnPostAgentUrlAsync(Guid id, string? agentUrl)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        var old = Server.AgentUrl;
+        if (!await servers.SetAgentUrlAsync(Server, agentUrl))
+        {
+            TempData["FlashError"] = "Die Agent-Adresse muss eine http(s)-Adresse ohne Pfad sein, z. B. https://web1-agent.example.com.";
+            return RedirectToPage(new { id });
+        }
+        if (Server.AgentUrl != old)
+        {
+            units.Invalidate(Server.Id);
+            await audit.WriteAsync("server-url", true, server: Server.Name, detail: $"{old} → {Server.AgentUrl}");
+            TempData["Flash"] = $"Agent-Adresse ist jetzt {Server.AgentUrl}.";
+            if (Server.IsEnrolled) TempData["AgentUrlCommand"] = servers.AgentUrlCommand(Server);
+        }
+        return RedirectToPage(new { id });
+    }
+
     public async Task<IActionResult> OnPostDnsAsync(Guid id)
     {
         if (!Roles.IsAdmin(User)) return Forbid();

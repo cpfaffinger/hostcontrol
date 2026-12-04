@@ -153,6 +153,20 @@ public sealed class ServerService(HubDbContext db, HubKeyService keys, IOptions<
         return (server, AddRefusal.None);
     }
 
+    /// <summary>
+    /// Changes the address the hub calls the agent at (false: not an http(s) URL without path). The host must serve
+    /// the same name: <see cref="AgentUrlCommand"/> rewrites its nginx vhost.
+    /// </summary>
+    public async Task<bool> SetAgentUrlAsync(Server server, string? agentUrl)
+    {
+        agentUrl = NormalizeAgentUrl(agentUrl);
+        if (!IsValidAgentUrl(agentUrl + "/")) return false;
+        if (server.AgentUrl == agentUrl) return true;
+        server.AgentUrl = agentUrl;
+        await db.SaveChangesAsync();
+        return true;
+    }
+
     /// <summary>Creates a new single-use enrollment token for the server (older unused tokens stop working).</summary>
     public async Task<(string Token, DateTimeOffset ExpiresAt)> NewEnrollmentTokenAsync(Server server)
     {
@@ -171,10 +185,25 @@ public sealed class ServerService(HubDbContext db, HubKeyService keys, IOptions<
         var o = options.Value;
         // The token goes to the script through its environment, not its arguments: "ps" shows every user the
         // command line of the running bash, but the environment only to root.
-        var cmd = $"curl -fsSL {o.PublicBase}/install/agent.sh | HOSTCONTROL_ENROLL_TOKEN={token} bash -s -- --hub {o.PublicBase}";
-        if (!string.IsNullOrWhiteSpace(o.AgentTlsCert) && !string.IsNullOrWhiteSpace(o.AgentTlsKey))
-            cmd += $" --tls-cert {o.AgentTlsCert} --tls-key {o.AgentTlsKey}";
-        return cmd;
+        return $"curl -fsSL {o.PublicBase}/install/agent.sh | HOSTCONTROL_ENROLL_TOKEN={token} bash -s -- --hub {o.PublicBase}" + TlsOptions();
+    }
+
+    /// <summary>
+    /// Run as root on an enrolled host after its agent URL changed: stores the new address in the agent's config and
+    /// rewrites the nginx vhost for it. Contains no secret; the registration (key) stays.
+    /// </summary>
+    public string AgentUrlCommand(Server server)
+    {
+        var o = options.Value;
+        return $"curl -fsSL {o.PublicBase}/install/agent.sh | bash -s -- --hub {o.PublicBase} --agent-url {server.AgentUrl}" + TlsOptions();
+    }
+
+    private string TlsOptions()
+    {
+        var o = options.Value;
+        return !string.IsNullOrWhiteSpace(o.AgentTlsCert) && !string.IsNullOrWhiteSpace(o.AgentTlsKey)
+            ? $" --tls-cert {o.AgentTlsCert} --tls-key {o.AgentTlsKey}"
+            : "";
     }
 
     /// <summary>Handles POST /api/agent/enroll. Returns null when the token is unknown, used or expired.</summary>

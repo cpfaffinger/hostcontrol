@@ -83,6 +83,10 @@ note until then). Admins can order it any time with `POST /servers/{server}/agen
 an update the agent restarts and is unreachable for up to a minute: calls for that server then answer `503`.
 Wait a few seconds and retry. Results of finished jobs are lost with the restart.
 
+To move an agent to another DNS name, `PUT /servers/{server}/agent-url` with `{"agentUrl": "https://…"}`; the answer's
+`hostCommand` must then run as root on the host (it rewrites the nginx vhost; the agent keeps its key), and the DNS
+name must point at the host. Until both are done, calls for that server answer `503`.
+
 `GET /servers/{server}/agent` asks the agent live (host, Docker version, disk space, clock skew, build).
 `GET /servers/{server}` shows what the hub last learned (`build.checkedAt`). `build.state`:
 
@@ -152,7 +156,7 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | `start`, `stop`, `restart`, `backup-save N`, `backup-restore N` | the action was sent to the agent (`success` false: refused) |
 | the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish; `detail` is `job <id>, exit <code>` |
 | `backup-delete N` | a backup was deleted |
-| `server-add`, `server-delete`, `server-token`, `server-check`, `server-production`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
+| `server-add`, `server-delete`, `server-token`, `server-check`, `server-production`, `server-url`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
 | `user-invite`, `user-role`, `user-delete`, `login`, `passkey-add`, `api-token-create`, `api-token-revoke`, ... | users and sign-in |
 
 The `action` filter matches the start of the name: `action=backup-restore` finds restores and their `-done`
