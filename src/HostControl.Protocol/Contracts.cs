@@ -161,7 +161,13 @@ public sealed record MonitorCheck(
     [property: Description("Unit as kind/name, e.g. dockerweb/shop.")] string Unit,
     [property: Description("Local http(s) URL that must answer 2xx (redirects followed, certificate not checked). Null: the unit's containers must run and not be unhealthy.")] string? Url = null,
     [property: Description("Restart the unit when the check keeps failing (default true). False: only report and mail.")] bool AutoRestart = true,
-    [property: Description("False: the unit is not watched.")] bool Enabled = true);
+    [property: Description("False: the unit is not watched.")] bool Enabled = true,
+    [property: Description("Further local URLs checked like url (e.g. a second service of a compose project); all must answer 2xx.")] IReadOnlyList<string>? MoreUrls = null)
+{
+    /// <summary>url and moreUrls together, in this order.</summary>
+    public static IReadOnlyList<string> AllUrls(MonitorCheck c) =>
+        [.. (c.Url is null ? [] : new[] { c.Url }), .. c.MoreUrls ?? []];
+}
 
 [Description("How the agent watches the units of its host. Units without an entry in checks are watched by their containers when watchAll is true.")]
 public sealed record MonitorSettings(
@@ -187,7 +193,8 @@ public sealed record MonitorUnitState(
     DateTimeOffset? CheckedAt,
     [property: Description("Since when the unit has this status.")] DateTimeOffset? Since,
     [property: Description("Automatic restarts within the restart window.")] int Restarts,
-    DateTimeOffset? LastRestartAt);
+    DateTimeOffset? LastRestartAt,
+    [property: Description("Further URLs of a url check.")] IReadOnlyList<string>? MoreUrls = null);
 
 [Description("Something the monitor did or found.")]
 public sealed record MonitorEvent(

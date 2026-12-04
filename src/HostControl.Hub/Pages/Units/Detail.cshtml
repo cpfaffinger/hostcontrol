@@ -177,7 +177,7 @@
                     @if (monStatus.Settings.Enabled && monUnit is not null)
                     {
                         <p class="muted xs mt-xs m0">
-                            @(monUnit.Mode == "url" ? "URL " + monUnit.Url : monUnit.Mode == "containers" ? "Container-Zustand" : "nicht überwacht")@(monUnit.AutoRestart && monUnit.Mode != "off" ? " · Neustart automatisch" : "")
+                            @(monUnit.Mode == "url" ? (monUnit.MoreUrls is { Count: > 0 } more ? "URLs " + string.Join(", ", [monUnit.Url, .. more]) : "URL " + monUnit.Url) : monUnit.Mode == "containers" ? "Container-Zustand" : "nicht überwacht")@(monUnit.AutoRestart && monUnit.Mode != "off" ? " · Neustart automatisch" : "")
                             @if (monUnit.Detail is not null) { <br /><span class="wrap-any">@monUnit.Detail</span> }
                             @if (monUnit.Restarts > 0) { <br /><span>@monUnit.Restarts automatische Neustarts, zuletzt @Display.Ago(monUnit.LastRestartAt)</span> }
                         </p>

@@ -104,7 +104,7 @@
             </section>
 
             <section class="card clip">
-                <div class="card-head"><h2>Units</h2><span class="sub">URL-Prüfung: lokale Adresse, die 2xx liefern muss (Weiterleitungen werden verfolgt)</span></div>
+                <div class="card-head"><h2>Units</h2><span class="sub">URL-Prüfung: lokale Adressen, die 2xx liefern müssen (Weiterleitungen werden verfolgt); mehrere mit Leerzeichen trennen</span></div>
                 <div class="table-box">
                     <table class="table monitor-table">
                         <thead><tr><th>Unit</th><th>Prüfung</th><th>URL</th><th>Neustart</th><th>Zustand</th></tr></thead>
@@ -126,7 +126,7 @@
                                             <option value="off" selected="@(r.Mode == "off")">nicht überwachen</option>
                                         </select>
                                     </td>
-                                    <td><input name="Units[@i].Url" value="@r.Url" class="url-input mono small" placeholder="http://127.0.0.1:28001/health.php" aria-label="URL für @r.Name" autocomplete="off" spellcheck="false" data-monitor-url /></td>
+                                    <td><input name="Units[@i].Url" value="@r.Url" class="url-input mono small" placeholder="http://127.0.0.1:28001/health.php" aria-label="URLs für @r.Name" title="@r.Url" autocomplete="off" spellcheck="false" data-monitor-url /></td>
                                     <td><label class="check m0"><input type="checkbox" name="Units[@i].AutoRestart" value="true" checked="@r.AutoRestart" /><input type="hidden" name="Units[@i].AutoRestart" value="false" /> automatisch</label></td>
                                     <td>
                                         <span class="badge @tone"><span class="dot"></span>@text</span>

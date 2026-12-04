@@ -45,6 +45,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
     {
         public string Mode = "off";
         public string? Url;
+        public IReadOnlyList<string>? MoreUrls;
         public bool AutoRestart = true;
         public string Status = "pending";
         public string? Detail;
@@ -87,10 +88,17 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
             var slash = unit.IndexOf('/');
             if (slash <= 0 || !UnitKinds.IsValid(unit[..slash]) || !UnitNames.IsValid(unit[(slash + 1)..])) return (null, $"unit must be kind/name: '{unit}'");
             if (checks.Any(x => x.Unit == unit)) return (null, $"unit listed twice: {unit}");
-            var url = string.IsNullOrWhiteSpace(c.Url) ? null : c.Url.Trim();
-            if (url is not null && !(Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme is "http" or "https" && string.IsNullOrEmpty(u.UserInfo)))
-                return (null, $"url of {unit} must be an absolute http(s) URL");
-            checks.Add(new MonitorCheck(unit, url, c.AutoRestart, c.Enabled));
+            var urls = new List<string>();
+            foreach (var raw in MonitorCheck.AllUrls(c))
+            {
+                var url = raw?.Trim() ?? "";
+                if (url.Length == 0) continue;
+                if (!(Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme is "http" or "https" && string.IsNullOrEmpty(u.UserInfo)))
+                    return (null, $"url of {unit} must be an absolute http(s) URL: '{url}'");
+                if (!urls.Contains(url, StringComparer.Ordinal)) urls.Add(url);
+            }
+            if (urls.Count > 10) return (null, $"at most 10 urls per unit ({unit})");
+            checks.Add(new MonitorCheck(unit, urls.FirstOrDefault(), c.AutoRestart, c.Enabled, urls.Count > 1 ? urls[1..] : null));
         }
         return (s with { MailTo = mail, MailFrom = from, Checks = checks }, null);
     }
@@ -147,7 +155,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
             {
                 var since = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(_settings.RestartWindowMinutes);
                 return new MonitorUnitState(s.Key, u.Mode, u.Url, u.AutoRestart, u.Status, u.Detail, u.CheckedAt, u.Since,
-                    u.Restarts.Count(r => r > since), u.LastRestartAt);
+                    u.Restarts.Count(r => r > since), u.LastRestartAt, u.MoreUrls);
             }
         }).ToList();
         List<MonitorEvent> events;
@@ -227,8 +235,9 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         var check = own ?? (s.WatchAll ? new MonitorCheck(def.Key) : null);
         lock (st)
         {
-            st.Mode = check is null || !check.Enabled ? "off" : check.Url is null ? "containers" : "url";
+            st.Mode = check is null || !check.Enabled ? "off" : MonitorCheck.AllUrls(check).Count == 0 ? "containers" : "url";
             st.Url = check?.Url;
+            st.MoreUrls = check?.MoreUrls;
             st.AutoRestart = check?.AutoRestart ?? false;
         }
         if (check is null || !check.Enabled)
@@ -398,7 +407,16 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
     /// <summary>Null when healthy, else what is wrong.</summary>
     private async Task<string?> ProbeAsync(UnitDef def, MonitorCheck check, IReadOnlyList<HostInventory.DockerContainer>? containers, CancellationToken ct)
     {
-        if (check.Url is { } url) return await ProbeUrlAsync(url, ct);
+        var urls = MonitorCheck.AllUrls(check);
+        if (urls.Count > 0)
+        {
+            // All of them must answer; the first problem is enough (and names the URL when there are several).
+            foreach (var url in urls)
+            {
+                if (await ProbeUrlAsync(url, ct) is { } problem) return urls.Count == 1 ? problem : $"{url}: {problem}";
+            }
+            return null;
+        }
         try
         {
             containers ??= await inventory.ContainersAsync(ct);
@@ -544,7 +562,13 @@ public sealed class Pulseservice(IProcessRunner runner, HostInventory inventory,
                 ? units.FirstOrDefault(u => u.SystemdUnit == $"{m.Groups[1].Value}@{m.Groups[2].Value}")
                 : null;
             if (unit is null) unmapped.Add($"[{section}] {command}");
-            else if (checks.All(c => c.Unit != unit.Key)) checks.Add(new MonitorCheck(unit.Key, url));
+            else if (checks.FindIndex(c => c.Unit == unit.Key) is var i and >= 0)
+            {
+                // Several entries for one unit (e.g. web and ingest of one compose project): all URLs are checked.
+                var c = checks[i];
+                if (!MonitorCheck.AllUrls(c).Contains(url, StringComparer.Ordinal)) checks[i] = c with { MoreUrls = [.. c.MoreUrls ?? [], url] };
+            }
+            else checks.Add(new MonitorCheck(unit.Key, url));
         }
         foreach (var raw in conf.Replace("\r", "").Split('\n'))
         {

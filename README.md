@@ -128,8 +128,8 @@ command only and shows up as "Update verschoben" in the hub.
 Each agent watches the units of its own host – also while the hub is unreachable – and replaces the old
 `pulseservice` cron script (*Server → Überwachung*, or `GET/PUT /api/v1/servers/{server}/monitor`).
 
-- Every 5 minutes (configurable) each unit is checked: with a URL (local address that must answer 2xx, redirects
-  followed, certificate not checked) or, without one, by its containers (all running, none `unhealthy`; `starting`
+- Every 5 minutes (configurable) each unit is checked: with one or more URLs (local addresses that must all answer
+  2xx, redirects followed, certificate not checked; e.g. web and ingest of one compose project) or, without any, by its containers (all running, none `unhealthy`; `starting`
   counts as fine). A unit is down after 3 failed attempts 15 s apart.
 - A down unit is restarted through its systemd service (`dockerweb@…` / `docker-compose@…`), at most 3 times in
   6 hours; then restarts are suspended until it is healthy again. Units whose systemd service is not active were
@@ -140,7 +140,7 @@ Each agent watches the units of its own host – also while the hub is unreachab
   `HOSTCONTROL_MONITOR_MAIL_FROM` (`{host}` = host name).
 - Events appear on the page and in the audit log (user `monitor`); the overview marks units the monitor finds down.
 - Taking over pulseservice: the page shows its checks from `/etc/pulseservice.conf` that belong to units of the
-  host. *Prüfungen übernehmen* copies them and switches the monitor on, *pulseservice-Cron abschalten* comments
+  host (several entries for the same unit become one check with all their URLs). *Prüfungen übernehmen* copies them and switches the monitor on, *pulseservice-Cron abschalten* comments
   its line in root's crontab out (marked `#hostcontrol-off#`, can be switched on again).
 - Settings live on the host in `/etc/hostcontrol-agent/monitor.json`, events in `monitor-events.json`.
 
