@@ -429,14 +429,15 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         return ContainerProblem(def, containers);
     }
 
-    /// <summary>What is wrong with the containers of the unit, or null when they all run and none is unhealthy.</summary>
+    /// <summary>What is wrong with the containers of the unit, or null when they all run (or finished their one-shot job) and none is unhealthy.</summary>
     public static string? ContainerProblem(UnitDef def, IReadOnlyList<HostInventory.DockerContainer> all)
     {
         var mine = all.Where(c => def.Kind == UnitKinds.Dockerweb
             ? c.Name == def.ContainerName || PathEquals(c.WorkingDir, def.Path)
             : PathEquals(c.WorkingDir, def.Path)).ToList();
         if (mine.Count == 0) return "keine Container";
-        var down = mine.Where(c => c.State != "running").ToList();
+        // A finished one-shot container (init, migration) is not down; restarting the unit for it would loop.
+        var down = mine.Where(c => c.State != "running" && !c.Completed).ToList();
         if (down.Count > 0) return string.Join(", ", down.Select(c => $"Container {c.Name} {c.State}"));
         var unhealthy = mine.Where(c => c.Health == "unhealthy").ToList();
         if (unhealthy.Count > 0) return string.Join(", ", unhealthy.Select(c => $"Container {c.Name} unhealthy"));

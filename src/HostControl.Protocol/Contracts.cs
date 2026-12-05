@@ -84,7 +84,7 @@ public sealed record UnitSummary(
     [property: Description("systemd enablement: enabled, disabled, ...")] string UnitEnabled,
     [property: Description("systemd state: active, inactive, failed, ...")] string UnitActive,
     // "running", "partial", "stopped" or "missing".
-    [property: Description("running (all containers up), partial (some down), stopped or missing (no containers).")] string State,
+    [property: Description("running (all containers up), partial (some down), stopped or missing (no containers). One-shot containers that exited with 0 (state completed) do not count.")] string State,
     // "healthy", "unhealthy", "starting" or null when no container has a health check.
     [property: Description("healthy, unhealthy, starting, or null when no container has a health check.")] string? Health,
     IReadOnlyList<ContainerInfo> Containers,

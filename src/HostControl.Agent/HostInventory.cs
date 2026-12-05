@@ -110,12 +110,14 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         var mine = all.Where(c => def.Kind == UnitKinds.Dockerweb
                 ? c.Name == def.ContainerName || PathEquals(c.WorkingDir, def.Path)
                 : PathEquals(c.WorkingDir, def.Path))
-            .Select(c => new ContainerInfo(c.Name, c.State, c.Health, c.Image, c.StartedAt))
             .OrderBy(c => c.Name, StringComparer.Ordinal)
             .ToList();
 
-        var running = mine.Count(c => c.State == "running");
-        var stateText = mine.Count == 0 ? "missing" : running == mine.Count ? "running" : running == 0 ? "stopped" : "partial";
+        // One-shot containers that finished fine (init, migrations) are shown but do not make a unit "partial".
+        var services = mine.Where(c => !c.Completed).ToList();
+        var running = services.Count(c => c.State == "running");
+        var stateText = mine.Count == 0 ? "missing" : services.Count == 0 ? "stopped"
+            : running == services.Count ? "running" : running == 0 ? "stopped" : "partial";
         string? health = null;
         if (mine.Any(c => c.Health == "unhealthy")) health = "unhealthy";
         else if (mine.Any(c => c.Health == "starting")) health = "starting";
@@ -123,8 +125,9 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
 
         var (active, enabled) = units.GetValueOrDefault(def.SystemdUnit, ("unknown", ""));
         var lastBackup = Backups(def).Select(b => b.CreatedAt).Max();
+        var containers = mine.Select(c => new ContainerInfo(c.Name, c.Completed ? "completed" : c.State, c.Health, c.Image, c.StartedAt)).ToList();
         return new UnitSummary(def.Kind, def.Name, def.Hostname, def.Profile, def.SystemdUnit,
-            string.IsNullOrEmpty(enabled) ? "not-found" : enabled, active, stateText, health, mine, lastBackup, null);
+            string.IsNullOrEmpty(enabled) ? "not-found" : enabled, active, stateText, health, containers, lastBackup, null);
     }
 
     private static bool PathEquals(string? a, string b) =>
@@ -146,7 +149,15 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         static bool IsProductionWord(string value) => value is "prd" or "prod" or "production" or "live";
     }
 
-    public sealed record DockerContainer(string Name, string State, string? Health, string Image, DateTimeOffset? StartedAt, string? WorkingDir);
+    public sealed record DockerContainer(string Name, string State, string? Health, string Image, DateTimeOffset? StartedAt, string? WorkingDir,
+        int? ExitCode = null, string? RestartPolicy = null)
+    {
+        /// <summary>
+        /// A one-shot container that did its job: exited with code 0 and is not meant to be restarted (compose
+        /// init or migration services such as "data-init"). It is neither down nor running and counts for nothing.
+        /// </summary>
+        public bool Completed => State == "exited" && ExitCode == 0 && RestartPolicy is null or "" or "no" or "on-failure";
+    }
 
     /// <summary>
     /// One small JSON object per container and line. The full inspect document is about 14 KB per container
@@ -156,7 +167,8 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         "{\"Name\":{{json .Name}},\"State\":{{json .State.Status}}," +
         "\"Health\":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}," +
         "\"Image\":{{json .Config.Image}},\"StartedAt\":{{json .State.StartedAt}}," +
-        "\"WorkingDir\":{{json (index .Config.Labels \"com.docker.compose.project.working_dir\")}}}";
+        "\"WorkingDir\":{{json (index .Config.Labels \"com.docker.compose.project.working_dir\")}}," +
+        "\"ExitCode\":{{json .State.ExitCode}},\"Restart\":{{json .HostConfig.RestartPolicy.Name}}}";
 
     public async Task<IReadOnlyList<DockerContainer>> ContainersAsync(CancellationToken ct)
     {
@@ -191,8 +203,9 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
                 DateTimeOffset? started = DateTimeOffset.TryParse(Text(c, "StartedAt"), System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.AssumeUniversal, out var sa) && sa.Year > 2000 ? sa : null;
                 var workingDir = Text(c, "WorkingDir");
+                int? exitCode = c.TryGetProperty("ExitCode", out var ec) && ec.ValueKind == JsonValueKind.Number ? ec.GetInt32() : null;
                 list.Add(new DockerContainer(name, Text(c, "State") ?? "unknown", Text(c, "Health"), Text(c, "Image") ?? "",
-                    started, string.IsNullOrEmpty(workingDir) ? null : workingDir));
+                    started, string.IsNullOrEmpty(workingDir) ? null : workingDir, exitCode, Text(c, "Restart")));
             }
             catch (JsonException)
             {

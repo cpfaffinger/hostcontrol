@@ -82,6 +82,28 @@ public sealed class AgentParsingTests
         Assert.Null(list[1].WorkingDir);
     }
 
+    [Fact]
+    public void A_one_shot_container_that_exited_with_0_is_completed_not_down()
+    {
+        // chargeglobe on cweb2: data-init and db-extensions run once at start and exit 0.
+        var list = HostInventory.ParseContainers("""
+            {"Name":"/cg-web-1","State":"running","Health":null,"Image":"web","StartedAt":"2026-12-05T03:00:00Z","WorkingDir":"/etc/docker/compose/cg","ExitCode":0,"Restart":"unless-stopped"}
+            {"Name":"/cg-data-init-1","State":"exited","Health":null,"Image":"init","StartedAt":"2026-12-05T03:00:00Z","WorkingDir":"/etc/docker/compose/cg","ExitCode":0,"Restart":"no"}
+            {"Name":"/cg-migrate-1","State":"exited","Health":null,"Image":"init","StartedAt":"2026-12-05T03:00:00Z","WorkingDir":"/etc/docker/compose/cg","ExitCode":1,"Restart":"no"}
+            {"Name":"/cg-worker-1","State":"exited","Health":null,"Image":"w","StartedAt":"2026-12-05T03:00:00Z","WorkingDir":"/etc/docker/compose/cg","ExitCode":0,"Restart":"unless-stopped"}
+            """);
+        Assert.Equal([false, true, false, false], list.Select(c => c.Completed));
+        Assert.Equal(0, list[1].ExitCode);
+        Assert.Equal("no", list[1].RestartPolicy);
+
+        var unit = new UnitDef(UnitKinds.Compose, "cg", "/etc/docker/compose/cg", "docker-compose@cg", null, new Dictionary<string, string>(), null, null);
+        // Only the init container besides the running one: fine.
+        Assert.Null(UnitMonitor.ContainerProblem(unit, [list[0], list[1]]));
+        // A failed migration or a stopped long-running service still counts.
+        Assert.Contains("cg-migrate-1", UnitMonitor.ContainerProblem(unit, [list[0], list[1], list[2]]));
+        Assert.Contains("cg-worker-1", UnitMonitor.ContainerProblem(unit, [list[0], list[1], list[3]]));
+    }
+
     [Theory]
     [InlineData("dev", "DEV", "dev")]
     [InlineData("dev", null, "dev")]
