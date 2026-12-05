@@ -253,6 +253,8 @@ a.unit-row:hover { background: var(--surface-2); text-decoration: none; }
 .facts dd { margin: 2px 0 0; overflow-wrap: anywhere; }
 .facts.two { grid-template-columns: max-content minmax(0, 1fr); gap: 10px 20px; }
 .facts.two dd { margin: 0; }
+/* Long badges in a fact (e.g. "Update verfügbar – kommt … ab …") wrap instead of running out of the card. */
+.facts dd .badge { white-space: normal; height: auto; min-height: 24px; padding-top: 3px; padding-bottom: 3px; line-height: 1.35; max-width: 100%; }
 .kv { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-top: 1px solid var(--divider); font-family: var(--mono); font-size: 12.5px; }
 .kv:first-child { border-top: 0; }
 .kv span:first-child { color: var(--text-2); }
