@@ -167,23 +167,68 @@
             @{
                 var mon = Monitors.Get(Model.ServerId);
                 var monUnit = mon?.Unit(Model.Kind, Model.Name);
+                var unitKey = $"{Model.Kind}/{Model.Name}";
+                var isAdmin = Roles.IsAdmin(User);
             }
-            @if (mon?.Status is { } monStatus)
-            {
-                var (monTone, monText) = monStatus.Settings.Enabled ? Display.Monitor(monUnit?.Status) : ("neutral", "Überwachung aus");
-                <section class="card pad">
-                    <div class="card-title-row"><h2 class="m0">Überwachung</h2><a class="small" href="/Servers/@Model.ServerId/Monitor">Einstellungen</a></div>
-                    <p class="mt-s m0"><span class="badge @monTone"><span class="dot"></span>@monText</span></p>
-                    @if (monStatus.Settings.Enabled && monUnit is not null)
+            <section class="card pad monitor-unit" id="monitor">
+                @if (mon?.Status is not { } monStatus)
+                {
+                    <h2 class="m0">@Icon.Svg("pulse", 18) Überwachung</h2>
+                    <p class="muted small mt-s m0">@(mon?.Error ?? "Noch kein Stand – der Hub fragt den Agenten jede Minute.")</p>
+                }
+                else
+                {
+                    var check = HostControl.Hub.Services.MonitorService.CheckOf(monStatus.Settings, unitKey);
+                    var (monTone, monText) = !monStatus.Settings.Enabled ? ("neutral", "aus") : check.Mode == "off" ? Display.Monitor("off") : Display.Monitor(monUnit?.Status);
+                    <div class="card-title-row"><h2 class="m0">@Icon.Svg("pulse", 18) Überwachung</h2><span class="badge @monTone"><span class="dot"></span>@monText</span></div>
+                    @if (!monStatus.Settings.Enabled)
+                    {
+                        <p class="small warn-text mt-s m0">Auf @Model.Server.Name ist die Überwachung aus. <a href="/Servers/@Model.ServerId#monitor">Einschalten</a></p>
+                    }
+                    else if (monUnit is not null && check.Mode != "off")
                     {
                         <p class="muted xs mt-xs m0">
-                            @(monUnit.Mode == "url" ? (monUnit.MoreUrls is { Count: > 0 } more ? "URLs " + string.Join(", ", [monUnit.Url, .. more]) : "URL " + monUnit.Url) : monUnit.Mode == "containers" ? "Container-Zustand" : "nicht überwacht")@(monUnit.AutoRestart && monUnit.Mode != "off" ? " · Neustart automatisch" : "")
-                            @if (monUnit.Detail is not null) { <br /><span class="wrap-any">@monUnit.Detail</span> }
-                            @if (monUnit.Restarts > 0) { <br /><span>@monUnit.Restarts automatische Neustarts, zuletzt @Display.Ago(monUnit.LastRestartAt)</span> }
+                            @if (monUnit.Detail is not null) { <span class="wrap-any">@monUnit.Detail</span><br /> }
+                            @if (monUnit.Since is not null) { <span>seit @Display.Ago(monUnit.Since)</span> }
+                            @if (monUnit.Restarts > 0) { <span> · @monUnit.Restarts automatische Neustarts, zuletzt @Display.Ago(monUnit.LastRestartAt)</span> }
                         </p>
                     }
-                </section>
-            }
+                    @if (isAdmin)
+                    {
+                        <form method="post" asp-page-handler="Monitor" class="mt-s" data-monitor-form>
+                            <label class="field">Prüfung
+                                <select name="mode" data-monitor-mode>
+                                    <option value="containers" selected="@(check.Mode == "containers")">Container laufen und sind nicht unhealthy</option>
+                                    <option value="url" selected="@(check.Mode == "url")">URL antwortet mit 2xx</option>
+                                    <option value="off" selected="@(check.Mode == "off")">nicht überwachen</option>
+                                </select>
+                            </label>
+                            <label class="field mt-s" data-monitor-url>URLs (eine pro Zeile, alle müssen antworten)
+                                <textarea name="urls" class="url-list" placeholder="http://127.0.0.1:28001/health.php" spellcheck="false" autocomplete="off">@string.Join("\n", check.Urls)</textarea>
+                            </label>
+                            <label class="check mt-s" data-monitor-restart><input type="checkbox" name="autoRestart" value="true" checked="@check.AutoRestart" /><input type="hidden" name="autoRestart" value="false" /> Bei Störung automatisch neu starten</label>
+                            <button type="submit" class="btn sm primary mt-s">@Icon.Svg("check")Speichern</button>
+                        </form>
+                    }
+                    else
+                    {
+                        <p class="small mt-s m0">@HostControl.Hub.Services.MonitorService.Describe(check)</p>
+                    }
+                    var unitEvents = monStatus.Events.Where(e => e.Unit == unitKey).Reverse().Take(5).ToList();
+                    @if (unitEvents.Count > 0)
+                    {
+                        <h3 class="small mt mb-4">Zuletzt</h3>
+                        <ul class="plain-list small">
+                            @foreach (var e in unitEvents)
+                            {
+                                var (tone, text) = Display.MonitorEvent(e.Type);
+                                <li><span class="badge @tone">@text</span> <span class="faint xs">@Display.Ago(e.At)</span><br /><span class="muted xs wrap-any">@e.Text</span></li>
+                            }
+                        </ul>
+                    }
+                    <p class="muted xs mt-s m0">Intervall, Neustart-Grenze und Mail gelten für alle Units: <a href="/Servers/@Model.ServerId#monitor">@Model.Server.Name</a></p>
+                }
+            </section>
             <section class="card pad">
                 <h2 class="mb">Details</h2>
                 <dl class="facts">

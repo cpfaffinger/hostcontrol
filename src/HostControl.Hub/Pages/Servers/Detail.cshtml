@@ -108,7 +108,6 @@ else
         </div>
         <div class="toolbar">
             <a class="btn" href="/?q=@s.Name">@Icon.Svg("list")Units</a>
-            <a class="btn" href="/Servers/@s.Id/Monitor">@Icon.Svg("pulse")Überwachung</a>
             <form method="post" asp-page-handler="Check" asp-route-id="@s.Id" class="inline"><button type="submit" class="btn primary">@Icon.Svg("activity")Verbindung prüfen</button></form>
         </div>
     </div>
@@ -185,7 +184,7 @@ else
             </p>
         </section>
 
-        <section class="card pad">
+        <section class="card pad" id="monitor">
             <div class="card-title-row">
                 <h2 class="m0">@Icon.Svg("pulse", 18) Überwachung</h2>
                 @if (mon?.Status is { } ms) { <span class="badge @(!ms.Settings.Enabled ? "neutral" : mon.Problems > 0 ? "bad" : "ok")"><span class="dot"></span>@(!ms.Settings.Enabled ? "aus" : mon.Problems > 0 ? $"{mon.Problems} gestört" : "an")</span> }
@@ -207,23 +206,76 @@ else
                 @if (trouble.Count > 0)
                 {
                     <ul class="plain-list small mt-s">
-                        @foreach (var u in trouble) { <li><code>@u.Unit</code> – @Display.Monitor(u.Status).Text@(u.Detail is null ? "" : ": " + u.Detail)</li> }
+                        @foreach (var u in trouble) { <li><a href="@UnitHref(s.Id, u.Unit)">@UnitName(u.Unit)</a> – @Display.Monitor(u.Status).Text@(u.Detail is null ? "" : ": " + u.Detail)</li> }
                     </ul>
                 }
-                @if (st.Pulseservice is { CronActive: true })
+                @if (st.Legacy is { CronActive: true } legacy)
                 {
-                    <p class="small warn-text mt-s m0">Auf diesem Server läuft noch pulseservice – in der Überwachung übernehmen und abschalten.</p>
+                    <div class="note warn mt-s">
+                        <p class="small m0">
+                            In der crontab läuft noch ein altes Überwachungs-Skript mit @legacy.Checks.Count @(legacy.Checks.Count == 1 ? "Prüfung" : "Prüfungen").
+                            @if (legacy.Unmapped.Count > 0) { <text>@legacy.Unmapped.Count @(legacy.Unmapped.Count == 1 ? "Eintrag startet" : "Einträge starten") etwas anderes als eine Unit, deshalb löst der Hub es nicht selbst ab:</text> }
+                            else { <text>Der Hub übernimmt die Prüfungen in der nächsten Minute und schaltet das Skript ab.</text> }
+                        </p>
+                        @if (legacy.Unmapped.Count > 0)
+                        {
+                            <ul class="plain-list mono xs mt-xs">@foreach (var x in legacy.Unmapped) { <li>@x</li> }</ul>
+                            <p class="muted xs m0">Am besten diese Dienste als <code>docker-compose@@</code>-Projekt einrichten; dann übernimmt der Hub alles.</p>
+                            @if (isAdmin)
+                            {
+                                <form method="post" asp-page-handler="TakeOver" asp-route-id="@s.Id" class="inline mt-s confirm-form" data-confirm="Prüfungen übernehmen und das alte Skript abschalten? Die Einträge ohne Unit werden danach nicht mehr überwacht.">
+                                    <button type="submit" class="btn sm">@Icon.Svg("import")Trotzdem übernehmen und abschalten</button>
+                                </form>
+                            }
+                        }
+                    </div>
                 }
-                else if (!st.Settings.Enabled)
+                <p class="muted xs mt-s m0">Ob und wie eine Unit geprüft wird, steht auf ihrer Seite. Hier gilt, was für alle Units des Servers gilt.</p>
+                @if (isAdmin)
                 {
-                    <p class="muted small mt-s m0">Der Agent kann seine Units selbst prüfen, gestörte neu starten und Mails schicken.</p>
+                    var f = HostControl.Hub.Services.MonitorService.ServerValues.From(st.Settings);
+                    <details class="monitor-settings mt-s" open="@(!st.Settings.Enabled)">
+                        <summary class="btn sm">@Icon.Svg("settings")Einstellungen für alle Units</summary>
+                        <form method="post" asp-page-handler="Monitor" asp-route-id="@s.Id" class="mt-s">
+                            <label class="check m0"><input type="checkbox" name="Monitor.Enabled" value="true" checked="@f.Enabled" /><input type="hidden" name="Monitor.Enabled" value="false" /> <strong>Überwachung an</strong></label>
+                            <div class="fields mt-s">
+                                <label class="field">Alle … Minuten prüfen<input type="number" name="Monitor.IntervalMinutes" min="1" max="60" value="@f.IntervalMinutes" /></label>
+                                <label class="field">Fehlversuche bis „gestört“<input type="number" name="Monitor.Attempts" min="1" max="10" value="@f.Attempts" /></label>
+                                <label class="field">Sekunden dazwischen<input type="number" name="Monitor.RetryDelaySeconds" min="5" max="120" value="@f.RetryDelaySeconds" /></label>
+                                <label class="field">Höchstens … Neustarts<input type="number" name="Monitor.MaxRestarts" min="1" max="20" value="@f.MaxRestarts" /></label>
+                                <label class="field">… in Stunden<input type="number" name="Monitor.RestartWindowHours" min="1" max="24" value="@f.RestartWindowHours" /></label>
+                            </div>
+                            <div class="fields mt-s">
+                                <label class="field grow">Mail an (mehrere mit Komma)<input name="Monitor.MailTo" value="@f.MailTo" placeholder="leer: keine Mails" autocomplete="off" /></label>
+                                <label class="field">Absender ({host} = Hostname)<input name="Monitor.MailFrom" value="@f.MailFrom" placeholder="hostcontrol@@{host}" autocomplete="off" /></label>
+                            </div>
+                            <label class="check mt-s"><input type="checkbox" name="Monitor.WatchAll" value="true" checked="@f.WatchAll" /><input type="hidden" name="Monitor.WatchAll" value="false" /> Neue Units automatisch überwachen (Container laufen und sind nicht <code>unhealthy</code>)</label>
+                            <p class="muted xs mt-xs m0">Gestört ist eine Unit nach @f.Attempts Fehlversuchen im Abstand von @f.RetryDelaySeconds s. Dann startet der Agent sie über ihren systemd-Dienst neu und mailt; nach @f.MaxRestarts Neustarts in @f.RestartWindowHours Stunden setzt er aus. Mails gibt es nur bei Änderungen.</p>
+                            <button type="submit" class="btn primary sm mt-s">@Icon.Svg("check")Speichern</button>
+                        </form>
+                        <form method="post" asp-page-handler="TestMail" asp-route-id="@s.Id" class="inline mt">
+                            <input name="to" class="url-input" placeholder="@(st.Settings.MailTo is { Count: > 0 } m ? "Testmail an " + string.Join(", ", m) : "Testmail an …")" aria-label="Empfänger der Testmail" autocomplete="off" />
+                            <button type="submit" class="btn sm">@Icon.Svg("mail")Testmail</button>
+                        </form>
+                    </details>
+                }
+                @if (st.Events.Count > 0)
+                {
+                    <h3 class="small mt mb-4">Zuletzt</h3>
+                    <ul class="plain-list small">
+                        @foreach (var e in st.Events.AsEnumerable().Reverse().Take(5))
+                        {
+                            var (tone, text) = Display.MonitorEvent(e.Type);
+                            <li><span class="badge @tone">@text</span> <a href="@UnitHref(s.Id, e.Unit)">@UnitName(e.Unit)</a> <span class="faint xs">@Display.Ago(e.At)</span></li>
+                        }
+                    </ul>
+                    <a class="small" href="/Audit">alle im Protokoll (Benutzer „monitor“)</a>
                 }
             }
             else
             {
-                <p class="muted small mt-s">@(mon?.Error ?? "Noch kein Stand – öffne die Überwachung.")</p>
+                <p class="muted small mt-s">@(mon?.Error ?? "Noch kein Stand – der Hub fragt den Agenten jede Minute.")</p>
             }
-            <a class="btn sm mt" href="/Servers/@s.Id/Monitor">@Icon.Svg("arrow-right")Überwachung öffnen</a>
         </section>
 
         </div>
@@ -304,4 +356,8 @@ else
 }
 @section Scripts {
     <script src="~/js/app.js" asp-append-version="true"></script>
+}
+@functions {
+    private static string UnitHref(Guid server, string unit) => unit.IndexOf('/') is var i and > 0 ? $"/Units/{server}/{unit[..i]}/{Uri.EscapeDataString(unit[(i + 1)..])}" : $"/Servers/{server}";
+    private static string UnitName(string unit) => unit.IndexOf('/') is var i and > 0 ? unit[(i + 1)..] : unit;
 }

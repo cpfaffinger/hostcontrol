@@ -57,7 +57,7 @@ public sealed class HubApiTests : IAsyncLifetime
         };
         _agent = AgentHost.Build(new AgentState(config, _agentKey), _runner, [], monitor: new MonitorOptions(Directory.CreateDirectory(Path.Combine(_root, "monitor")).FullName)
         {
-            PulseserviceConfig = Path.Combine(_root, "pulseservice.conf"),
+            LegacyConfig = Path.Combine(_root, "pulseservice.conf"),
         });
         await _agent.StartAsync();
 
@@ -366,7 +366,7 @@ public sealed class HubApiTests : IAsyncLifetime
         var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite, ApiScopes.AuditRead]));
         var status = await admin.GetFromJsonAsync<MonitorStatus>("servers/web1/monitor");
         Assert.False(status!.Settings.Enabled);
-        Assert.Null(status.Pulseservice);
+        Assert.Null(status.Legacy);
 
         var refused = await admin.PutAsJsonAsync("servers/web1/monitor", new MonitorSettings(Enabled: true, IntervalSeconds: 5));
         Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
@@ -407,7 +407,34 @@ public sealed class HubApiTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Hub_retires_pulseservice_by_itself_only_when_every_entry_is_a_unit()
+    public async Task Unit_monitor_is_read_and_changed_per_unit()
+    {
+        var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite, ApiScopes.UnitsRead]));
+        var before = await admin.GetFromJsonAsync<ApiUnitMonitor>("servers/web1/units/dockerweb/shop/monitor");
+        Assert.Equal("containers", before!.Mode);
+        Assert.False(before.MonitorEnabled);
+
+        var bad = await admin.PutAsJsonAsync("servers/web1/units/dockerweb/shop/monitor", new ApiUnitMonitorRequest("url"));
+        Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("servers/web1/units/dockerweb/shop/monitor", new ApiUnitMonitorRequest("sometimes"))).StatusCode);
+
+        var put = await admin.PutAsJsonAsync("servers/web1/units/dockerweb/shop/monitor",
+            new ApiUnitMonitorRequest("url", ["http://127.0.0.1:1/health", "http://127.0.0.1:2/health"], AutoRestart: false));
+        Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        var after = (await put.Content.ReadFromJsonAsync<ApiUnitMonitor>())!;
+        Assert.Equal("url", after.Mode);
+        Assert.Equal(["http://127.0.0.1:1/health", "http://127.0.0.1:2/health"], after.Urls);
+        Assert.False(after.AutoRestart);
+        // The server-wide values stay as they were.
+        Assert.False((await admin.GetFromJsonAsync<MonitorStatus>("servers/web1/monitor"))!.Settings.Enabled);
+
+        var viewer = Client(await TokenAsync("vic", [ApiScopes.UnitsRead]));
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync("servers/web1/units/dockerweb/shop/monitor")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PutAsJsonAsync("servers/web1/units/dockerweb/shop/monitor", new ApiUnitMonitorRequest("off"))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Hub_replaces_an_old_cron_script_by_itself_only_when_every_entry_is_a_unit()
     {
         const string cron = "*/5 * * * * /usr/local/bin/pulseservice.sh >> /var/log/pulseservice.log 2>&1\n";
         _runner.Crontab = cron;
@@ -419,11 +446,11 @@ public sealed class HubApiTests : IAsyncLifetime
             _hub.Services.GetRequiredService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>(), NullLogger<MonitorRefreshService>.Instance);
         var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.AuditRead]));
 
-        // fiskus-bridge.service is no unit: switching pulseservice off would leave it unwatched.
+        // fiskus-bridge.service is no unit: switching the script off would leave it unwatched.
         await Service().RunOnceAsync(default);
         Assert.Equal(cron, _runner.Crontab);
         Assert.False((await admin.GetFromJsonAsync<MonitorStatus>("servers/web1/monitor"))!.Settings.Enabled);
-        var refused = (await admin.GetFromJsonAsync<List<ApiAuditEntry>>("audit?action=pulseservice-takeover"))!.Single();
+        var refused = (await admin.GetFromJsonAsync<List<ApiAuditEntry>>("audit?action=monitor-takeover"))!.Single();
         Assert.False(refused.Success);
         Assert.Contains("fiskus-bridge.service", refused.Detail);
 
@@ -434,8 +461,8 @@ public sealed class HubApiTests : IAsyncLifetime
         Assert.True(status.Settings.Enabled);
         Assert.Equal("http://127.0.0.1:1/health", status.Settings.Checks!.Single(c => c.Unit == "dockerweb/shop").Url);
         Assert.Equal(["ops@example.com"], status.Settings.MailTo);
-        Assert.False(status.Pulseservice!.CronActive);
-        var done = (await admin.GetFromJsonAsync<List<ApiAuditEntry>>("audit?action=pulseservice-takeover"))!.First();
+        Assert.False(status.Legacy!.CronActive);
+        var done = (await admin.GetFromJsonAsync<List<ApiAuditEntry>>("audit?action=monitor-takeover"))!.First();
         Assert.True(done.Success);
         Assert.Equal("auto", done.User);
 

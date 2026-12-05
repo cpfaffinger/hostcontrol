@@ -125,8 +125,10 @@ command only and shows up as "Update verschoben" in the hub.
 
 ## Monitoring
 
-Each agent watches the units of its own host – also while the hub is unreachable – and replaces the old
-`pulseservice` cron script (*Server → Überwachung*, or `GET/PUT /api/v1/servers/{server}/monitor`).
+Each agent watches the units of its own host – also while the hub is unreachable. How a unit is checked is set on
+the unit's page (*Überwachung*: containers, URLs or off, automatic restart) or with
+`GET/PUT /api/v1/servers/{server}/units/{kind}/{name}/monitor`; what applies to all units of a server (on/off,
+interval, restart limit, mail) is on the server's page or `GET/PUT /api/v1/servers/{server}/monitor`.
 
 - Every 5 minutes (configurable) each unit is checked: with one or more URLs (local addresses that must all answer
   2xx, redirects followed, certificate not checked; e.g. web and ingest of one compose project) or, without any, by its containers (all running, none `unhealthy`; `starting`
@@ -136,16 +138,16 @@ Each agent watches the units of its own host – also while the hub is unreachab
   stopped on purpose and are left alone; nothing is restarted while a job of the unit or an agent update runs, and
   the first round starts 2 minutes after the agent (containers come up after a reboot).
 - Mails go out only on changes (down, restarted – healthy again or not –, restart failed, suspended, recovered),
-  through the host's `sendmail` like pulseservice did. Defaults for new servers: `HOSTCONTROL_MONITOR_MAIL_TO`,
+  through the host's own `sendmail`. Defaults for new servers: `HOSTCONTROL_MONITOR_MAIL_TO`,
   `HOSTCONTROL_MONITOR_MAIL_FROM` (`{host}` = host name).
-- Events appear on the page and in the audit log (user `monitor`); the overview marks units the monitor finds down.
-- Taking over pulseservice: the hub does it by itself for every server whose agent reports an active pulseservice
-  cron (within a minute after onboarding): it copies the checks into the monitor, switches the monitor on and only
-  then comments the cron line out (`#hostcontrol-off#`), audit user `auto`. It leaves pulseservice running when an
-  entry restarts something that is not a unit of the host (move such services to `docker-compose@`) and says so
-  once an hour in the audit log; `HOSTCONTROL_MONITOR_TAKE_OVER_PULSESERVICE=false` turns it off. By hand: the page shows its checks from `/etc/pulseservice.conf` that belong to units of the
-  host (several entries for the same unit become one check with all their URLs). *Prüfungen übernehmen* copies them and switches the monitor on, *pulseservice-Cron abschalten* comments
-  its line in root's crontab out (marked `#hostcontrol-off#`, can be switched on again).
+- Events appear on the unit's and the server's page and in the audit log (user `monitor`); the overview marks units
+  the monitor finds down.
+- Older monitoring cron scripts (an ini file of URL checks with `systemctl restart dockerweb@…|docker-compose@…`
+  commands, run from root's crontab) are replaced on onboarding: the hub copies their checks to the units, switches
+  the monitor on and only then comments the cron line out (`#hostcontrol-off#`), audit user `auto`. It leaves the
+  script running when an entry restarts something that is not a unit of the host (move such services to
+  `docker-compose@`) and says so on the server's page, where an admin can take it over anyway;
+  `HOSTCONTROL_MONITOR_TAKE_OVER_LEGACY=false` turns the automatic takeover off.
 - Settings live on the host in `/etc/hostcontrol-agent/monitor.json`, events in `monitor-events.json`.
 
 ## Production servers

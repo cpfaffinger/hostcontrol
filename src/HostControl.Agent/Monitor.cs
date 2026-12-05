@@ -17,12 +17,13 @@ public sealed record MonitorOptions(string Dir)
     public double TimeScale { get; init; } = 1;
 
     public string SendmailPath { get; init; } = "/usr/sbin/sendmail";
-    public string PulseserviceConfig { get; init; } = "/etc/pulseservice.conf";
+    /// <summary>Config file of the cron script this monitor replaces; its checks are taken over once.</summary>
+    public string LegacyConfig { get; init; } = "/etc/pulseservice.conf";
 }
 
 /// <summary>
-/// Watches the units of this host on its own, also while the hub is unreachable (the successor of the
-/// pulseservice cron script). A unit is down when its check fails <see cref="MonitorSettings.Attempts"/> times
+/// Watches the units of this host on its own, also while the hub is unreachable (it replaces the old
+/// monitoring cron script). A unit is down when its check fails <see cref="MonitorSettings.Attempts"/> times
 /// in a row. Then the monitor restarts it through its systemd service - at most MaxRestarts times within the
 /// restart window, after that it only reports until the unit is healthy again - and mails the recipients.
 /// Units whose systemd service is not active were stopped on purpose and are left alone, and nothing is
@@ -146,7 +147,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
 
     // --- status -------------------------------------------------------------------------------------------------
 
-    public MonitorStatus Status(PulseserviceInfo? pulseservice)
+    public MonitorStatus Status(LegacyMonitorInfo? legacy)
     {
         var units = _states.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s =>
         {
@@ -160,7 +161,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         }).ToList();
         List<MonitorEvent> events;
         lock (_events) events = [.. _events];
-        return new MonitorStatus(_settings, _lastRunAt, units, events, pulseservice);
+        return new MonitorStatus(_settings, _lastRunAt, units, events, legacy);
     }
 
     private void AddEvent(string unit, string type, string text)
@@ -483,7 +484,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
 
     // --- mail ---------------------------------------------------------------------------------------------------
 
-    /// <summary>Mails all recipients through the local sendmail (Postfix), like pulseservice did.</summary>
+    /// <summary>Mails all recipients through the local sendmail (Postfix), like the old cron script did.</summary>
     private async Task MailAsync(MonitorSettings s, UnitDef def, string what, string text, CancellationToken ct)
     {
         if (s.MailTo is not { Count: > 0 } to) return;
@@ -534,19 +535,23 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
     }
 }
 
-/// <summary>Takes over the checks of the old pulseservice cron script and switches its cron entry off.</summary>
-public sealed class Pulseservice(IProcessRunner runner, HostInventory inventory, MonitorOptions options)
+/// <summary>
+/// The old monitoring cron script (a shell script in root's crontab with an ini file of URL checks and restart
+/// commands): reads its checks so the monitor can take them over, and switches its cron entry off.
+/// </summary>
+public sealed class LegacyMonitor(IProcessRunner runner, HostInventory inventory, MonitorOptions options)
 {
     private const string Marker = "#hostcontrol-off# ";
+    private const string Script = "pulseservice.sh";
     private static readonly Regex Restart = new(@"^systemctl\s+restart\s+(dockerweb|docker-compose)@([A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.service)?\s*$", RegexOptions.CultureInvariant);
 
     /// <summary>The checks of the config file, mapped to units of this host, or null without config file.</summary>
-    public async Task<PulseserviceInfo?> ReadAsync(CancellationToken ct)
+    public async Task<LegacyMonitorInfo?> ReadAsync(CancellationToken ct)
     {
-        if (!File.Exists(options.PulseserviceConfig)) return null;
-        var (checks, unmapped) = Parse(await File.ReadAllTextAsync(options.PulseserviceConfig, ct), inventory.Discover());
+        if (!File.Exists(options.LegacyConfig)) return null;
+        var (checks, unmapped) = Parse(await File.ReadAllTextAsync(options.LegacyConfig, ct), inventory.Discover());
         var cron = await runner.RunAsync("crontab", ["-l", "-u", "root"], TimeSpan.FromSeconds(10), ct: ct);
-        return new PulseserviceInfo(cron.Ok && IsActive(cron.Output), checks, unmapped);
+        return new LegacyMonitorInfo(cron.Ok && IsActive(cron.Output), checks, unmapped);
     }
 
     public static (List<MonitorCheck> Checks, List<string> Unmapped) Parse(string conf, IReadOnlyList<UnitDef> units)
@@ -591,9 +596,9 @@ public sealed class Pulseservice(IProcessRunner runner, HostInventory inventory,
     }
 
     public static bool IsActive(string crontab) =>
-        crontab.Replace("\r", "").Split('\n').Any(l => !l.TrimStart().StartsWith('#') && l.Contains("pulseservice.sh", StringComparison.Ordinal));
+        crontab.Replace("\r", "").Split('\n').Any(l => !l.TrimStart().StartsWith('#') && l.Contains(Script, StringComparison.Ordinal));
 
-    /// <summary>Comments out (or back in) root's crontab lines that run pulseservice.sh. Returns what happened.</summary>
+    /// <summary>Comments out (or back in) root's crontab lines that run the old script. Returns what happened.</summary>
     public async Task<(bool Ok, string Text)> SetCronAsync(bool enabled, CancellationToken ct)
     {
         var current = await runner.RunAsync("crontab", ["-l", "-u", "root"], TimeSpan.FromSeconds(10), ct: ct);
@@ -601,14 +606,14 @@ public sealed class Pulseservice(IProcessRunner runner, HostInventory inventory,
         var changed = 0;
         var lines = current.Output.Replace("\r", "").TrimEnd('\n').Split('\n').Select(l =>
         {
-            if (!enabled && !l.TrimStart().StartsWith('#') && l.Contains("pulseservice.sh", StringComparison.Ordinal)) { changed++; return Marker + l; }
+            if (!enabled && !l.TrimStart().StartsWith('#') && l.Contains(Script, StringComparison.Ordinal)) { changed++; return Marker + l; }
             if (enabled && l.StartsWith(Marker, StringComparison.Ordinal)) { changed++; return l[Marker.Length..]; }
             return l;
         }).ToList();
-        if (changed == 0) return (true, enabled ? "no pulseservice line was switched off by HostControl" : "pulseservice is not in root's crontab (already off)");
+        if (changed == 0) return (true, enabled ? "no line of the old monitoring script was switched off by HostControl" : "the old monitoring script is not in root's crontab (already off)");
         var write = await runner.RunAsync("crontab", ["-u", "root", "-"], TimeSpan.FromSeconds(10), ct: ct, input: string.Join('\n', lines) + "\n");
         return write.Ok
-            ? (true, enabled ? $"pulseservice cron switched on again ({changed} line(s))" : $"pulseservice cron switched off ({changed} line(s), marked '{Marker.Trim()}')")
+            ? (true, enabled ? $"old monitoring script switched on again ({changed} line(s))" : $"old monitoring script switched off ({changed} line(s), marked '{Marker.Trim()}')")
             : (false, "crontab write failed: " + write.Output.Trim());
     }
 }

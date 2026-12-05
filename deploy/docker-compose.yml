@@ -31,8 +31,8 @@ services:
       Hub__MonitorMailTo: ${HOSTCONTROL_MONITOR_MAIL_TO:-}
       Hub__MonitorMailFrom: ${HOSTCONTROL_MONITOR_MAIL_FROM:-}
       Hub__MonitorRefreshSeconds: ${HOSTCONTROL_MONITOR_REFRESH_SECONDS:-60}
-      # Retire pulseservice automatically where an agent finds it (only when every entry belongs to a unit).
-      Hub__MonitorTakeOverPulseservice: ${HOSTCONTROL_MONITOR_TAKE_OVER_PULSESERVICE:-true}
+      # Replace an older monitoring cron script automatically where an agent finds one (only when every entry belongs to a unit).
+      Hub__MonitorTakeOverLegacy: ${HOSTCONTROL_MONITOR_TAKE_OVER_LEGACY:-true}
       # Optional: create agent DNS records automatically (Cloudflare API token with DNS edit on that zone).
       Hub__Dns__CloudflareApiToken: ${HOSTCONTROL_DNS_CLOUDFLARE_TOKEN:-}
       Hub__Dns__ZoneId: ${HOSTCONTROL_DNS_ZONE_ID:-}

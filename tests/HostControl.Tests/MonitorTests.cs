@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using HostControl.Agent;
+using HostControl.Hub.Services;
 using HostControl.Protocol;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -8,14 +9,14 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HostControl.Tests;
 
-/// <summary>The agent's own unit monitor (successor of the pulseservice cron script).</summary>
+/// <summary>The agent's own unit monitor.</summary>
 public sealed class MonitorTests : IDisposable
 {
     private readonly string _root = Directory.CreateTempSubdirectory("hc-monitor").FullName;
     private readonly ECDsa _key = Signing.CreateKey();
     private readonly HostRunner _runner = new();
     private readonly UnitMonitor _monitor;
-    private readonly Pulseservice _pulse;
+    private readonly LegacyMonitor _legacy;
 
     public MonitorTests()
     {
@@ -40,10 +41,10 @@ public sealed class MonitorTests : IDisposable
         var options = new MonitorOptions(Directory.CreateDirectory(Path.Combine(_root, "conf")).FullName)
         {
             TimeScale = 0.0005,
-            PulseserviceConfig = Path.Combine(_root, "pulseservice.conf"),
+            LegacyConfig = Path.Combine(_root, "pulseservice.conf"),
         };
         _monitor = new UnitMonitor(state, inventory, new UnitOperations(_runner, jobs), jobs, _runner, options, NullLogger<UnitMonitor>.Instance);
-        _pulse = new Pulseservice(_runner, inventory, options);
+        _legacy = new LegacyMonitor(_runner, inventory, options);
     }
 
     public void Dispose()
@@ -204,25 +205,52 @@ public sealed class MonitorTests : IDisposable
     }
 
     [Fact]
-    public void Page_form_stores_only_what_differs_from_the_default()
+    public void A_unit_gets_its_own_entry_only_where_it_differs_from_the_server_default()
     {
-        var form = new HostControl.Hub.Pages.Servers.MonitorModel.SettingsForm { Enabled = true, IntervalMinutes = 5, MailTo = "a@example.com; b@example.com" };
-        HostControl.Hub.Pages.Servers.MonitorModel.RowForm Row(string unit, string mode, string? url = null, bool auto = true) => new() { Unit = unit, Mode = mode, Url = url, AutoRestart = auto };
-        var (s, error) = HostControl.Hub.Pages.Servers.MonitorModel.Build(form,
-            [Row("dockerweb/a", "containers"), Row("dockerweb/b", "url", " http://127.0.0.1:28001/health.php "), Row("compose/c", "off"), Row("compose/d", "containers", auto: false),
-             Row("compose/e", "url", "http://127.0.0.1:5000/api/health, http://127.0.0.1:5001/api/health")]);
-        Assert.Null(error);
-        Assert.Equal(300, s!.IntervalSeconds);
-        Assert.Equal(["a@example.com", "b@example.com"], s.MailTo);
-        Assert.Equal(["http://127.0.0.1:5000/api/health", "http://127.0.0.1:5001/api/health"], MonitorCheck.AllUrls(s.Checks!.Single(c => c.Unit == "compose/e")));
-        Assert.Equal(["dockerweb/b url", "compose/c off", "compose/d no-restart", "compose/e url"],
+        var settings = new MonitorSettings(Enabled: true, WatchAll: true, Checks: [new MonitorCheck("compose/x", "http://127.0.0.1:9/")]);
+        MonitorSettings With(MonitorSettings s, string unit, string mode, string[]? urls = null, bool auto = true)
+        {
+            var (r, error) = MonitorService.WithUnit(s, unit, new MonitorService.UnitCheck(mode, urls ?? [], auto));
+            Assert.Null(error);
+            return r!;
+        }
+        var s = With(settings, "dockerweb/a", "containers");
+        s = With(s, "dockerweb/b", "url", [" http://127.0.0.1:28001/health.php "]);
+        s = With(s, "compose/c", "off");
+        s = With(s, "compose/d", "containers", auto: false);
+        s = With(s, "compose/e", "url", ["http://127.0.0.1:5000/api/health", "http://127.0.0.1:5001/api/health"]);
+        s = With(s, "compose/x", "containers"); // back to the default: its entry goes
+        Assert.Equal(["compose/c off", "compose/d no-restart", "compose/e url", "dockerweb/b url"],
             s.Checks!.Select(c => $"{c.Unit} {(!c.Enabled ? "off" : c.Url is not null ? "url" : !c.AutoRestart ? "no-restart" : "?")}"));
-        Assert.Equal("http://127.0.0.1:28001/health.php", s.Checks![0].Url);
-        Assert.Contains("Adresse", HostControl.Hub.Pages.Servers.MonitorModel.Build(form, [Row("dockerweb/b", "url")]).Error);
+        Assert.Equal("http://127.0.0.1:28001/health.php", s.Checks!.Single(c => c.Unit == "dockerweb/b").Url);
+        Assert.Equal(["http://127.0.0.1:5000/api/health", "http://127.0.0.1:5001/api/health"], MonitorCheck.AllUrls(s.Checks!.Single(c => c.Unit == "compose/e")));
+        Assert.Equal(new MonitorService.UnitCheck("url", ["http://127.0.0.1:5000/api/health", "http://127.0.0.1:5001/api/health"], true).Urls,
+            MonitorService.CheckOf(s, "compose/e").Urls);
+        Assert.Equal("containers", MonitorService.CheckOf(s, "dockerweb/a").Mode);
+        Assert.Equal("off", MonitorService.CheckOf(s, "compose/c").Mode);
+        Assert.False(MonitorService.CheckOf(s, "compose/d").AutoRestart);
+        Assert.Contains("Adresse", MonitorService.WithUnit(s, "dockerweb/b", new MonitorService.UnitCheck("url", [], true)).Error);
+        // Without watchAll an unlisted unit is not watched, and "off" needs no entry.
+        Assert.Equal("off", MonitorService.CheckOf(s with { WatchAll = false }, "dockerweb/z").Mode);
+        Assert.DoesNotContain(With(s with { WatchAll = false }, "compose/c", "off").Checks!, c => c.Unit == "compose/c");
     }
 
     [Fact]
-    public async Task Pulseservice_checks_are_taken_over_and_its_cron_switched_off()
+    public void Server_values_change_timing_and_mail_but_keep_the_units()
+    {
+        var settings = new MonitorSettings(Checks: [new MonitorCheck("dockerweb/b", "http://127.0.0.1:1/")]);
+        var values = new MonitorService.ServerValues { Enabled = true, IntervalMinutes = 99, MailTo = "a@example.com; b@example.com", MailFrom = " " };
+        var s = MonitorService.WithServerValues(settings, values);
+        Assert.True(s.Enabled);
+        Assert.Equal(3600, s.IntervalSeconds);
+        Assert.Equal(["a@example.com", "b@example.com"], s.MailTo);
+        Assert.Null(s.MailFrom);
+        Assert.Equal(settings.Checks, s.Checks);
+        Assert.Equal(60, MonitorService.ServerValues.From(s).IntervalMinutes);
+    }
+
+    [Fact]
+    public async Task Checks_of_the_old_cron_script_are_taken_over_and_its_cron_switched_off()
     {
         File.WriteAllText(Path.Combine(_root, "pulseservice.conf"), """
             # comment
@@ -248,21 +276,21 @@ public sealed class MonitorTests : IDisposable
             """);
         _runner.Crontab = "MAILTO=\"\"\n# pulseservice: restart unhealthy production containers\n*/5 * * * * /usr/local/bin/pulseservice.sh >> /var/log/pulseservice.log 2>&1\n0 3 * * * /root/backup\n";
 
-        var info = await _pulse.ReadAsync(default);
+        var info = await _legacy.ReadAsync(default);
         Assert.NotNull(info);
         Assert.True(info.CronActive);
         Assert.Equal(["dockerweb/shop http://127.0.0.1:28001/health.php", "compose/wiki http://127.0.0.1:33004/healthz http://127.0.0.1:33005/api/health"],
             info.Checks.Select(c => $"{c.Unit} {string.Join(' ', MonitorCheck.AllUrls(c))}"));
         Assert.Equal(2, info.Unmapped.Count);
 
-        var (ok, text) = await _pulse.SetCronAsync(false, default);
+        var (ok, text) = await _legacy.SetCronAsync(false, default);
         Assert.True(ok, text);
         Assert.Contains("#hostcontrol-off# */5 * * * * /usr/local/bin/pulseservice.sh", _runner.Crontab);
         Assert.Contains("\n0 3 * * * /root/backup\n", _runner.Crontab);
-        Assert.False((await _pulse.ReadAsync(default))!.CronActive);
+        Assert.False((await _legacy.ReadAsync(default))!.CronActive);
 
-        Assert.True((await _pulse.SetCronAsync(true, default)).Ok);
-        Assert.True((await _pulse.ReadAsync(default))!.CronActive);
+        Assert.True((await _legacy.SetCronAsync(true, default)).Ok);
+        Assert.True((await _legacy.ReadAsync(default))!.CronActive);
     }
 
     [Fact]

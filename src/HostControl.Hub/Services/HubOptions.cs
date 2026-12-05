@@ -43,10 +43,10 @@ public sealed class HubOptions
     public int MonitorRefreshSeconds { get; set; } = 60;
 
     /// <summary>
-    /// When an agent reports an active pulseservice cron (the monitor's predecessor), the hub takes its checks over,
-    /// switches the monitor on and then switches the cron off - only when every pulseservice entry belongs to a unit.
+    /// When an agent reports an older monitoring cron script that is still active, the hub takes its checks over,
+    /// switches the monitor on and then switches the script off - only when every entry of the script belongs to a unit.
     /// </summary>
-    public bool MonitorTakeOverPulseservice { get; set; } = true;
+    public bool MonitorTakeOverLegacy { get; set; } = true;
 
     /// <summary>Recipients (comma separated) put into the monitor settings of a server when its monitor is switched on without any.</summary>
     public string MonitorMailTo { get; set; } = "";

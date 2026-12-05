@@ -204,10 +204,10 @@ public sealed record MonitorEvent(
     [property: Description("down, restarted, restart-failed, recovered, suspended, mail-failed")] string Type,
     string Text);
 
-[Description("The old pulseservice script on this host, if any.")]
-public sealed record PulseserviceInfo(
-    [property: Description("True while root's crontab still runs /usr/local/bin/pulseservice.sh.")] bool CronActive,
-    [property: Description("Entries of /etc/pulseservice.conf that map to a unit of this host.")] IReadOnlyList<MonitorCheck> Checks,
+[Description("An older monitoring cron script on this host that the monitor replaces, if any.")]
+public sealed record LegacyMonitorInfo(
+    [property: Description("True while root's crontab still runs the old script.")] bool CronActive,
+    [property: Description("Checks of the old script that map to a unit of this host.")] IReadOnlyList<MonitorCheck> Checks,
     [property: Description("Entries that restart something else than a unit (not taken over).")] IReadOnlyList<string> Unmapped);
 
 [Description("Settings and current state of the monitor of one host.")]
@@ -216,7 +216,7 @@ public sealed record MonitorStatus(
     DateTimeOffset? LastRunAt,
     IReadOnlyList<MonitorUnitState> Units,
     [property: Description("Newest last.")] IReadOnlyList<MonitorEvent> Events,
-    PulseserviceInfo? Pulseservice);
+    LegacyMonitorInfo? Legacy);
 
 public sealed record MailTestRequest(string? To = null);
 
