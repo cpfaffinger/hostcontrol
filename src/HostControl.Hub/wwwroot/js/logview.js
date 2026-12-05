@@ -32,6 +32,9 @@
     const WORD_WARN = /\b(?:WARN|WARNING|DEPRECATED|DEPRECATION)\b|PHP (?:Warning|Deprecated|Notice)|\w*Deprecation(?:Warning)?\b|\bdeprecated\b|\btimed? ?out\b|\bretry(?:ing)?\b/i;
     const WORD_INFO = /\b(?:INFO|NOTICE|DEBUG|TRACE|VERBOSE)\b/;
 
+    // ANSI escape sequences (colours, bold, cursor moves) as terminal loggers write them.
+    const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
+
     // Lines that continue the one before (stack traces, wrapped messages).
     const CONTINUATION = /^(?:\s+\S|at\s|#\d+\s|Stack trace:|Caused by:|\.\.\. \d+ more|\}$|\]$)/;
 
@@ -102,7 +105,8 @@
     function parse(text) {
         const out = [];
         const lastByContainer = new Map();
-        for (const raw of String(text ?? "").replace(/\r/g, "").split("\n")) {
+        // Colour codes of the container's own logger ("\x1b[32minfo\x1b[39m:", Wiki.js, winston, ...) would hide the level.
+        for (const raw of String(text ?? "").replace(/\r/g, "").replace(ANSI, "").split("\n")) {
             if (raw === "") continue;
             const m = PREFIX.exec(raw);
             const container = m?.[1] ?? null;

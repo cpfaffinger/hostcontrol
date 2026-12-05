@@ -118,6 +118,7 @@ p { margin: 0; }
 
 .flash { padding: 12px 16px; border-radius: 12px; background: var(--ok-bg); color: var(--ok); margin-bottom: 20px; font-weight: 500; }
 .flash.error { background: var(--bad-bg); color: var(--bad); }
+.flash.warn { background: var(--warn-bg); color: var(--warn); font-weight: 400; line-height: 1.5; }
 
 /* ---------- cards ---------- */
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); margin-bottom: 20px; }

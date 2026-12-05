@@ -31,6 +31,9 @@ const cases = [
  ['2026-12-04T12:48:58.6Z [Fri Dec 04 13:48:58.673474 2026] [authz_core:error] [pid 19722:tid 19722] [client 35.225.108.166:0] AH01630: client denied by server configuration: /var/www/html/.env', 'access', 403],
  ['2026-12-04T12:48:58.6Z [Fri Dec 04 13:48:58.673474 2026] [php:error] [pid 1] [client 1.2.3.4:0] script \'/var/www/html/wp-login.php\' not found or unable to stat', 'access', 404],
  ['2026-12-04T12:48:58.6Z [Fri Dec 04 13:48:58.673474 2026] [php:error] [pid 1] [client 1.2.3.4:0] PHP Fatal error:  Uncaught Error: Call to undefined function foo()', 'error'],
+ // Wiki.js colours its level with ANSI codes
+ ['2026-12-05T11:45:13.382Z 2026-12-05T11:45:13.382Z [MASTER] \u001b[32minfo\u001b[39m: Pulled latest locale updates for German', 'info'],
+ ['2026-12-05T11:45:13.382Z 2026-12-05T11:45:13.382Z [JOB] \u001b[31merror\u001b[39m: Database connection failed', 'error'],
 ];
 let bad = 0;
 const lines = L.parse(cases.map(c => c[0]).join('\n'));

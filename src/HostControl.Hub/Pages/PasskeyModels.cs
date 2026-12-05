@@ -50,6 +50,7 @@ public static class Display
     {
         (_, "unhealthy") => "bad",
         ("running", "starting") => "warn",
+        _ when IsUnmanaged(u) => "warn", // containers run, but systemd does not know: not watched, not started at boot
         ("running", _) => "ok",
         ("partial", _) => "warn",
         _ when u.UnitActive == "active" => "bad", // unit says active, containers are not running
@@ -57,6 +58,13 @@ public static class Display
     };
 
     public static bool IsProblem(UnitSummary u) => Tone(u) is "bad" or "warn";
+
+    /// <summary>
+    /// Containers run although the unit's systemd service is inactive or failed - started by hand with
+    /// <c>docker compose up</c>. The monitor leaves such a unit alone (it counts as stopped on purpose), and after a
+    /// reboot it does not come back through systemd.
+    /// </summary>
+    public static bool IsUnmanaged(UnitSummary u) => u.State is "running" or "partial" && u.UnitActive is "inactive" or "failed";
 
     /// <summary>Stages without containers whose unit is not active: shown collapsed.</summary>
     public static bool IsDormant(UnitSummary u) => u.State == "missing" && u.UnitActive != "active";
