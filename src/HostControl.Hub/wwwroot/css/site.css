@@ -270,8 +270,20 @@ pre.log { margin: 0; background: var(--code-bg); color: #C9D1DD; font-size: 12.5
 pre.log .ln { display: block; padding-left: 8px; border-left: 3px solid transparent; }
 pre.log .ln.error { color: #FF9C93; border-left-color: #F0574B; background: rgba(240, 87, 75, .10); }
 pre.log .ln.warn { color: #F2C063; border-left-color: #E0A23A; background: rgba(224, 162, 58, .07); }
-pre.log .ln.info { color: #A9C8FF; }
-pre.log .ln.access { color: #8A94A4; }
+pre.log .ln.info { color: #A9C8FF; border-left-color: #4F7BD9; }
+pre.log .ln.access { color: #8A94A4; border-left-color: rgba(94, 211, 148, .45); }
+pre.log .ln.access.s3 { border-left-color: rgba(110, 190, 230, .5); }
+pre.log .ln.access.s4 { border-left-color: rgba(224, 162, 58, .6); }
+/* Level tag in front of each line: FEHLER, WARN, INFO or the HTTP status. */
+pre.log .lv { display: inline-block; min-width: 6.5ch; padding: 0 5px; border-radius: 4px; font-size: .86em; font-weight: 700; text-align: center; line-height: 1.45; }
+pre.log .ln.error .lv { background: #F0574B; color: #1B0A08; }
+pre.log .ln.warn .lv { background: #E0A23A; color: #1D1304; }
+pre.log .ln.info .lv { background: rgba(79, 123, 217, .28); color: #BFD5FF; }
+pre.log .ln.access .lv { background: rgba(94, 211, 148, .16); color: #5ED394; }
+pre.log .ln.access.s3 .lv { background: rgba(110, 190, 230, .16); color: #8CCFEF; }
+pre.log .ln.access.s4 .lv { background: rgba(224, 162, 58, .18); color: #F2C063; }
+pre.log .ln.plain .lv { color: #4E5866; }
+pre.log .req { color: #DCE3EC; font-weight: 600; }
 pre.log .ln.hide { display: none; }
 pre.log .ts { color: #66717F; margin-right: 4px; }
 pre.log .ctr { margin-right: 4px; font-weight: 600; }

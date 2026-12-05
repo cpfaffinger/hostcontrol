@@ -25,7 +25,12 @@
 
     function render(text) {
         const L = window.HostControlLog;
-        if (!L) { log.textContent = text; return; }
+        if (!L) {
+            // Without the classifier the raw text stays readable; say why the colours are missing.
+            const why = (window.hcErrors ?? []).join(" · ") || "logview.js nicht geladen";
+            log.textContent = `[Farbdarstellung nicht verfügbar: ${why} · ${navigator.userAgent}]\n` + text;
+            return;
+        }
         lines = L.parse(text);
         const counts = { error: 0, warn: 0, info: 0, access: 0, plain: 0 };
         const containers = new Set();
@@ -33,7 +38,11 @@
         for (const l of lines) {
             counts[l.level]++;
             const el = document.createElement("span");
-            el.className = "ln " + l.level;
+            el.className = "ln " + l.level + (l.status ? " s" + String(l.status)[0] : "");
+            const tag = document.createElement("span");
+            tag.className = "lv";
+            tag.textContent = L.label(l);
+            el.append(tag, " "); // the space keeps copied lines readable
             if (l.time) {
                 const ts = document.createElement("span");
                 ts.className = "ts";
@@ -49,17 +58,13 @@
                 c.style.color = `hsl(${L.hueOf(l.container)} 65% 68%)`;
                 el.append(c);
             }
-            if (l.status) {
-                // Colour only the status code inside the access line.
-                const s = String(l.status);
-                const at = l.msg.indexOf(`" ${s} `);
-                if (at >= 0) {
-                    const code = document.createElement("span");
-                    code.className = "st" + s[0];
-                    code.textContent = s;
-                    el.append(l.msg.slice(0, at + 2), code, l.msg.slice(at + 2 + s.length));
-                } else el.append(l.msg);
-            } else el.append(l.msg);
+            for (const [cls, text] of L.segments(l.msg, l.status)) {
+                if (!cls) { el.append(text); continue; }
+                const part = document.createElement("span");
+                part.className = cls;
+                part.textContent = text;
+                el.append(part);
+            }
             el.append("\n");
             l.el = el;
             frag.append(el);

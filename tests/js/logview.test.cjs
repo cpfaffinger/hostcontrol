@@ -36,5 +36,15 @@ let bad = 0;
 const lines = L.parse(cases.map(c => c[0]).join('\n'));
 cases.forEach((c, i) => { const l = lines[i]; const ok = l.level === c[1] && (c[2] === undefined || l.status === c[2]);
   if (!ok) { bad++; console.log('FAIL', c[1], '->', l.level, l.status, '|', l.msg.slice(0, 80)); } });
+// Display: tag per line and the request/status parts of an access line.
+const expect = (what, got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) { bad++; console.log('FAIL', what, JSON.stringify(got)); } };
+expect('label access', L.label(lines[0]), '200');
+expect('label error', L.label(lines[9]), 'FEHLER');
+expect('label 5xx', L.label(lines[2]), '502');
+expect('label plain', L.label(lines[18]), '–');
+expect('segments access', L.segments(lines[0].msg, 200).map(p => p[0]), [null, 'req', null, 'st2', null]);
+expect('segments req', L.segments(lines[0].msg, 200)[1][1], 'GET /');
+expect('segments joined', L.segments(lines[1].msg, 404).map(p => p[1]).join(''), lines[1].msg);
+expect('segments plain', L.segments('hello', null), [[null, 'hello']]);
 console.log(`${cases.length - bad}/${cases.length} ok; container of #7: ${lines[6].container}; time: ${L.formatTime(lines[0].time)}`);
 process.exit(bad ? 1 : 0);

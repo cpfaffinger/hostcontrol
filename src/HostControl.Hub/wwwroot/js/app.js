@@ -1,4 +1,11 @@
 // Small page helpers: confirmations, copy buttons, overview filter, collapsible groups, onboarding status.
+
+// Script errors of the page, so a page can show why a feature is missing (on a phone there is no console).
+window.hcErrors = window.hcErrors || [];
+window.addEventListener("error", e => {
+    window.hcErrors.push(`${e.message} (${String(e.filename || "").split("/").pop().split("?")[0]}:${e.lineno}:${e.colno})`);
+});
+
 (() => {
     "use strict";
 

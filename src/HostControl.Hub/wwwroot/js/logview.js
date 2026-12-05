@@ -119,6 +119,34 @@
         return out;
     }
 
+    const LABELS = { error: "FEHLER", warn: "WARN", info: "INFO", access: "REQ", plain: "–" };
+
+    /** Short tag in front of a line: the HTTP status for requests, otherwise the level. */
+    function label(line) {
+        return line.status ? String(line.status) : LABELS[line.level] ?? "–";
+    }
+
+    /**
+     * The message split for display as [class, text] pairs: in a request line the method and path ("req")
+     * and the status code ("st2" … "st5") get their own class, everything else stays unstyled (null).
+     */
+    function segments(msg, status) {
+        if (status) {
+            const s = String(status);
+            const m = /"([A-Z]+) (\S+)[^"]*" (\d{3}) /.exec(msg);
+            if (m && m[3] === s) {
+                const reqStart = m.index + 1;
+                const reqEnd = reqStart + m[1].length + 1 + m[2].length;
+                const st = m.index + m[0].length - 4;
+                return [[null, msg.slice(0, reqStart)], ["req", msg.slice(reqStart, reqEnd)], [null, msg.slice(reqEnd, st)],
+                    ["st" + s[0], s], [null, msg.slice(st + 3)]].filter(p => p[1]);
+            }
+            const at = msg.indexOf(`" ${s} `);
+            if (at >= 0) return [[null, msg.slice(0, at + 2)], ["st" + s[0], s], [null, msg.slice(at + 2 + s.length)]].filter(p => p[1]);
+        }
+        return [[null, msg]];
+    }
+
     /** "2026-12-04 21:17:44" in the browser's time zone. */
     function formatTime(iso) {
         const d = new Date(iso);
@@ -134,7 +162,7 @@
         return (h % 12) * 30 + 15;
     }
 
-    const api = { classify, parse, formatTime, hueOf };
+    const api = { classify, parse, label, segments, formatTime, hueOf };
     if (typeof module === "object" && module.exports) module.exports = api;
     else root.HostControlLog = api;
 })(typeof window !== "undefined" ? window : globalThis);
