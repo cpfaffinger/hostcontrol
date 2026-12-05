@@ -27,7 +27,8 @@
         <div class="toolbar actions-bar">
             @foreach (var action in new[] { "start", "restart", "stop" }.Where(Model.Allows))
             {
-                var running = u!.State == "running";
+                // "Starten" also takes over containers that run without their systemd service.
+                var running = u!.State == "running" && !Display.IsUnmanaged(u);
                 var disabled = action == "start" && running || action == "stop" && u.State is "stopped" or "missing";
                 var label = action switch { "start" => "Starten", "restart" => "Neu starten", _ => "Stoppen" };
                 <form method="post" asp-page-handler="Action" class="inline">
@@ -51,6 +52,14 @@
 @if (Model.Error is not null)
 {
     <div class="flash error" role="alert">@Model.Error</div>
+}
+@if (u is not null && Display.IsUnmanaged(u))
+{
+    <div class="flash warn" role="status">
+        <strong>Läuft ohne systemd.</strong> Die Container laufen, aber <code>@u.SystemdUnit</code> ist <code>@u.UnitActive</code> – vermutlich von Hand mit <code>docker compose up</code> gestartet.
+        Die Überwachung lässt die Unit deshalb in Ruhe, und nach einem Neustart des Servers kommt sie nicht über systemd wieder.
+        @if (canOperate) { <text><strong>Starten</strong> übernimmt die laufenden Container in den Dienst; für den Systemstart auf dem Server zusätzlich <code>systemctl enable @u.SystemdUnit</code>.</text> }
+    </div>
 }
 
 @if (Model.JobId is not null)
