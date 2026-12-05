@@ -95,7 +95,7 @@ namespace HostControl.Agent
             builder.Services.AddSingleton(monitor ?? new MonitorOptions(Directory.CreateTempSubdirectory("hostcontrol-monitor").FullName));
             builder.Services.AddSingleton<UnitMonitor>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<UnitMonitor>());
-            builder.Services.AddSingleton<Pulseservice>();
+            builder.Services.AddSingleton<LegacyMonitor>();
 
             var app = builder.Build();
             app.UseMiddleware<SignatureMiddleware>();
@@ -186,10 +186,10 @@ namespace HostControl.Agent
             });
 
             // The monitor runs on the host itself (see UnitMonitor); the hub reads and changes its settings here.
-            v1.MapGet("/monitor", async (UnitMonitor monitor, Pulseservice pulse, CancellationToken ct) =>
-                Results.Json(monitor.Status(await pulse.ReadAsync(ct)), ProtocolJson.Default.MonitorStatus));
+            v1.MapGet("/monitor", async (UnitMonitor monitor, LegacyMonitor legacy, CancellationToken ct) =>
+                Results.Json(monitor.Status(await legacy.ReadAsync(ct)), ProtocolJson.Default.MonitorStatus));
 
-            v1.MapPut("/monitor", async (HttpRequest req, UnitMonitor monitor, Pulseservice pulse, CancellationToken ct) =>
+            v1.MapPut("/monitor", async (HttpRequest req, UnitMonitor monitor, LegacyMonitor legacy, CancellationToken ct) =>
             {
                 MonitorSettings? body;
                 try { body = await req.ReadFromJsonAsync(ProtocolJson.Default.MonitorSettings, ct); }
@@ -197,7 +197,7 @@ namespace HostControl.Agent
                 var (settings, error) = UnitMonitor.Normalize(body);
                 if (settings is null) return Error(error!, StatusCodes.Status400BadRequest);
                 monitor.Apply(settings);
-                return Results.Json(monitor.Status(await pulse.ReadAsync(ct)), ProtocolJson.Default.MonitorStatus);
+                return Results.Json(monitor.Status(await legacy.ReadAsync(ct)), ProtocolJson.Default.MonitorStatus);
             });
 
             v1.MapPost("/monitor/test-mail", async (HttpRequest req, UnitMonitor monitor, AgentState state, CancellationToken ct) =>
@@ -216,10 +216,10 @@ namespace HostControl.Agent
                 return ok ? Results.Json(new ErrorResult("sent to " + string.Join(", ", to)), ProtocolJson.Default.ErrorResult) : Error(err!, StatusCodes.Status502BadGateway);
             });
 
-            v1.MapPost("/monitor/pulseservice/{action}", async (string action, Pulseservice pulse, CancellationToken ct) =>
+            v1.MapPost("/monitor/legacy/{action}", async (string action, LegacyMonitor legacy, CancellationToken ct) =>
             {
                 if (action is not ("disable" or "enable")) return Error("unknown action", StatusCodes.Status404NotFound);
-                var (ok, text) = await pulse.SetCronAsync(action == "enable", ct);
+                var (ok, text) = await legacy.SetCronAsync(action == "enable", ct);
                 return ok ? Results.Json(new ErrorResult(text), ProtocolJson.Default.ErrorResult) : Error(text, StatusCodes.Status500InternalServerError);
             });
 

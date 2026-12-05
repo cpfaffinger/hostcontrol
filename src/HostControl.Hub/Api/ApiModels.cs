@@ -82,6 +82,21 @@ public sealed record ApiInstallCommand(
 
 public sealed record ApiMessage(string Message);
 
+[Description("How the agent watches one unit, and what it last found.")]
+public sealed record ApiUnitMonitor(
+    [property: Description("containers: the containers must run and not be unhealthy; url: every URL must answer 2xx; off: not watched.")] string Mode,
+    [property: Description("Local URLs the agent calls on its host (mode url).")] IReadOnlyList<string> Urls,
+    [property: Description("Restart the unit through its systemd service when the check keeps failing.")] bool AutoRestart,
+    [property: Description("False while the monitor of the server is off (then nothing is checked).")] bool MonitorEnabled,
+    [property: Description("What the agent last found; null before its first round.")] MonitorUnitState? State,
+    [property: Description("The unit's latest events, newest last.")] IReadOnlyList<MonitorEvent> Events);
+
+[Description("How the agent shall watch one unit.")]
+public sealed record ApiUnitMonitorRequest(
+    [property: Description("containers, url or off.")] string Mode,
+    [property: Description("Local URLs for mode url, e.g. http://127.0.0.1:28001/health.php; all must answer 2xx.")] IReadOnlyList<string>? Urls = null,
+    [property: Description("Restart automatically (default true).")] bool AutoRestart = true);
+
 [Description("One entry of the audit log.")]
 public sealed record ApiAuditEntry(
     [property: Description("Increasing id; use it with ?before= to page back.")] long Id,

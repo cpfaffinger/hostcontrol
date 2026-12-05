@@ -7,7 +7,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 namespace HostControl.Hub.Pages.Servers;
 
 public sealed class DetailModel(HubDbContext db, ServerService servers, AgentClient agents, DnsService dns, AuditService audit,
-    AgentUpdater updater, UnitCache units, Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
+    AgentUpdater updater, UnitCache units, MonitorService monitors, Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
 {
     /// <summary>What the hub last learned about the agent's build (null until the first check after a hub start).</summary>
     public AgentBuildStatus? Build => Server is null ? null : updater.StatusOf(Server.Id);
@@ -151,6 +151,54 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         return RedirectToPage(new { id });
     }
 
+    /// <summary>What applies to all units of the server (on/off, timing, restart limit, mail); the checks of the units stay.</summary>
+    public async Task<IActionResult> OnPostMonitorAsync(Guid id, [FromForm(Name = "Monitor")] MonitorService.ServerValues values)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        var (status, error) = await monitors.GetAsync(Server, HttpContext.RequestAborted);
+        if (status is null)
+        {
+            TempData["FlashError"] = $"Überwachung nicht geändert: {error}";
+            return RedirectToPage(new { id });
+        }
+        var settings = MonitorService.WithServerValues(status.Settings, values);
+        var (_, saveError, _) = await monitors.SaveAsync(Server, settings,
+            $"{(settings.Enabled ? "an" : "aus")}, alle {settings.IntervalSeconds / 60} min", HttpContext.RequestAborted);
+        TempData[saveError is null ? "Flash" : "FlashError"] = saveError is null
+            ? settings.Enabled ? "Überwachung gespeichert. Der Agent prüft jetzt nach diesen Einstellungen." : "Überwachung ist aus."
+            : $"Überwachung nicht gespeichert: {saveError}";
+        return RedirectToPage(new { id });
+    }
+
+    /// <summary>Takes the checks of an old monitoring cron script over and switches it off, also when some entries are no unit.</summary>
+    public async Task<IActionResult> OnPostTakeOverAsync(Guid id)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        var (status, error) = await monitors.GetAsync(Server, HttpContext.RequestAborted);
+        if (status?.Legacy is null)
+        {
+            TempData["FlashError"] = error ?? "Auf diesem Server gibt es kein altes Überwachungs-Skript.";
+            return RedirectToPage(new { id });
+        }
+        var (result, text) = await monitors.TakeOverLegacyAsync(Server, status, User.Identity?.Name ?? "admin", HttpContext.RequestAborted, force: true);
+        TempData[result == MonitorService.TakeOver.Done ? "Flash" : "FlashError"] = text;
+        return RedirectToPage(new { id });
+    }
+
+    public async Task<IActionResult> OnPostTestMailAsync(Guid id, string? to)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        var (ok, text) = await monitors.TestMailAsync(Server, string.IsNullOrWhiteSpace(to) ? null : to.Trim(), HttpContext.RequestAborted);
+        TempData[ok ? "Flash" : "FlashError"] = ok ? $"Testmail verschickt ({text})." : $"Testmail fehlgeschlagen: {text}";
+        return RedirectToPage(new { id });
+    }
+
     public async Task<IActionResult> OnPostDeleteAsync(Guid id, string? confirm)
     {
         if (!Roles.IsAdmin(User)) return Forbid();
@@ -164,7 +212,7 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         db.Servers.Remove(Server);
         await db.SaveChangesAsync();
         units.Forget(Server.Id);
-        HttpContext.RequestServices.GetRequiredService<MonitorCache>().Forget(Server.Id);
+        monitors.Forget(Server.Id);
         await audit.WriteAsync("server-delete", true, server: Server.Name);
         TempData["Flash"] = $"Server {Server.Name} entfernt.";
         return RedirectToPage("/Servers/Index");

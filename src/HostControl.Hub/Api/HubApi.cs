@@ -39,6 +39,13 @@ public static class HubApi
 
     internal static IResult Error(int status, string message) => Results.Json(new ErrorResult(message), statusCode: status);
 
+    private static ApiUnitMonitor ToApiUnitMonitor(MonitorStatus status, string unit)
+    {
+        var check = MonitorService.CheckOf(status.Settings, unit);
+        return new ApiUnitMonitor(check.Mode, check.Urls, check.AutoRestart, status.Settings.Enabled,
+            status.Units.FirstOrDefault(u => u.Unit == unit), status.Events.Where(e => e.Unit == unit).TakeLast(20).ToList());
+    }
+
     private static ApiCaller Caller(HttpContext ctx) =>
         ApiTokenAuthenticationHandler.CallerOf(ctx) ?? throw new InvalidOperationException("API call without token");
 
@@ -268,7 +275,7 @@ public static class HubApi
                 db.Servers.Remove(s);
                 await db.SaveChangesAsync();
                 cache.Forget(s.Id);
-                ctx.RequestServices.GetRequiredService<MonitorCache>().Forget(s.Id);
+                ctx.RequestServices.GetRequiredService<MonitorService>().Forget(s.Id);
                 await audit.WriteAsync("server-delete", true, server: s.Name);
                 return Results.Ok(new ApiMessage($"server {s.Name} removed from the hub (the agent on the host keeps running until uninstalled)"));
             })
@@ -308,7 +315,8 @@ public static class HubApi
             .Scope(ApiScopes.ServersRead)
             .Doc("getMonitor", TagServers, "Monitor settings and state",
                 "The agent watches the units of its host itself (also while the hub is down): settings, per unit its check and status " +
-                "(ok, failing, restarted, suspended, stopped, busy, off, pending), the latest events, and the old pulseservice script if present.")
+                "(ok, failing, restarted, suspended, stopped, busy, off, pending), the latest events, and an older monitoring cron script if one is still installed. " +
+                "How a single unit is checked is easier to read and change with getUnitMonitor and setUnitMonitor.")
             .Produces<MonitorStatus>().Errors(404, 409, 503);
 
         api.MapPut("/servers/{server}/monitor", async ([Description("Server name or id.")] string server, MonitorSettings body, HttpContext ctx, HubDbContext db, MonitorService monitors) =>
@@ -493,6 +501,39 @@ public static class HubApi
             .Scope(ApiScopes.LogsRead)
             .Doc("getUnitLogs", TagUnits, "Read container logs", "The last lines of the unit's container logs (docker compose logs), as one text.")
             .Produces<LogResult>().Errors(404, 409, 503);
+
+        api.MapGet("/servers/{server}/units/{kind}/{name}/monitor", async ([Description("Server name or id.")] string server,
+                [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, HttpContext ctx, HubDbContext db, MonitorService monitors) =>
+            {
+                if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var (status, error) = await monitors.GetAsync(s, ctx.RequestAborted);
+                return status is not null ? Results.Ok(ToApiUnitMonitor(status, $"{kind}/{name}")) : Error(503, error!);
+            })
+            .Scope(ApiScopes.UnitsRead)
+            .Doc("getUnitMonitor", TagUnits, "How a unit is watched",
+                "The unit's check (containers, url or off), automatic restart, what the agent last found and the unit's latest events. " +
+                "Interval, restart limit and mail recipients apply to all units of the server (getMonitor).")
+            .Produces<ApiUnitMonitor>().Errors(404, 409, 503);
+
+        api.MapPut("/servers/{server}/units/{kind}/{name}/monitor", async ([Description("Server name or id.")] string server,
+                [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, ApiUnitMonitorRequest body,
+                HttpContext ctx, HubDbContext db, MonitorService monitors) =>
+            {
+                if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
+                if (body.Mode is not ("containers" or "url" or "off")) return Error(400, "mode must be containers, url or off");
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var unit = $"{kind}/{name}";
+                var (status, error) = await monitors.SaveUnitAsync(s, unit, new MonitorService.UnitCheck(body.Mode, body.Urls ?? [], body.AutoRestart), ctx.RequestAborted);
+                if (status is not null) return Results.Ok(ToApiUnitMonitor(status, unit));
+                return Error(error?.StartsWith("Für die URL-Prüfung", StringComparison.Ordinal) == true ? 400 : 503, error ?? "agent not reachable");
+            })
+            .Scope(ApiScopes.ServersWrite)
+            .Doc("setUnitMonitor", TagUnits, "Change how a unit is watched",
+                "Sets the unit's check; the other units and the server-wide values stay. Mode url needs at least one URL.")
+            .Produces<ApiUnitMonitor>().Errors(400, 404, 409, 503);
 
         foreach (var action in new[] { "start", "stop", "restart" })
         {

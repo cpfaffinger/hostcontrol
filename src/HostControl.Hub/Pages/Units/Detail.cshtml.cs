@@ -6,7 +6,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace HostControl.Hub.Pages.Units;
 
-public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited, UnitCache units) : PageModel
+public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited, UnitCache units, MonitorService monitors) : PageModel
 {
     [BindProperty(SupportsGet = true)] public Guid ServerId { get; set; }
     [BindProperty(SupportsGet = true)] public string Kind { get; set; } = "";
@@ -119,6 +119,19 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         if (r.Ok) TempData["Flash"] = $"Backup {slot}: {r.Value?.Error}";
         else TempData["FlashError"] = r.Error;
         return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name });
+    }
+
+    /// <summary>How the agent watches this unit; the server-wide values (interval, restart limit, mail) stay.</summary>
+    public async Task<IActionResult> OnPostMonitorAsync(string? mode, string? urls, bool autoRestart)
+    {
+        if (!await LoadServerAsync()) return NotFound();
+        if (!Roles.IsAdmin(User)) return Forbid();
+        if (mode is not ("containers" or "url" or "off")) return BadRequest();
+        // One URL per line; spaces, commas and semicolons separate as well.
+        var list = (urls ?? "").Split([' ', ',', ';', '\n', '\r', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var (_, error) = await monitors.SaveUnitAsync(Server!, UnitLabel, new MonitorService.UnitCheck(mode, list, autoRestart), HttpContext.RequestAborted);
+        TempData[error is null ? "Flash" : "FlashError"] = error is null ? "Überwachung gespeichert." : $"Überwachung nicht gespeichert: {error}";
+        return Redirect($"/Units/{ServerId}/{Uri.EscapeDataString(Kind)}/{Uri.EscapeDataString(Name)}#monitor");
     }
 
     private async Task<IActionResult> AfterJobAsync(string action, AgentResult<JobInfo> r)

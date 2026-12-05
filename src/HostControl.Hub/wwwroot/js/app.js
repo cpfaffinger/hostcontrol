@@ -266,15 +266,19 @@
     }
 })();
 
-// Monitor page: the URL field matters only for "URL" checks.
+// Monitoring of a unit: the URL field is shown only for "URL" checks, automatic restart not for "off".
 (() => {
     "use strict";
-    for (const row of document.querySelectorAll("[data-monitor-row]")) {
-        const mode = row.querySelector("[data-monitor-mode]");
-        const url = row.querySelector("[data-monitor-url]");
-        if (!mode || !url) continue;
-        const sync = () => url.classList.toggle("dim", mode.value !== "url");
-        mode.addEventListener("change", () => { sync(); if (mode.value === "url") url.focus(); });
+    for (const form of document.querySelectorAll("[data-monitor-form]")) {
+        const mode = form.querySelector("[data-monitor-mode]");
+        const url = form.querySelector("[data-monitor-url]");
+        const restart = form.querySelector("[data-monitor-restart]");
+        if (!mode) continue;
+        const sync = () => {
+            if (url) url.hidden = mode.value !== "url";
+            if (restart) restart.hidden = mode.value === "off";
+        };
+        mode.addEventListener("change", () => { sync(); if (mode.value === "url") url?.querySelector("textarea")?.focus(); });
         sync();
     }
 })();

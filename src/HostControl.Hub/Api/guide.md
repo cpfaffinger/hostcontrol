@@ -104,9 +104,12 @@ Compare builds by `info.revision` (commit id); `info.version` changes only with 
 
 ## Monitoring
 
-Every agent watches the units of its host itself, also while the hub is down (`GET /servers/{server}/monitor`).
-A unit is checked by a local `url` plus optional `moreUrls` (all must answer 2xx) or, without any, by its containers (running, not
-`unhealthy`). After `attempts` failures in a row the agent restarts it through its systemd service, at most
+Every agent watches the units of its host itself, also while the hub is down. How a unit is checked belongs to
+the unit: `GET /servers/{server}/units/{kind}/{name}/monitor` shows its `mode` (`containers`: running, not
+`unhealthy`; `url`: every one of `urls` must answer 2xx; `off`), `autoRestart`, its current state and its latest
+events; `PUT` the same path with `{"mode": "url", "urls": ["http://127.0.0.1:28001/health.php"]}` changes it.
+What applies to all units of a server (on/off, interval, attempts, restart limit, mail) is in
+`GET /servers/{server}/monitor`. After `attempts` failures in a row the agent restarts it through its systemd service, at most
 `maxRestarts` times per `restartWindowMinutes`, and mails `mailTo`. `units[].status`:
 
 | Status | Meaning |
@@ -120,8 +123,8 @@ A unit is checked by a local `url` plus optional `moreUrls` (all must answer 2xx
 | `off`, `pending` | not watched / not checked yet |
 
 A unit in `failing` or `suspended` needs a person: look at its logs and recent changes (see **Investigate a
-problem**) instead of restarting it in a loop. To change the settings, `GET` them, change the fields and `PUT`
-the whole `settings` object back (`PUT /servers/{server}/monitor`, scope `servers:write`). The monitor's own
+problem**) instead of restarting it in a loop. To change the server-wide values, `GET` the settings, change the
+fields and `PUT` the whole `settings` object back (`PUT /servers/{server}/monitor`, scope `servers:write`). The monitor's own
 events (restarts, recoveries) are in the audit log as user `monitor`.
 
 ## Typical workflows
@@ -179,7 +182,7 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish; `detail` is `job <id>, exit <code>` |
 | `backup-delete N` | a backup was deleted |
 | `server-add`, `server-delete`, `server-token`, `server-check`, `server-production`, `server-url`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
-| `monitor-settings`, `monitor-test-mail`, `pulseservice-cron`, `pulseservice-takeover` | monitor administration (`pulseservice-takeover` by user `auto`: the hub retired the old pulseservice script) |
+| `monitor-settings`, `monitor-test-mail`, `monitor-takeover`, `monitor-legacy-cron` | monitor administration (`monitor-takeover` by user `auto`: the hub took the checks of an older monitoring cron script over and switched it off) |
 | `monitor-down`, `monitor-restarted`, `monitor-restart-failed`, `monitor-suspended`, `monitor-recovered`, `monitor-mail-failed` | written by the agent's monitor (user `monitor`), with the time it happened |
 | `user-invite`, `user-role`, `user-delete`, `login`, `passkey-add`, `api-token-create`, `api-token-revoke`, ... | users and sign-in |
 

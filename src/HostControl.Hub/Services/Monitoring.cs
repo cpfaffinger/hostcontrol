@@ -70,53 +70,153 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
         return (r.Value, null, false);
     }
 
-    /// <summary>Takes the checks of the old pulseservice script into the settings (an existing check of the same unit is replaced) and switches the monitor on.</summary>
-    public static MonitorSettings MergePulseservice(MonitorSettings settings, PulseserviceInfo pulse)
+    /// <summary>Takes the checks of the old cron script into the settings (an existing check of the same unit is replaced) and switches the monitor on.</summary>
+    public static MonitorSettings MergeLegacy(MonitorSettings settings, LegacyMonitorInfo legacy)
     {
-        var checks = (settings.Checks ?? []).Where(c => pulse.Checks.All(p => p.Unit != c.Unit)).ToList();
-        checks.AddRange(pulse.Checks.Select(p => new MonitorCheck(p.Unit, p.Url, AutoRestart: true, Enabled: true, MoreUrls: p.MoreUrls)));
+        var checks = (settings.Checks ?? []).Where(c => legacy.Checks.All(p => p.Unit != c.Unit)).ToList();
+        checks.AddRange(legacy.Checks.Select(p => new MonitorCheck(p.Unit, p.Url, AutoRestart: true, Enabled: true, MoreUrls: p.MoreUrls)));
         return settings with { Enabled = true, Checks = checks.OrderBy(c => c.Unit, StringComparer.Ordinal).ToList() };
     }
 
-    /// <summary>What <see cref="TakeOverPulseserviceAsync"/> did.</summary>
+    /// <summary>What <see cref="TakeOverLegacyAsync"/> did.</summary>
     public enum TakeOver { Done, Unmapped, SaveFailed, CronFailed }
 
     /// <summary>
-    /// Retires pulseservice on a server: takes its checks into the monitor (switching it on), and only when that
-    /// worked switches pulseservice's cron line off. Nothing happens while an entry restarts something that is not a
-    /// unit of the host: switching pulseservice off would leave that service unwatched.
+    /// Replaces an old monitoring cron script on a server: takes its checks into the monitor (switching it on), and
+    /// only when that worked switches the script's cron line off. Without <paramref name="force"/> nothing happens
+    /// while an entry restarts something that is not a unit of the host: switching the script off would leave that
+    /// service unwatched. An admin can still decide so.
     /// </summary>
-    public async Task<(TakeOver Result, string Text)> TakeOverPulseserviceAsync(Server server, MonitorStatus status, string user, CancellationToken ct)
+    public async Task<(TakeOver Result, string Text)> TakeOverLegacyAsync(Server server, MonitorStatus status, string user, CancellationToken ct, bool force = false)
     {
-        if (status.Pulseservice is not { } pulse) return (TakeOver.Done, "no pulseservice");
-        if (pulse.Unmapped.Count > 0)
+        if (status.Legacy is not { } legacy) return (TakeOver.Done, "nothing to take over");
+        if (legacy.Unmapped.Count > 0 && !force)
         {
-            var text = $"pulseservice bleibt an: {pulse.Unmapped.Count} Einträge starten etwas anderes als eine Unit ({string.Join("; ", pulse.Unmapped)})";
-            await audit.WriteAsync("pulseservice-takeover", false, server: server.Name, detail: text, user: user);
+            var text = $"altes Überwachungs-Skript bleibt an: {legacy.Unmapped.Count} Einträge starten etwas anderes als eine Unit ({string.Join("; ", legacy.Unmapped)})";
+            await audit.WriteAsync("monitor-takeover", false, server: server.Name, detail: text, user: user);
             return (TakeOver.Unmapped, text);
         }
-        var merged = MergePulseservice(status.Settings, pulse);
-        var (_, error, _) = await SaveAsync(server, merged, $"pulseservice übernommen: {pulse.Checks.Count} {(pulse.Checks.Count == 1 ? "Prüfung" : "Prüfungen")}", ct, user);
+        var checks = $"{legacy.Checks.Count} {(legacy.Checks.Count == 1 ? "Prüfung" : "Prüfungen")}";
+        var merged = MergeLegacy(status.Settings, legacy);
+        var (_, error, _) = await SaveAsync(server, merged, $"aus dem alten Skript übernommen: {checks}", ct, user);
         if (error is not null)
         {
-            await audit.WriteAsync("pulseservice-takeover", false, server: server.Name, detail: "Einstellungen nicht gespeichert: " + error, user: user);
+            await audit.WriteAsync("monitor-takeover", false, server: server.Name, detail: "Einstellungen nicht gespeichert: " + error, user: user);
             return (TakeOver.SaveFailed, error);
         }
-        if (!pulse.CronActive) return (TakeOver.Done, "checks taken over; the cron was already off");
-        var (ok, cron) = await SetPulseserviceCronAsync(server, enabled: false, ct, user);
-        var detail = ok ? $"{pulse.Checks.Count} Prüfungen übernommen, Überwachung an, pulseservice-Cron aus" : $"Prüfungen übernommen, Cron nicht abgeschaltet: {cron}";
-        await audit.WriteAsync("pulseservice-takeover", ok, server: server.Name, detail: detail, user: user);
-        if (ok) await GetAsync(server, ct); // the cache shows the cron as off at once
+        if (!legacy.CronActive) return (TakeOver.Done, "checks taken over; the old script was already off");
+        var (ok, cron) = await SetLegacyCronAsync(server, enabled: false, ct, user);
+        var dropped = legacy.Unmapped.Count > 0 ? $", nicht übernommen: {string.Join("; ", legacy.Unmapped)}" : "";
+        var detail = ok ? $"{checks} übernommen, Überwachung an, altes Skript aus{dropped}" : $"{checks} übernommen, altes Skript nicht abgeschaltet: {cron}";
+        await audit.WriteAsync("monitor-takeover", ok, server: server.Name, detail: detail, user: user);
+        if (ok) await GetAsync(server, ct); // the cache shows the script as off at once
         return (ok ? TakeOver.Done : TakeOver.CronFailed, detail);
     }
 
-    public async Task<(bool Ok, string Text)> SetPulseserviceCronAsync(Server server, bool enabled, CancellationToken ct, string? user = null)
+    public async Task<(bool Ok, string Text)> SetLegacyCronAsync(Server server, bool enabled, CancellationToken ct, string? user = null)
     {
-        var r = await agents.SendAsync(server, HttpMethod.Post, $"v1/monitor/pulseservice/{(enabled ? "enable" : "disable")}", null, ProtocolJson.Default.ErrorResult, ct);
+        var r = await agents.SendAsync(server, HttpMethod.Post, $"v1/monitor/legacy/{(enabled ? "enable" : "disable")}", null, ProtocolJson.Default.ErrorResult, ct);
         var text = r.Ok ? r.Value?.Error ?? "" : r.Error ?? "Agent nicht erreichbar";
-        await audit.WriteAsync("pulseservice-cron", r.Ok, server: server.Name, detail: text, user: user);
+        await audit.WriteAsync("monitor-legacy-cron", r.Ok, server: server.Name, detail: text, user: user);
         return (r.Ok, text);
     }
+
+    /// <summary>
+    /// Saves the monitoring of one unit: its check replaces the old one, everything else stays. A unit that only
+    /// does what the server's default says gets no entry of its own.
+    /// </summary>
+    public async Task<(MonitorStatus? Status, string? Error)> SaveUnitAsync(Server server, string unit, UnitCheck check, CancellationToken ct, string? user = null)
+    {
+        var (status, error) = await GetAsync(server, ct);
+        if (status is null) return (null, error);
+        var (settings, buildError) = WithUnit(status.Settings, unit, check);
+        if (settings is null) return (null, buildError);
+        var (saved, saveError, _) = await SaveAsync(server, settings, $"{unit}: {Describe(check)}", ct, user);
+        return (saved, saveError);
+    }
+
+    /// <summary>How one unit is checked: by its containers, by URLs (all must answer 2xx), or not at all.</summary>
+    public sealed record UnitCheck(string Mode, IReadOnlyList<string> Urls, bool AutoRestart);
+
+    public static string Describe(UnitCheck c) => c.Mode switch
+    {
+        "url" => $"URL {string.Join(" ", c.Urls)}{(c.AutoRestart ? ", Neustart automatisch" : ", ohne Neustart")}",
+        "off" => "nicht überwacht",
+        _ => $"Container-Zustand{(c.AutoRestart ? ", Neustart automatisch" : ", ohne Neustart")}",
+    };
+
+    /// <summary>The unit's current check as the unit page shows it.</summary>
+    public static UnitCheck CheckOf(MonitorSettings settings, string unit)
+    {
+        var c = settings.Checks?.FirstOrDefault(c => c.Unit == unit);
+        if (c is null) return new UnitCheck(settings.WatchAll ? "containers" : "off", [], true);
+        var urls = MonitorCheck.AllUrls(c);
+        return new UnitCheck(!c.Enabled ? "off" : urls.Count == 0 ? "containers" : "url", urls, c.AutoRestart);
+    }
+
+    /// <summary>The settings with this unit's check replaced; an error text for an url check without URL.</summary>
+    public static (MonitorSettings? Settings, string? Error) WithUnit(MonitorSettings settings, string unit, UnitCheck check)
+    {
+        var urls = check.Urls.Where(u => !string.IsNullOrWhiteSpace(u)).Select(u => u.Trim()).ToList();
+        MonitorCheck? entry = check.Mode switch
+        {
+            "url" when urls.Count == 0 => null,
+            "url" => new MonitorCheck(unit, urls[0], check.AutoRestart, MoreUrls: urls.Count > 1 ? urls[1..] : null),
+            "off" => settings.WatchAll ? new MonitorCheck(unit, null, check.AutoRestart, Enabled: false) : null,
+            _ => settings.WatchAll && check.AutoRestart ? null : new MonitorCheck(unit, null, check.AutoRestart),
+        };
+        if (check.Mode == "url" && urls.Count == 0) return (null, "Für die URL-Prüfung eine Adresse eintragen, z. B. http://127.0.0.1:28001/health.php");
+        var checks = (settings.Checks ?? []).Where(c => c.Unit != unit).ToList();
+        if (entry is not null) checks.Add(entry);
+        return (settings with { Checks = checks.OrderBy(c => c.Unit, StringComparer.Ordinal).ToList() }, null);
+    }
+
+    /// <summary>The settings with the server-wide values replaced; the checks of the units stay.</summary>
+    public static MonitorSettings WithServerValues(MonitorSettings settings, ServerValues v)
+    {
+        var mail = (v.MailTo ?? "").Split([',', ';', ' ', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        return settings with
+        {
+            Enabled = v.Enabled,
+            IntervalSeconds = Math.Clamp(v.IntervalMinutes, 1, 60) * 60,
+            Attempts = Math.Clamp(v.Attempts, 1, 10),
+            RetryDelaySeconds = Math.Clamp(v.RetryDelaySeconds, 5, 120),
+            MaxRestarts = Math.Clamp(v.MaxRestarts, 1, 20),
+            RestartWindowMinutes = Math.Clamp(v.RestartWindowHours, 1, 24) * 60,
+            WatchAll = v.WatchAll,
+            MailTo = mail,
+            MailFrom = string.IsNullOrWhiteSpace(v.MailFrom) ? null : v.MailFrom.Trim(),
+        };
+    }
+
+    /// <summary>What applies to all units of a server: on/off, timing, restart limit, mail.</summary>
+    public sealed class ServerValues
+    {
+        public bool Enabled { get; set; }
+        public int IntervalMinutes { get; set; } = 5;
+        public int Attempts { get; set; } = 3;
+        public int RetryDelaySeconds { get; set; } = 15;
+        public int MaxRestarts { get; set; } = 3;
+        public int RestartWindowHours { get; set; } = 6;
+        public bool WatchAll { get; set; } = true;
+        public string? MailTo { get; set; }
+        public string? MailFrom { get; set; }
+
+        public static ServerValues From(MonitorSettings s) => new()
+        {
+            Enabled = s.Enabled,
+            IntervalMinutes = Math.Max(1, s.IntervalSeconds / 60),
+            Attempts = s.Attempts,
+            RetryDelaySeconds = s.RetryDelaySeconds,
+            MaxRestarts = s.MaxRestarts,
+            RestartWindowHours = Math.Max(1, s.RestartWindowMinutes / 60),
+            WatchAll = s.WatchAll,
+            MailTo = string.Join(", ", s.MailTo ?? []),
+            MailFrom = s.MailFrom,
+        };
+    }
+
+    public void Forget(Guid server) => cache.Forget(server);
 
     public async Task<(bool Ok, string Text)> TestMailAsync(Server server, string? to, CancellationToken ct)
     {
@@ -181,13 +281,13 @@ public sealed class MonitorRefreshService(IServiceScopeFactory scopes, IOptions<
             var (status, _) = await monitors.GetAsync(server, token);
             if (status is null) return;
             if (status.Events.Count > 0) await ImportEventsAsync(db, scope.ServiceProvider.GetRequiredService<AuditService>(), server, status.Events);
-            if (options.Value.MonitorTakeOverPulseservice && status.Pulseservice is { CronActive: true }
+            if (options.Value.MonitorTakeOverLegacy && status.Legacy is { CronActive: true }
                 && (!_takeOverTried.TryGetValue(server.Id, out var tried) || DateTimeOffset.UtcNow - tried > TakeOverRetry))
             {
-                var (result, text) = await monitors.TakeOverPulseserviceAsync(server, status, "auto", token);
+                var (result, text) = await monitors.TakeOverLegacyAsync(server, status, "auto", token);
                 if (result == MonitorService.TakeOver.Done) _takeOverTried.TryRemove(server.Id, out _);
                 else _takeOverTried[server.Id] = DateTimeOffset.UtcNow;
-                log.LogInformation("pulseservice on {Server}: {Result} - {Text}", server.Name, result, text);
+                log.LogInformation("old monitoring script on {Server}: {Result} - {Text}", server.Name, result, text);
             }
         });
     }
