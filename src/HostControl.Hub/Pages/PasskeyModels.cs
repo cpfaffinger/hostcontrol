@@ -106,5 +106,28 @@ public static class Display
         _ => ("neutral", type),
     };
 
+    /// <summary>Badge for the outcome of an image update.</summary>
+    public static (string Tone, string Text) ImageResult(string result) => result switch
+    {
+        "updated" => ("ok", "aktualisiert"),
+        "current" => ("neutral", "war aktuell"),
+        "rolled-back" => ("warn", "zurückgerollt"),
+        "skipped" => ("neutral", "übersprungen"),
+        _ => ("bad", "fehlgeschlagen"),
+    };
+
+    /// <summary>Badge for a stage's image state (current, update, unknown, missing).</summary>
+    public static (string Tone, string Text) ImageState(string state) => state switch
+    {
+        "current" => ("ok", "aktuell"),
+        "update" => ("warn", "Update verfügbar"),
+        "missing" => ("neutral", "kein Container"),
+        _ => ("neutral", "unbekannt"),
+    };
+
+    /// <summary>sha256:abcdef… → abcdef123456.</summary>
+    public static string ShortDigest(string? digest) =>
+        digest is null ? "–" : (digest.StartsWith("sha256:", StringComparison.Ordinal) ? digest[7..] : digest) is var d && d.Length > 12 ? d[..12] : d;
+
     public static string Initials(string? name) => string.IsNullOrEmpty(name) ? "?" : name.Length >= 2 ? name[..2] : name;
 }

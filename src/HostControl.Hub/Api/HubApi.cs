@@ -33,6 +33,7 @@ public static class HubApi
     private const string TagServers = "Servers";
     private const string TagUnits = "Units";
     private const string TagBackups = "Backups";
+    private const string TagImages = "Images";
     private const string TagJobs = "Jobs";
     private const string TagAudit = "Audit";
     private const string TagUsers = "Users";
@@ -196,6 +197,7 @@ public static class HubApi
         MapServers(api);
         MapUnits(api);
         MapBackupsAndJobs(api);
+        MapImages(api);
         MapAudit(api);
         MapUsers(api);
     }
@@ -646,6 +648,82 @@ public static class HubApi
         await audit.WriteAsync(action, r.Ok, server: s.Name, unit: $"{kind}/{name}", detail: r.Ok ? $"job {r.Value!.Id}" : r.Error);
         if (!r.Ok || r.Value is not { } job) return AgentError(r);
         return Results.Json(job, statusCode: 202);
+    }
+
+    private static void MapImages(RouteGroupBuilder api)
+    {
+        api.MapGet("/servers/{server}/images", async ([Description("Server name or id.")] string server,
+                [Description("Seconds the hub may answer from its last look (0-3600, default 60; 0 asks agent and registry now)."), Range(0, 3600)] int? maxAge,
+                HttpContext ctx, HubDbContext db, AgentClient agents, ImageService images) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var state = await images.GetAsync(s, agents, TimeSpan.FromSeconds(Math.Clamp(maxAge ?? 60, 0, 3600)), ctx.RequestAborted);
+                if (state.Stages is null) return Error(AgentUnavailable, "agent: " + state.Error);
+                var now = DateTimeOffset.UtcNow;
+                return Results.Ok(new ApiServerImages(s.Name, state.Stages.Select(x => new ApiStageImage(x.Stage.Name, x.Stage.Container, x.Stage.Reference, x.State,
+                    x.Stage.Version, x.Stage.Digest, x.Stage.Created, x.Latest?.Version, x.Latest?.Digest, x.Latest?.Created, x.Stage.Profile, x.Stage.AutoUpdate,
+                    images.IsRunning(s.Id, x.Stage.Name), images.AutoHold(s, x, now), x.State is "unknown" or "missing" ? x.Text : null)).ToList(),
+                    state.Legacy, state.FetchedAt, state.Error));
+            })
+            .Scope(ApiScopes.UnitsRead)
+            .Doc("listImages", TagImages, "Image state of the dockerweb stages",
+                "For every dockerweb stage: the image it runs (version, digest, build time) and the newest build of its tag in the registry. " +
+                "state update means a newer build exists; autoHold says why the nightly run does not apply it yet (production delay, failed before, DOCKERWEB_AUTOUPDATE=0).")
+            .Produces<ApiServerImages>().Errors(404, 409, 503);
+
+        api.MapPost("/servers/{server}/units/{kind}/{name}/image-update", async ([Description("Server name or id.")] string server,
+                [Description("dockerweb (compose projects have no image updates).")] string kind, [Description("Stage name.")] string name, [FromBody] ActionRequest? body,
+                HttpContext ctx, HubDbContext db, AgentClient agents, ImageService images) =>
+            {
+                if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
+                if (kind != UnitKinds.Dockerweb) return Error(400, "image updates are for dockerweb stages only");
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                if (await ProductionGuardAsync(ctx, agents, s, kind, name, "image-update", body?.Confirm) is { } refused) return refused;
+                var (started, error, status) = await images.StartAsync(s, name, "manual", $"{ctx.User.Identity?.Name} [{Caller(ctx).TokenName}]",
+                    body?.Confirm, agents, ctx.RequestAborted);
+                if (started is null)
+                    return status is 400 or 403 or 404 or 409 or 428 ? Error(status, error ?? "refused") : Error(AgentUnavailable, "agent: " + error);
+                return Results.Json(started.Job, statusCode: 202);
+            })
+            .Scope(ApiScopes.UnitsControl, production: true)
+            .Doc("updateImage", TagImages, "Update the image of a stage",
+                "Starts an image-update job and answers 202 with it: the agent pulls the stage's tag, recreates the container if the image changed and waits " +
+                "until it is healthy; otherwise it puts the old image back (result rolled-back). The last output line of the job is " +
+                "\"[hostcontrol-result] {json}\" with the outcome; the hub also writes it to the history (listImageUpdates). " +
+                "Production units need {\"confirm\": \"<unit name>\"}, otherwise 428. 409: a job of the stage is running.")
+            .Accepts<ActionRequest>(isOptional: true, "application/json")
+            .Produces<JobInfo>(202).Errors(400, 403, 404, 409, 428, 503);
+
+        api.MapGet("/image-updates", async ([Description("Only this server (name).")] string? server, [Description("Only this stage (name).")] string? unit,
+                [Description("Number of entries (1-500, default 50)."), Range(1, 500)] int? limit,
+                [Description("Only entries with a smaller id (paging).")] long? before, HttpContext ctx, HubDbContext db) =>
+            {
+                var c = Caller(ctx);
+                var q = db.ImageUpdates.AsNoTracking();
+                if (c.ServerIds.Count > 0)
+                {
+                    var ids = c.ServerIds.ToList();
+                    q = q.Where(h => ids.Contains(h.ServerId));
+                }
+                if (!string.IsNullOrWhiteSpace(server)) q = q.Where(h => h.Server == server.Trim().ToLowerInvariant());
+                if (!string.IsNullOrWhiteSpace(unit))
+                {
+                    var u = unit.Trim();
+                    if (u.StartsWith(UnitKinds.Dockerweb + "/", StringComparison.Ordinal)) u = u[(UnitKinds.Dockerweb.Length + 1)..];
+                    q = q.Where(h => h.Unit == u);
+                }
+                if (before is { } b) q = q.Where(h => h.Id < b);
+                var list = await q.OrderByDescending(h => h.Id).Take(Math.Clamp(limit ?? 50, 1, 500))
+                    .Select(h => new ApiImageUpdate(h.Id, h.Server, h.Unit, h.Container, h.Reference, h.FromVersion, h.FromDigest, h.ToVersion, h.ToDigest,
+                        h.Result, h.Trigger, h.User, h.JobId, h.StartedAt, h.FinishedAt, h.Detail)).ToListAsync(ctx.RequestAborted);
+                return Results.Ok(list);
+            })
+            .Scope(ApiScopes.UnitsRead)
+            .Doc("listImageUpdates", TagImages, "History of image updates",
+                "Newest first: every image update of a stage, by hand or automatic (trigger auto), with versions and digests before and after, result and detail.")
+            .Produces<List<ApiImageUpdate>>();
     }
 
     private static void MapAudit(RouteGroupBuilder api)

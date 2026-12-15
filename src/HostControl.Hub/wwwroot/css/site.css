@@ -481,7 +481,7 @@ h2 .ic { vertical-align: -3px; margin-right: 4px; color: var(--faint); }
 .mini-kpis span { color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini-kpis strong { font-size: 20px; font-weight: 650; }
 .mini-kpis strong.sm-text { font-size: 14px; font-weight: 600; padding-top: 4px; }
-.mini-kpis strong.ok { color: var(--ok); } .mini-kpis strong.bad { color: var(--bad); }
+.mini-kpis strong.ok { color: var(--ok); } .mini-kpis strong.bad { color: var(--bad); } .mini-kpis strong.warn { color: var(--warn); }
 .setting-block { padding: 14px 0; border-top: 1px solid var(--divider); }
 .setting-block:first-of-type { margin-top: 12px; }
 .setting-block:last-child { padding-bottom: 0; }

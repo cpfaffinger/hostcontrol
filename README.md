@@ -123,6 +123,35 @@ With this the hub decides which program runs as root on the hosts, so the hub's 
 `"selfUpdate": false` in `/etc/hostcontrol-agent/agent.json` (restart the agent); it is then updated with the install
 command only and shows up as "Update verschoben" in the hub.
 
+## Image updates (dockerweb)
+
+The hub knows which image every dockerweb stage runs (version and build time labels, registry digest) and asks the
+registry which build its tag (`DOCKERWEB_TAG`, e.g. `ghcr.io/cpfaffinger/dockerweb:php85`) points at now: public
+ghcr.io repositories, anonymously, at most every 10 minutes per tag. Stage page and server page show *aktuell* or
+*Update verfügbar*, the overview of a server lists all stages.
+
+- **Update** (*Jetzt aktualisieren* on the stage, *Alle aktualisieren* on the server, or
+  `POST /api/v1/servers/{server}/units/dockerweb/{name}/image-update`): the agent pulls the tag, recreates the `web`
+  container when the image changed (`docker compose up -d --no-deps`) and waits up to 180 s for it to be healthy.
+  Otherwise it tags the old image back and recreates the container again (*zurückgerollt*). Stages that are not
+  running are skipped. Production units (server marked as production, or profile `prd`) need the unit name (all at
+  once on the server page: the server name) as confirmation.
+- **Automatically** (`HOSTCONTROL_IMAGE_AUTO_UPDATE`, default on) inside `HOSTCONTROL_IMAGE_UPDATE_WINDOW`
+  (03:00-05:00, time zone `TZ`): other servers first, one stage after the other per server. Production units take
+  a new image only `HOSTCONTROL_IMAGE_PRODUCTION_DELAY_HOURS` (24) after it was built and not while its update has
+  failed on another unit. A stage's `.env` can say `DOCKERWEB_AUTOUPDATE=0` (never automatically) or
+  `DOCKERWEB_UPDATE_MIN_AGE=48h` (its own waiting time), as for `dockerweb-update`. An image whose update failed on a
+  stage is not tried there again automatically; a person can.
+- **History**: every update (who or `auto`, from/to version and digest, result, detail) is kept per server, stage
+  and container (table `image_updates`), shown on the stage and server pages and readable with
+  `GET /api/v1/image-updates`; start and result are also in the audit log.
+- **Takeover**: until now `dockerweb-update` ran on the hosts themselves, nightly from `docker-housekeeping` (or
+  `dockerweb-update.timer`). With automatic updates on, the hub switches that off on every host where the agent finds
+  it: in `/etc/docker-housekeeping.conf` the `DOCKERWEB_ENABLED` lines are commented out (`#hostcontrol-off#`) and
+  `DOCKERWEB_ENABLED="false"  #hostcontrol#` is added; an enabled timer is disabled. The rest of docker-housekeeping
+  (compose projects, cleanup, mail) keeps running. The server page can switch it back on (exactly what was changed);
+  `HOSTCONTROL_IMAGE_TAKE_OVER_LEGACY=false` leaves the hosts alone.
+
 ## Monitoring
 
 Each agent watches the units of its own host – also while the hub is unreachable. How a unit is checked is set on

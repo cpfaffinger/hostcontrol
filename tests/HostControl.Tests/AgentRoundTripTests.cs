@@ -70,6 +70,74 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         new(new SimpleHttpFactory(), new FixedKey(hubKey ?? _hubKey), NullLogger<AgentClient>.Instance);
 
     [Fact]
+    public async Task Reports_the_images_of_the_stages()
+    {
+        var r = await Client().GetAsync(_server, "v1/images", ProtocolJson.Default.ImagesStatus, default);
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal(["shop", "stage01"], r.Value!.Stages.Select(s => s.Name).Order());
+        var shop = r.Value.Stages.Single(s => s.Name == "shop");
+        Assert.Equal(("web_shop", "dockerweb:php85", "running", "prd"), (shop.Container, shop.Reference, shop.State, shop.Profile));
+        Assert.True(shop.AutoUpdate);
+        // A test agent has no docker-housekeeping and no dockerweb-update.
+        Assert.Null(r.Value.Legacy);
+    }
+
+    [Fact]
+    public async Task Image_update_of_a_production_stage_needs_confirmation()
+    {
+        var refused = await Client().SendAsync(_server, HttpMethod.Post, "v1/units/dockerweb/shop/image-update", null, ProtocolJson.Default.JobInfo, default);
+        Assert.Equal(428, refused.Status);
+        var compose = await Client().SendAsync(_server, HttpMethod.Post, "v1/units/compose/wiki/image-update", null, ProtocolJson.Default.JobInfo, default);
+        Assert.Equal(403, compose.Status);
+        var started = await Client().SendAsync(_server, HttpMethod.Post, "v1/units/dockerweb/shop/image-update", new ActionRequest("shop"), ProtocolJson.Default.JobInfo, default);
+        Assert.True(started.Ok, started.Error);
+        Assert.Equal("image-update", started.Value!.Action);
+    }
+
+    [Fact]
+    public async Task Hub_follows_an_image_update_and_writes_the_history()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddHttpContextAccessor();
+        services.AddDbContext<HubDbContext>(o => Microsoft.EntityFrameworkCore.InMemoryDbContextOptionsExtensions.UseInMemoryDatabase(o, "images-" + _server.Id));
+        services.Configure<Microsoft.AspNetCore.Identity.IdentityOptions>(o => o.Stores.SchemaVersion = Microsoft.AspNetCore.Identity.IdentitySchemaVersions.Version3);
+        services.AddSingleton<IHttpClientFactory>(new SimpleHttpFactory());
+        services.AddSingleton<IHubSigningKey>(new FixedKey(_hubKey));
+        services.AddScoped<AgentClient>();
+        services.AddScoped<AuditService>();
+        await using var hub = services.BuildServiceProvider();
+        var images = new ImageService(hub.GetRequiredService<IServiceScopeFactory>(), null!, new JobAuditTracker(),
+            new UnitCache(null!, null!, NullLogger<UnitCache>.Instance), Microsoft.Extensions.Options.Options.Create(new HubOptions()),
+            NullLogger<ImageService>.Instance) { PollInterval = TimeSpan.FromMilliseconds(50) };
+        await using (var scope = hub.CreateAsyncScope())
+        {
+            scope.ServiceProvider.GetRequiredService<HubDbContext>().Servers.Add(_server);
+            await scope.ServiceProvider.GetRequiredService<HubDbContext>().SaveChangesAsync();
+        }
+
+        // The fake docker knows no image details: the job finds no running container to update and skips the stage.
+        var (started, error, _) = await images.StartAsync(_server, "stage01", "manual", "alice", null, Client(), default);
+        Assert.True(started is not null, error);
+        Assert.True(images.IsRunning(_server.Id, "stage01"));
+        var (again, busy, status) = await images.StartAsync(_server, "stage01", "manual", "alice", null, Client(), default);
+        Assert.Null(again);
+        Assert.Equal(409, status);
+        var outcome = await started.Done.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal("skipped", outcome.Result);
+        Assert.False(images.IsRunning(_server.Id, "stage01"));
+
+        await using (var scope = hub.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+            var entry = Assert.Single(db.ImageUpdates);
+            Assert.Equal(("test", "stage01", "skipped", "manual", "alice", started.Job.Id), (entry.Server, entry.Unit, entry.Result, entry.Trigger, entry.User, entry.JobId));
+            Assert.NotNull(entry.FinishedAt);
+            Assert.Equal(["image-update", "image-update-done"], db.Audit.OrderBy(a => a.Id).Select(a => a.Action).ToList());
+        }
+    }
+
+    [Fact]
     public async Task Lists_units_with_state_profile_and_backups()
     {
         var r = await Client().GetAsync(_server, "v1/units", ProtocolJson.Default.ListUnitSummary, default);

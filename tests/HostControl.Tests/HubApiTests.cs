@@ -93,6 +93,8 @@ public sealed class HubApiTests : IAsyncLifetime
         s.AddSingleton<UnitCache>();
         s.AddSingleton<MonitorCache>();
         s.AddScoped<MonitorService>();
+        s.AddSingleton<RegistryClient>();
+        s.AddSingleton<ImageService>();
         s.AddHubApi(options);
         _hub = builder.Build();
         _hub.UseRouting();
@@ -301,6 +303,38 @@ public sealed class HubApiTests : IAsyncLifetime
 
         var confirmed = await http.PostAsJsonAsync("servers/web1/units/dockerweb/shop/stop", new ActionRequest("shop"));
         Assert.Equal(HttpStatusCode.Accepted, confirmed.StatusCode);
+    }
+
+    [Fact]
+    public async Task Images_are_listed_and_updated_with_the_production_rules()
+    {
+        var read = Client(await TokenAsync("vic", [ApiScopes.UnitsRead]));
+        var images = await read.GetFromJsonAsync<JsonElement>("servers/web1/images");
+        var stages = images.GetProperty("stages").EnumerateArray().ToList();
+        Assert.Equal(["shop", "stage01"], stages.Select(x => x.GetProperty("name").GetString()).Order());
+        // dockerweb:php85 is no ghcr.io image: the hub cannot ask a registry and says so.
+        Assert.All(stages, x => Assert.Equal("unknown", x.GetProperty("state").GetString()));
+        Assert.Equal(HttpStatusCode.Forbidden, (await read.PostAsync("servers/web1/units/dockerweb/stage01/image-update", null)).StatusCode);
+
+        var plain = Client(await TokenAsync("olga", [ApiScopes.UnitsControl, ApiScopes.UnitsRead]));
+        Assert.Equal(HttpStatusCode.Forbidden, (await plain.PostAsync("servers/web1/units/dockerweb/shop/image-update", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await plain.PostAsync("servers/web1/units/compose/wiki/image-update", null)).StatusCode);
+        var started = await plain.PostAsync("servers/web1/units/dockerweb/stage01/image-update", null);
+        Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
+
+        var prd = Client(await TokenAsync("olga", [ApiScopes.UnitsControl, ApiScopes.ProductionControl]));
+        Assert.Equal((HttpStatusCode)428, (await prd.PostAsync("servers/web1/units/dockerweb/shop/image-update", null)).StatusCode);
+
+        // The hub follows the job and writes the history (the fake docker has no running image: skipped).
+        List<ApiImageUpdate>? history = null;
+        for (var i = 0; i < 100 && history is not { Count: > 0 }; i++)
+        {
+            await Task.Delay(100);
+            history = await plain.GetFromJsonAsync<List<ApiImageUpdate>>("image-updates?server=web1&unit=dockerweb/stage01");
+        }
+        var entry = Assert.Single(history!);
+        Assert.Equal(("stage01", "manual", "skipped"), (entry.Unit, entry.Trigger, entry.Result));
+        Assert.StartsWith("olga [", entry.User);
     }
 
     [Fact]
@@ -567,7 +601,7 @@ public sealed class HubApiTests : IAsyncLifetime
             .SelectMany(p => p.Value.EnumerateObject().Select(o => o.Value)).ToList();
         var ids = operations.Select(o => o.GetProperty("operationId").GetString()).ToHashSet();
         foreach (var id in new[] { "getMe", "listServers", "addServer", "listAllUnits", "getUnit", "getUnitLogs", "restartUnit", "saveBackup",
-                     "restoreBackup", "deleteBackup", "getJob", "listAudit", "inviteUser", "updateAgent" })
+                     "restoreBackup", "deleteBackup", "getJob", "listAudit", "inviteUser", "updateAgent", "listImages", "updateImage", "listImageUpdates" })
             Assert.Contains(id, ids);
         Assert.All(operations, o => Assert.True(o.TryGetProperty("security", out _)));
         var restart = operations.Single(o => o.GetProperty("operationId").GetString() == "restartUnit");

@@ -91,6 +91,11 @@ builder.Services.AddHttpClient(AgentClient.HttpClientName, c =>
     c.Timeout = TimeSpan.FromSeconds(30);
     c.DefaultRequestHeaders.UserAgent.ParseAdd($"hostcontrol-hub/{ProtocolInfo.ProductVersion}");
 });
+builder.Services.AddHttpClient(RegistryClient.HttpClientName, c =>
+{
+    c.Timeout = TimeSpan.FromSeconds(20);
+    c.DefaultRequestHeaders.UserAgent.ParseAdd($"hostcontrol-hub/{ProtocolInfo.ProductVersion}");
+});
 builder.Services.AddSingleton<HubKeyService>();
 builder.Services.AddSingleton<IHubSigningKey>(sp => sp.GetRequiredService<HubKeyService>());
 builder.Services.AddScoped<AgentClient>();
@@ -104,6 +109,10 @@ builder.Services.AddHostedService<UnitRefreshService>();
 builder.Services.AddSingleton<MonitorCache>();
 builder.Services.AddScoped<MonitorService>();
 builder.Services.AddHostedService<MonitorRefreshService>();
+builder.Services.AddSingleton<RegistryClient>();
+builder.Services.AddSingleton<ImageService>();
+builder.Services.AddSingleton<ImageAutoUpdateService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ImageAutoUpdateService>());
 builder.Services.AddScoped<InviteService>();
 builder.Services.AddScoped<ServerService>();
 builder.Services.AddScoped<DnsService>();

@@ -100,6 +100,36 @@ public sealed class AuditEntry
     public string? Ip { get; set; }
 }
 
+/// <summary>
+/// One image update of a dockerweb stage (by hand or automatic): the history per server, stage and container. The
+/// server is kept by id and name, so the history stays readable after the server was removed.
+/// </summary>
+public sealed class ImageUpdate
+{
+    public long Id { get; set; }
+    public Guid ServerId { get; set; }
+    public string Server { get; set; } = "";
+    /// <summary>Stage name (unit dockerweb/&lt;Unit&gt;).</summary>
+    public string Unit { get; set; } = "";
+    public string? Container { get; set; }
+    public string? Reference { get; set; }
+    public string? FromVersion { get; set; }
+    public string? FromDigest { get; set; }
+    public string? ToVersion { get; set; }
+    public string? ToDigest { get; set; }
+    /// <summary>updated, current, rolled-back, failed or skipped (see ImageUpdateOutcome).</summary>
+    public string Result { get; set; } = "";
+    /// <summary>auto (nightly by the hub) or manual.</summary>
+    public string Trigger { get; set; } = "";
+    public string? User { get; set; }
+    public string? JobId { get; set; }
+    public DateTimeOffset StartedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? FinishedAt { get; set; }
+    public string? Detail { get; set; }
+
+    public bool Success => Result is "updated" or "current";
+}
+
 /// <summary>The hub's signing key. The private key is encrypted with ASP.NET Core Data Protection.</summary>
 public sealed class HubKey
 {

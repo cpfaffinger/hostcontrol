@@ -307,6 +307,122 @@ else
             }
         </section>
 
+        <section class="card pad" id="images">
+            <div class="card-title-row">
+                <h2 class="m0">@Icon.Svg("download", 18) Images</h2>
+                @if (Model.Images?.Stages is { } imgs && imgs.Count > 0)
+                {
+                    var upd = imgs.Count(x => x.State == "update");
+                    <span class="badge @(upd > 0 ? "warn" : "ok")"><span class="dot"></span>@(upd > 0 ? $"{upd} Update{(upd == 1 ? "" : "s")}" : "aktuell")</span>
+                }
+            </div>
+            @if (Model.Images?.Error is { } imgError)
+            {
+                <p class="small warn-text mt-s m0">@imgError</p>
+            }
+            @if (Model.Images?.Stages is { } stages)
+            {
+                @if (stages.Count == 0)
+                {
+                    <p class="muted small mt-s m0">Keine dockerweb-Stages auf diesem Server.</p>
+                }
+                else
+                {
+                    <div class="mini-kpis mt">
+                        <div><span>Stages</span><strong>@stages.Count</strong></div>
+                        <div><span>Aktuell</span><strong class="ok">@stages.Count(x => x.State == "current")</strong></div>
+                        <div><span>Updates</span><strong class="@(stages.Any(x => x.State == "update") ? "warn" : "")">@stages.Count(x => x.State == "update")</strong></div>
+                        <div title="Registry nicht abgefragt oder kein Container"><span>Unklar</span><strong>@stages.Count(x => x.State is "unknown" or "missing")</strong></div>
+                    </div>
+                    <ul class="plain-list small mt-s">
+                        @foreach (var x in stages.OrderBy(x => x.State == "update" ? 0 : x.State == "current" ? 2 : 1).ThenBy(x => x.Stage.Name))
+                        {
+                            var (tone, text) = Model.ImageUpdating(x.Stage.Name) ? ("neutral", "läuft") : Display.ImageState(x.State);
+                            var hold = x.State == "update" ? Model.ImageHold(x) : null;
+                            <li>
+                                <span class="badge @tone">@text</span> <a href="/Units/@s.Id/dockerweb/@Uri.EscapeDataString(x.Stage.Name)#image">@x.Stage.Name</a>
+                                @if (x.Stage.Profile == "prd") { <span class="badge prd">prd</span> }
+                                <span class="mono xs muted">@(x.Stage.Version ?? Display.ShortDigest(x.Stage.Digest))@if (x.State == "update") { <text> → @(x.Latest?.Version ?? Display.ShortDigest(x.Latest?.Digest))</text> }</span>
+                                @if (hold is not null) { <br /><span class="faint xs">@hold</span> }
+                                else if (x.State is "unknown" or "missing") { <br /><span class="faint xs">@x.Text</span> }
+                            </li>
+                        }
+                    </ul>
+                    var todo = Model.ImageCandidates;
+                    @if (Roles.CanOperate(User) && todo.Count > 0)
+                    {
+                        <form method="post" asp-page-handler="ImageUpdateAll" asp-route-id="@s.Id" class="inline mt-s @(Model.CandidatesNeedConfirm ? "" : "confirm-form")"
+                              data-confirm="@todo.Count @(todo.Count == 1 ? "Stage" : "Stages") auf das neueste Image bringen? Die Container werden nacheinander neu erstellt.">
+                            @if (Model.CandidatesNeedConfirm)
+                            {
+                                <input name="confirm" class="confirm-input" placeholder="@s.Name" required aria-label="Servername zur Bestätigung (Produktions-Stages dabei)" autocomplete="off" />
+                            }
+                            <button type="submit" class="btn sm primary">@Icon.Svg("download")Alle aktualisieren (@todo.Count)</button>
+                        </form>
+                    }
+                }
+                <p class="muted xs mt-s m0">
+                    @if (Model.ImageAutoUpdate)
+                    {
+                        <text>Neue Images kommen automatisch nachts (@Model.ImageWindow), Produktion erst @Model.ImageProductionDelayHours h nach dem Build und nur, wenn das Update nirgends fehlgeschlagen ist. Wird ein Container nicht gesund, läuft wieder das alte Image.</text>
+                    }
+                    else
+                    {
+                        <text>Automatische Image-Updates sind aus (<code>HOSTCONTROL_IMAGE_AUTO_UPDATE</code>); aktualisiert wird nur von Hand.</text>
+                    }
+                </p>
+            }
+            else if (Model.Images?.Error is null)
+            {
+                <p class="muted small mt-s m0">Noch kein Stand.</p>
+            }
+            @if (Model.Images?.Legacy is { } old)
+            {
+                var running = old.HousekeepingActive || old.TimerActive;
+                <div class="note @(running && Model.ImageAutoUpdate ? "warn" : "") mt-s">
+                    <p class="small m0">
+                        @if (running)
+                        {
+                            <text>Auf dem Server aktualisiert noch <code>dockerweb-update</code> selbst (@(old.HousekeepingActive ? "nächtlich über docker-housekeeping" : "über dockerweb-update.timer")).</text>
+                            @if (Model.ImageAutoUpdate && Model.ImageTakeOverLegacy) { <text> Der Hub schaltet das in den nächsten Minuten ab und übernimmt.</text> }
+                        }
+                        else if (old.SwitchedOffByHostControl)
+                        {
+                            <text>Das alte <code>dockerweb-update</code> ist abgeschaltet; die Images aktualisiert der Hub. Der Rest von docker-housekeeping läuft weiter.</text>
+                        }
+                        else
+                        {
+                            <text><code>dockerweb-update</code> ist installiert, läuft aber nicht automatisch.</text>
+                        }
+                    </p>
+                    @if (isAdmin && (running || old.SwitchedOffByHostControl))
+                    {
+                        <form method="post" asp-page-handler="ImageLegacy" asp-route-id="@s.Id" class="inline mt-s confirm-form"
+                              data-confirm="@(running ? "Altes dockerweb-update abschalten? Danach aktualisiert nur noch der Hub die Images." : "Altes dockerweb-update wieder einschalten? Dann aktualisieren Hub und Server-Skript.")">
+                            <input type="hidden" name="enable" value="@(running ? "false" : "true")" />
+                            <button type="submit" class="btn sm">@Icon.Svg(running ? "import" : "refresh")@(running ? "Jetzt übernehmen" : "Altes Skript wieder einschalten")</button>
+                        </form>
+                    }
+                </div>
+            }
+            @if (Model.ImageHistory.Count > 0)
+            {
+                <h3 class="small mt mb-4">Verlauf</h3>
+                <ul class="plain-list small">
+                    @foreach (var h in Model.ImageHistory)
+                    {
+                        var (hTone, hText) = Display.ImageResult(h.Result);
+                        <li>
+                            <span class="badge @hTone">@hText</span> <a href="/Units/@s.Id/dockerweb/@Uri.EscapeDataString(h.Unit)#image">@h.Unit</a>
+                            <span class="mono xs muted">@(h.FromVersion ?? Display.ShortDigest(h.FromDigest))@if (h.Result == "updated") { <text> → @(h.ToVersion ?? Display.ShortDigest(h.ToDigest))</text> }</span>
+                            <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span>
+                            @if (h.Detail is not null && !h.Success) { <br /><span class="muted xs wrap-any">@h.Detail</span> }
+                        </li>
+                    }
+                </ul>
+            }
+        </section>
+
         @if (isAdmin)
         {
             <section class="card pad">

@@ -33,6 +33,14 @@ services:
       Hub__MonitorRefreshSeconds: ${HOSTCONTROL_MONITOR_REFRESH_SECONDS:-60}
       # Replace an older monitoring cron script automatically where an agent finds one (only when every entry belongs to a unit).
       Hub__MonitorTakeOverLegacy: ${HOSTCONTROL_MONITOR_TAKE_OVER_LEGACY:-true}
+      # Images of the dockerweb stages: the hub pulls newer builds of each stage's tag at night (window in TZ) and
+      # recreates the container, with rollback; production units only after the delay. false: by hand only.
+      Hub__ImageAutoUpdate: ${HOSTCONTROL_IMAGE_AUTO_UPDATE:-true}
+      Hub__ImageUpdateWindow: ${HOSTCONTROL_IMAGE_UPDATE_WINDOW:-03:00-05:00}
+      Hub__ImageUpdateTimeZone: ${TZ:-Europe/Vienna}
+      Hub__ImageProductionDelayHours: ${HOSTCONTROL_IMAGE_PRODUCTION_DELAY_HOURS:-24}
+      # Switch dockerweb-update on the hosts off (docker-housekeeping's dockerweb phase, dockerweb-update.timer).
+      Hub__ImageTakeOverLegacy: ${HOSTCONTROL_IMAGE_TAKE_OVER_LEGACY:-true}
       # Optional: create agent DNS records automatically (Cloudflare API token with DNS edit on that zone).
       Hub__Dns__CloudflareApiToken: ${HOSTCONTROL_DNS_CLOUDFLARE_TOKEN:-}
       Hub__Dns__ZoneId: ${HOSTCONTROL_DNS_ZONE_ID:-}

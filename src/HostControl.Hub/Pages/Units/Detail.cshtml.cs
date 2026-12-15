@@ -3,10 +3,13 @@ using HostControl.Hub.Services;
 using HostControl.Protocol;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace HostControl.Hub.Pages.Units;
 
-public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited, UnitCache units, MonitorService monitors) : PageModel
+public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited, UnitCache units, MonitorService monitors,
+    ImageService images, IOptions<HubOptions> options) : PageModel
 {
     [BindProperty(SupportsGet = true)] public Guid ServerId { get; set; }
     [BindProperty(SupportsGet = true)] public string Kind { get; set; } = "";
@@ -16,6 +19,29 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
     public UnitDetail? Detail { get; private set; }
     public string? Error { get; private set; }
     public string? JobId { get; private set; }
+
+    /// <summary>The stage's image compared with the newest of its tag (dockerweb only); null while unknown.</summary>
+    public StageImageState? Image { get; private set; }
+    public string? ImageError { get; private set; }
+    public List<ImageUpdate> ImageHistory { get; private set; } = [];
+    public bool ImageUpdating => Server is not null && images.IsRunning(Server.Id, Name);
+
+    /// <summary>When the hub updates this stage on its own, or why not.</summary>
+    public string ImageAutoText
+    {
+        get
+        {
+            var o = options.Value;
+            if (!o.ImageAutoUpdate) return "Automatische Updates sind im Hub aus; aktualisiert wird nur von Hand.";
+            if (Image is null) return "";
+            if (!Image.Stage.AutoUpdate) return "Diese Stage wird nicht automatisch aktualisiert (DOCKERWEB_AUTOUPDATE=0 in der .env).";
+            var window = UpdateWindow.Parse(o.ImageUpdateWindow, o.ImageUpdateTimeZone);
+            var hold = images.AutoHold(Server!, Image, DateTimeOffset.UtcNow);
+            if (Image.State == "update" && hold is not null) return $"Automatisch: {hold}.";
+            return $"Neue Images kommen automatisch nachts ({window})" +
+                   (IsProduction ? $", als Produktion erst {(ImageService.MinAge(Image.Stage.MinAge) is { } m ? $"{m.TotalHours:0} h" : $"{o.ImageProductionDelayHours} h")} nach dem Build." : ".");
+        }
+    }
 
     private string UnitPath => $"v1/units/{Uri.EscapeDataString(Kind)}/{Uri.EscapeDataString(Name)}";
     private string UnitLabel => $"{Kind}/{Name}";
@@ -46,7 +72,38 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         var r = await agents.GetAsync(Server!, UnitPath, ProtocolJson.Default.UnitDetail, HttpContext.RequestAborted);
         if (r.Ok) Detail = r.Value;
         else Error = r.Status == 404 ? "Unit gibt es auf diesem Server nicht." : $"Agent: {r.Error}";
+        if (Detail is not null && Kind == UnitKinds.Dockerweb) await LoadImageAsync();
         return Page();
+    }
+
+    private async Task LoadImageAsync()
+    {
+        var state = await images.GetAsync(Server!, agents, TimeSpan.FromMinutes(1), HttpContext.RequestAborted);
+        Image = state.Stage(Name);
+        ImageError = state.Error;
+        ImageHistory = await db.ImageUpdates.AsNoTracking().Where(h => h.ServerId == ServerId && h.Unit == Name)
+            .OrderByDescending(h => h.StartedAt).Take(10).ToListAsync(HttpContext.RequestAborted);
+    }
+
+    /// <summary>Pulls the stage's tag and recreates the container when the image changed (with rollback); the hub writes the history.</summary>
+    public async Task<IActionResult> OnPostImageUpdateAsync(string? confirm)
+    {
+        if (!await LoadServerAsync()) return NotFound();
+        if (!Roles.CanOperate(User)) return Forbid();
+        if (Kind != UnitKinds.Dockerweb) return BadRequest();
+        var stage = (await images.GetAsync(Server!, agents, TimeSpan.FromMinutes(5), HttpContext.RequestAborted)).Stage(Name);
+        if ((Server!.Production || stage?.Stage.Profile == "prd") && confirm?.Trim() != Name)
+        {
+            TempData["FlashError"] = "Produktion: zur Bestätigung den Unit-Namen eingeben.";
+            return Redirect($"/Units/{ServerId}/{Uri.EscapeDataString(Kind)}/{Uri.EscapeDataString(Name)}#image");
+        }
+        var (started, error, _) = await images.StartAsync(Server, Name, "manual", User.Identity?.Name, confirm, agents, HttpContext.RequestAborted);
+        if (started is null)
+        {
+            TempData["FlashError"] = $"Image-Update nicht gestartet: {error}";
+            return Redirect($"/Units/{ServerId}/{Uri.EscapeDataString(Kind)}/{Uri.EscapeDataString(Name)}#image");
+        }
+        return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name, job = started.Job.Id });
     }
 
     public async Task<IActionResult> OnGetLogsAsync(int? tail)

@@ -8,9 +8,12 @@ public static class ProtocolInfo
 {
     /// <summary>
     /// API version spoken between hub and agent. 2: the agent can update itself (POST /v1/agent/update).
-    /// 3: the agent watches its units itself (/v1/monitor).
+    /// 3: the agent watches its units itself (/v1/monitor). 4: image state and image updates of dockerweb stages (/v1/images).
     /// </summary>
-    public const int ApiVersion = 3;
+    public const int ApiVersion = 4;
+
+    /// <summary>First API version with image state and image updates (/v1/images, image-update).</summary>
+    public const int ImagesApiVersion = 4;
 
     /// <summary>First API version with the unit monitor (/v1/monitor).</summary>
     public const int MonitorApiVersion = 3;
@@ -71,7 +74,8 @@ public sealed record ContainerInfo(
     [property: Description("Docker state: running, exited, restarting, paused, created or dead.")] string State,
     [property: Description("healthy, unhealthy, starting or null without health check.")] string? Health,
     string Image,
-    DateTimeOffset? StartedAt);
+    DateTimeOffset? StartedAt,
+    [property: Description("Version label of the container's image (org.opencontainers.image.version), if it has one.")] string? ImageVersion = null);
 
 [Description("A unit: a dockerweb stage or a docker compose project on one server.")]
 public sealed record UnitSummary(
@@ -111,14 +115,14 @@ public sealed record UnitDetail(
     [property: Description("Directory of the unit on the host.")] string Path,
     [property: Description("Filled backup slots; slots not listed are free.")] IReadOnlyList<BackupInfo> Backups,
     IReadOnlyList<EnvEntry> Env,
-    [property: Description("Actions the agent permits for this unit: start, stop, restart, logs, backup-save, backup-restore, backup-delete.")] IReadOnlyList<string> AllowedActions);
+    [property: Description("Actions the agent permits for this unit: start, stop, restart, logs, backup-save, backup-restore, backup-delete, image-update.")] IReadOnlyList<string> AllowedActions);
 
 [Description("An action running or finished on the agent.")]
 public sealed record JobInfo(
     [property: Description("Job id; poll it with getJob.")] string Id,
     [property: Description("Unit kind, or 'agent' for an agent update.")] string Kind,
     [property: Description("Unit name.")] string Name,
-    [property: Description("start, stop, restart, \"backup-save N\" or \"backup-restore N\" (N = slot 0-9, separated by a space), or agent-update.")] string Action,
+    [property: Description("start, stop, restart, image-update, \"backup-save N\" or \"backup-restore N\" (N = slot 0-9, separated by a space), or agent-update.")] string Action,
     [property: Description("running, succeeded or failed.")] string State,
     DateTimeOffset StartedAt,
     DateTimeOffset? FinishedAt,
@@ -220,10 +224,51 @@ public sealed record MonitorStatus(
 
 public sealed record MailTestRequest(string? To = null);
 
+[Description("The image a dockerweb stage runs.")]
+public sealed record StageImage(
+    [property: Description("Stage name.")] string Name,
+    [property: Description("Container of the stage, e.g. web_shop.")] string Container,
+    [property: Description("Image reference the container was created from, e.g. ghcr.io/cpfaffinger/dockerweb:php85; null when no container exists.")] string? Reference,
+    [property: Description("Local id of the running image.")] string? ImageId,
+    [property: Description("Registry digest (sha256:...) of the running image for the reference's repository; null for an image that was never pulled.")] string? Digest,
+    [property: Description("Version label of the running image.")] string? Version,
+    [property: Description("Build time label of the running image.")] DateTimeOffset? Created,
+    [property: Description("False when the stage's .env says DOCKERWEB_AUTOUPDATE=0: no automatic image updates.")] bool AutoUpdate,
+    [property: Description("DOCKERWEB_UPDATE_MIN_AGE of the stage's .env (e.g. 24h, 2d, 0): an image must be this old before it is applied automatically.")] string? MinAge,
+    [property: Description("State of the container: running, exited, ... or missing.")] string State,
+    [property: Description("dev or prd, as for the unit.")] string? Profile = null);
+
+[Description("The host's own updater for dockerweb stages that HostControl replaces, if any.")]
+public sealed record LegacyImageUpdaterInfo(
+    [property: Description("True while docker-housekeeping runs dockerweb-update every night (its dockerweb phase is on).")] bool HousekeepingActive,
+    [property: Description("True while dockerweb-update.timer is enabled.")] bool TimerActive,
+    [property: Description("True when HostControl switched the old updater off (and can switch it on again).")] bool SwitchedOffByHostControl);
+
+[Description("Images of the dockerweb stages of one host.")]
+public sealed record ImagesStatus(
+    IReadOnlyList<StageImage> Stages,
+    [property: Description("Null when the host has no old updater installed.")] LegacyImageUpdaterInfo? Legacy);
+
+[Description("Outcome of an image update, the last line of an image-update job.")]
+public sealed record ImageUpdateOutcome(
+    [property: Description("updated, current (nothing new), rolled-back (new image did not get healthy, old one runs again), failed, skipped (stage not running).")] string Result,
+    string? Reference,
+    string? FromVersion,
+    string? FromDigest,
+    string? ToVersion,
+    string? ToDigest,
+    [property: Description("What went wrong, or a short note.")] string? Detail)
+{
+    /// <summary>Prefix of the job output line that carries the outcome as JSON.</summary>
+    public const string Marker = "[hostcontrol-result] ";
+}
+
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web, WriteIndented = false, DefaultIgnoreCondition = JsonIgnoreCondition.Never)]
 [JsonSerializable(typeof(MonitorSettings))]
 [JsonSerializable(typeof(MonitorStatus))]
 [JsonSerializable(typeof(MailTestRequest))]
+[JsonSerializable(typeof(ImagesStatus))]
+[JsonSerializable(typeof(ImageUpdateOutcome))]
 [JsonSerializable(typeof(List<MonitorEvent>))]
 [JsonSerializable(typeof(AgentInfo))]
 [JsonSerializable(typeof(UnitSummary))]

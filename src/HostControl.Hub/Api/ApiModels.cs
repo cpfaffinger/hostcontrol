@@ -82,6 +82,51 @@ public sealed record ApiInstallCommand(
 
 public sealed record ApiMessage(string Message);
 
+[Description("The image of one dockerweb stage compared with the newest build of its tag.")]
+public sealed record ApiStageImage(
+    [property: Description("Stage name (unit dockerweb/<name>).")] string Name,
+    string Container,
+    [property: Description("Image reference of the container, e.g. ghcr.io/cpfaffinger/dockerweb:php85.")] string? Reference,
+    [property: Description("current, update (a newer build exists), unknown (registry could not tell) or missing (no container).")] string State,
+    [property: Description("Version label of the running image.")] string? Version,
+    [property: Description("Registry digest of the running image.")] string? Digest,
+    DateTimeOffset? Created,
+    [property: Description("Version label of the newest build of the tag.")] string? LatestVersion,
+    string? LatestDigest,
+    DateTimeOffset? LatestCreated,
+    [property: Description("dev or prd.")] string? Profile,
+    [property: Description("False when the stage's .env has DOCKERWEB_AUTOUPDATE=0.")] bool AutoUpdate,
+    [property: Description("True while the hub runs an image update of the stage.")] bool Updating,
+    [property: Description("Why the nightly run does not update it (yet), e.g. the production delay; null when it would.")] string? AutoHold,
+    [property: Description("Registry error or note.")] string? Note);
+
+[Description("Images of the dockerweb stages of one server.")]
+public sealed record ApiServerImages(
+    string Server,
+    IReadOnlyList<ApiStageImage> Stages,
+    [property: Description("The host's own updater (dockerweb-update) that the hub replaces; null when there is none.")] LegacyImageUpdaterInfo? Legacy,
+    DateTimeOffset FetchedAt,
+    [property: Description("Set when the agent did not answer this time (stages then show the last known state, if any).")] string? Error);
+
+[Description("One image update of a stage: the history per server, stage and container.")]
+public sealed record ApiImageUpdate(
+    long Id,
+    string Server,
+    [property: Description("Stage name.")] string Unit,
+    string? Container,
+    string? Reference,
+    string? FromVersion,
+    string? FromDigest,
+    string? ToVersion,
+    string? ToDigest,
+    [property: Description("updated, current, rolled-back, failed or skipped; running while not finished.")] string Result,
+    [property: Description("auto or manual.")] string Trigger,
+    string? User,
+    string? JobId,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? FinishedAt,
+    string? Detail);
+
 [Description("How the agent watches one unit, and what it last found.")]
 public sealed record ApiUnitMonitor(
     [property: Description("containers: the containers must run and not be unhealthy; url: every URL must answer 2xx; off: not watched.")] string Mode,

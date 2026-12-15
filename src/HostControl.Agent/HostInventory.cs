@@ -125,7 +125,8 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
 
         var (active, enabled) = units.GetValueOrDefault(def.SystemdUnit, ("unknown", ""));
         var lastBackup = Backups(def).Select(b => b.CreatedAt).Max();
-        var containers = mine.Select(c => new ContainerInfo(c.Name, c.Completed ? "completed" : c.State, c.Health, c.Image, c.StartedAt)).ToList();
+        var containers = mine.Select(c => new ContainerInfo(c.Name, c.Completed ? "completed" : c.State, c.Health, c.Image, c.StartedAt,
+            string.IsNullOrEmpty(c.ImageVersion) ? null : c.ImageVersion)).ToList();
         return new UnitSummary(def.Kind, def.Name, def.Hostname, def.Profile, def.SystemdUnit,
             string.IsNullOrEmpty(enabled) ? "not-found" : enabled, active, stateText, health, containers, lastBackup, null);
     }
@@ -150,7 +151,7 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
     }
 
     public sealed record DockerContainer(string Name, string State, string? Health, string Image, DateTimeOffset? StartedAt, string? WorkingDir,
-        int? ExitCode = null, string? RestartPolicy = null)
+        int? ExitCode = null, string? RestartPolicy = null, string? ImageId = null, string? ImageVersion = null)
     {
         /// <summary>
         /// A one-shot container that did its job: exited with code 0 and is not meant to be restarted (compose
@@ -168,7 +169,9 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         "\"Health\":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}," +
         "\"Image\":{{json .Config.Image}},\"StartedAt\":{{json .State.StartedAt}}," +
         "\"WorkingDir\":{{json (index .Config.Labels \"com.docker.compose.project.working_dir\")}}," +
-        "\"ExitCode\":{{json .State.ExitCode}},\"Restart\":{{json .HostConfig.RestartPolicy.Name}}}";
+        "\"ExitCode\":{{json .State.ExitCode}},\"Restart\":{{json .HostConfig.RestartPolicy.Name}}," +
+        // The container's labels include those of its image.
+        "\"ImageId\":{{json .Image}},\"ImageVersion\":{{json (index .Config.Labels \"org.opencontainers.image.version\")}}}";
 
     public async Task<IReadOnlyList<DockerContainer>> ContainersAsync(CancellationToken ct)
     {
@@ -205,7 +208,7 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
                 var workingDir = Text(c, "WorkingDir");
                 int? exitCode = c.TryGetProperty("ExitCode", out var ec) && ec.ValueKind == JsonValueKind.Number ? ec.GetInt32() : null;
                 list.Add(new DockerContainer(name, Text(c, "State") ?? "unknown", Text(c, "Health"), Text(c, "Image") ?? "",
-                    started, string.IsNullOrEmpty(workingDir) ? null : workingDir, exitCode, Text(c, "Restart")));
+                    started, string.IsNullOrEmpty(workingDir) ? null : workingDir, exitCode, Text(c, "Restart"), Text(c, "ImageId"), Text(c, "ImageVersion")));
             }
             catch (JsonException)
             {
@@ -293,6 +296,7 @@ public static class Policy
         {
             list.Add("backup-save");
             list.Add("backup-restore");
+            list.Add("image-update");
             if (!def.IsProduction) list.Add("backup-delete");
         }
         return list;
@@ -300,5 +304,5 @@ public static class Policy
 
     /// <summary>Actions that need the unit name typed as confirmation.</summary>
     public static bool NeedsConfirmation(UnitDef def, string action) =>
-        action == "backup-restore" || def.IsProduction && action is "stop" or "restart";
+        action == "backup-restore" || def.IsProduction && action is "stop" or "restart" or "image-update";
 }

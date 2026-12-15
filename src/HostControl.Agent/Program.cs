@@ -43,7 +43,7 @@ static async Task<int> Serve(string[] args)
     }
     var state = new AgentState(config, key);
 
-    var app = AgentHost.Build(state, new ProcessRunner(), args, monitor: new MonitorOptions(dir));
+    var app = AgentHost.Build(state, new ProcessRunner(), args, monitor: new MonitorOptions(dir), images: new ImageOptions(dir));
     app.Logger.LogInformation("hostcontrol-agent {Version} ({Revision}) for server {Name} ({Id}) listening on {Listen}",
         ProtocolInfo.ProductVersion, ProtocolInfo.Revision ?? "local build", config.Name, config.ServerId, config.Listen);
     await app.RunAsync();
@@ -56,7 +56,7 @@ namespace HostControl.Agent
     {
         /// <summary>Builds the agent web app; the listen address comes from the config unless <paramref name="listenOverride"/> is given (tests).</summary>
         public static WebApplication Build(AgentState state, IProcessRunner runner, string[] args, string? listenOverride = null,
-            SelfUpdateOptions? selfUpdate = null, MonitorOptions? monitor = null)
+            SelfUpdateOptions? selfUpdate = null, MonitorOptions? monitor = null, ImageOptions? images = null)
         {
             // systemd starts the agent in "/". Watching appsettings.json there makes .NET put an inotify watch on
             // every directory of the host (all root watches on a web server with many sites), so the content root
@@ -96,11 +96,25 @@ namespace HostControl.Agent
             builder.Services.AddSingleton<UnitMonitor>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<UnitMonitor>());
             builder.Services.AddSingleton<LegacyMonitor>();
+            // Without options (tests) nothing of the host's own updater is touched: the paths point into a temporary directory.
+            builder.Services.AddSingleton(images ?? TestImageOptions());
+            builder.Services.AddSingleton<ImageOperations>();
+            builder.Services.AddSingleton<LegacyImageUpdater>();
 
             var app = builder.Build();
             app.UseMiddleware<SignatureMiddleware>();
             AgentApi.Map(app);
             return app;
+        }
+
+        private static ImageOptions TestImageOptions()
+        {
+            var dir = Directory.CreateTempSubdirectory("hostcontrol-images").FullName;
+            return new ImageOptions(dir)
+            {
+                HousekeepingConfig = Path.Combine(dir, "docker-housekeeping.conf"),
+                UpdaterScript = Path.Combine(dir, "dockerweb-update"),
+            };
         }
     }
 
@@ -145,12 +159,25 @@ namespace HostControl.Agent
                 return Results.Json(new LogResult(kind, name, t, await ops.LogsAsync(unit, t, ct)), ProtocolJson.Default.LogResult);
             });
 
-            v1.MapPost("/units/{kind}/{name}/{action}", async (string kind, string name, string action, HttpRequest req, HostInventory inv, UnitOperations ops) =>
+            v1.MapPost("/units/{kind}/{name}/{action}", async (string kind, string name, string action, HttpRequest req, HostInventory inv, UnitOperations ops,
+                ImageOperations images) =>
             {
                 if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
-                if (action is not ("start" or "stop" or "restart")) return Error("unknown action", StatusCodes.Status404NotFound);
+                if (action is not ("start" or "stop" or "restart" or "image-update")) return Error("unknown action", StatusCodes.Status404NotFound);
                 if (await Refused(unit, action, req) is { } refused) return refused;
-                return ops.Lifecycle(unit, action) is { } job ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
+                var job = action == "image-update" ? images.Update(unit) : ops.Lifecycle(unit, action);
+                return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
+            });
+
+            // The images of the dockerweb stages and the host's old updater (see ImageOperations, LegacyImageUpdater).
+            v1.MapGet("/images", async (ImageOperations images, LegacyImageUpdater legacy, CancellationToken ct) =>
+                Results.Json(new ImagesStatus(await images.StagesAsync(ct), await legacy.ReadAsync(ct)), ProtocolJson.Default.ImagesStatus));
+
+            v1.MapPost("/images/legacy/{action}", async (string action, LegacyImageUpdater legacy, CancellationToken ct) =>
+            {
+                if (action is not ("disable" or "enable")) return Error("unknown action", StatusCodes.Status404NotFound);
+                var (ok, text) = await legacy.SetAsync(action == "enable", ct);
+                return ok ? Results.Json(new ErrorResult(text), ProtocolJson.Default.ErrorResult) : Error(text, StatusCodes.Status500InternalServerError);
             });
 
             v1.MapPost("/units/{kind}/{name}/backups/{slot:int}/{action}", async (string kind, string name, int slot, string action, HttpRequest req, HostInventory inv, UnitOperations ops) =>

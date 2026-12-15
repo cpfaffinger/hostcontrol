@@ -238,6 +238,72 @@
                     <p class="muted xs mt-s m0">Intervall, Neustart-Grenze und Mail gelten für alle Units: <a href="/Servers/@Model.ServerId#monitor">@Model.Server.Name</a></p>
                 }
             </section>
+            @if (u.Kind == UnitKinds.Dockerweb)
+            {
+                <section class="card pad" id="image">
+                    @{
+                        var img = Model.Image;
+                        var (imgTone, imgText) = Model.ImageUpdating ? ("neutral", "wird aktualisiert") : Display.ImageState(img?.State ?? "unknown");
+                    }
+                    <div class="card-title-row"><h2 class="m0">@Icon.Svg("download", 18) Image</h2><span class="badge @imgTone"><span class="dot"></span>@imgText</span></div>
+                    @if (Model.ImageError is not null)
+                    {
+                        <p class="small warn-text mt-s m0">@Model.ImageError</p>
+                    }
+                    @if (img is not null)
+                    {
+                        <dl class="facts mt-s">
+                            <div><dt>Läuft</dt><dd><span class="mono">@(img.Stage.Version ?? Display.ShortDigest(img.Stage.Digest ?? img.Stage.ImageId))</span>@if (img.Stage.Created is not null) { <br /><span class="muted xs">gebaut @Display.Time(img.Stage.Created)</span> }</dd></div>
+                            <div><dt>Tag</dt><dd class="mono wrap-any">@(img.Stage.Reference ?? "–")</dd></div>
+                            <div>
+                                <dt>Neuestes</dt>
+                                <dd>
+                                    @if (img.Latest is { Error: null } latest)
+                                    {
+                                        <span class="mono">@(latest.Version ?? Display.ShortDigest(latest.Digest))</span>@if (latest.Created is not null) { <br /><span class="muted xs">gebaut @Display.Time(latest.Created)</span> }
+                                    }
+                                    else
+                                    {
+                                        <span class="muted xs">@img.Text</span>
+                                    }
+                                </dd>
+                            </div>
+                        </dl>
+                        <p class="muted xs mt-s m0">@Model.ImageAutoText</p>
+                        @if (canOperate && img.Stage.State == "running" && !Model.ImageUpdating)
+                        {
+                            <form method="post" asp-page-handler="ImageUpdate" class="inline mt-s @(Model.IsProduction ? "" : "confirm-form")"
+                                  data-confirm="Image von @Model.Name aktualisieren? Der Container wird neu erstellt (kurze Unterbrechung).">
+                                @if (Model.IsProduction)
+                                {
+                                    <input name="confirm" class="confirm-input" placeholder="@Model.Name" required aria-label="Unit-Name zur Bestätigung für das Image-Update" autocomplete="off" />
+                                }
+                                <button type="submit" class="btn sm @(img.State == "update" ? "primary" : "")">@Icon.Svg("download")@(img.State == "update" ? "Jetzt aktualisieren" : "Neu ziehen")</button>
+                            </form>
+                            <p class="muted xs mt-xs m0">Zieht das Image, erstellt den Container neu und wartet bis er gesund ist; sonst läuft wieder das alte Image.</p>
+                        }
+                    }
+                    else if (Model.ImageError is null)
+                    {
+                        <p class="muted small mt-s m0">Noch kein Stand.</p>
+                    }
+                    @if (Model.ImageHistory.Count > 0)
+                    {
+                        <h3 class="small mt mb-4">Verlauf</h3>
+                        <ul class="plain-list small">
+                            @foreach (var h in Model.ImageHistory)
+                            {
+                                var (hTone, hText) = Display.ImageResult(h.Result);
+                                <li>
+                                    <span class="badge @hTone">@hText</span> <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span><br />
+                                    <span class="mono xs">@(h.FromVersion ?? Display.ShortDigest(h.FromDigest))@if (h.Result == "updated" || h.ToVersion != null && h.ToVersion != h.FromVersion) { <text> → @(h.ToVersion ?? Display.ShortDigest(h.ToDigest))</text> }</span>
+                                    @if (h.Detail is not null && !h.Success) { <br /><span class="muted xs wrap-any">@h.Detail</span> }
+                                </li>
+                            }
+                        </ul>
+                    }
+                </section>
+            }
             <section class="card pad">
                 <h2 class="mb">Details</h2>
                 <dl class="facts">
@@ -249,7 +315,7 @@
                             @if (u.Containers.Count == 0) { <span class="muted">keiner</span> }
                             @foreach (var c in u.Containers)
                             {
-                                <div class="mb-4"><span class="mono">@c.Name</span><br /><span class="muted xs">@c.State@(c.Health is null ? "" : " · " + c.Health) · @c.Image · seit @Display.Time(c.StartedAt)</span></div>
+                                <div class="mb-4"><span class="mono">@c.Name</span><br /><span class="muted xs">@c.State@(c.Health is null ? "" : " · " + c.Health) · @c.Image@(c.ImageVersion is null ? "" : $" ({c.ImageVersion})") · seit @Display.Time(c.StartedAt)</span></div>
                             }
                         </dd>
                     </div>

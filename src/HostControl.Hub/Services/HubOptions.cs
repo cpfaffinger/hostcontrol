@@ -57,6 +57,35 @@ public sealed class HubOptions
     public IReadOnlyList<string> MonitorMailToList =>
         MonitorMailTo.Split([',', ';', ' ', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
+    /// <summary>
+    /// The hub updates the images of dockerweb stages itself: every night in <see cref="ImageUpdateWindow"/> it pulls
+    /// the tag of each stage whose image has a newer build in the registry and recreates the container (with a
+    /// rollback when it does not get healthy). Off: the hub only shows the state; updates by hand.
+    /// </summary>
+    public bool ImageAutoUpdate { get; set; } = true;
+
+    /// <summary>Local time span for automatic image updates (they log out the users of a stage), e.g. 03:00-05:00.</summary>
+    public string ImageUpdateWindow { get; set; } = "03:00-05:00";
+
+    /// <summary>Time zone of <see cref="ImageUpdateWindow"/> (IANA name).</summary>
+    public string ImageUpdateTimeZone { get; set; } = "Europe/Vienna";
+
+    /// <summary>
+    /// Production units (server marked as production, or stage profile prd) get a new image automatically only when it
+    /// is this many hours old and its update has not failed on another unit. DOCKERWEB_UPDATE_MIN_AGE in a stage's
+    /// .env overrides it for that stage.
+    /// </summary>
+    public int ImageProductionDelayHours { get; set; } = 24;
+
+    /// <summary>Minutes between two looks at all servers' images (and the registry, which is asked at most every 10 minutes per tag).</summary>
+    public int ImageCheckMinutes { get; set; } = 10;
+
+    /// <summary>
+    /// With automatic image updates on, the hub switches the host's own updater off (the dockerweb phase of
+    /// docker-housekeeping, dockerweb-update.timer), so a stage is not updated twice.
+    /// </summary>
+    public bool ImageTakeOverLegacy { get; set; } = true;
+
     /// <summary>Directory for Data Protection keys (must survive container updates).</summary>
     public string DataPath { get; set; } = "/data";
 

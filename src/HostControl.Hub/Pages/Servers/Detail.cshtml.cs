@@ -3,12 +3,29 @@ using HostControl.Hub.Services;
 using HostControl.Protocol;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
+using Microsoft.EntityFrameworkCore;
 
 namespace HostControl.Hub.Pages.Servers;
 
 public sealed class DetailModel(HubDbContext db, ServerService servers, AgentClient agents, DnsService dns, AuditService audit,
-    AgentUpdater updater, UnitCache units, MonitorService monitors, Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
+    AgentUpdater updater, UnitCache units, MonitorService monitors, ImageService images, Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
 {
+    /// <summary>Images of the dockerweb stages (null for a server without agent answer yet).</summary>
+    public ServerImages? Images { get; private set; }
+    public List<ImageUpdate> ImageHistory { get; private set; } = [];
+    public bool ImageAutoUpdate => options.Value.ImageAutoUpdate;
+    public string ImageWindow => UpdateWindow.Parse(options.Value.ImageUpdateWindow, options.Value.ImageUpdateTimeZone).ToString();
+    public int ImageProductionDelayHours => options.Value.ImageProductionDelayHours;
+    public bool ImageTakeOverLegacy => options.Value.ImageTakeOverLegacy;
+
+    public string? ImageHold(StageImageState s) => Server is null ? null : images.AutoHold(Server, s, DateTimeOffset.UtcNow);
+    public bool ImageUpdating(string stage) => Server is not null && images.IsRunning(Server.Id, stage);
+
+    /// <summary>Stages "Alle aktualisieren" would update: a newer image exists, the container runs, no update is running.</summary>
+    public List<StageImageState> ImageCandidates => Images?.Stages?.Where(s => s.State == "update" && s.Stage.State == "running" && !ImageUpdating(s.Stage.Name)).ToList() ?? [];
+
+    public bool CandidatesNeedConfirm => Server is not null && ImageCandidates.Any(s => ProductionRules.IsProduction(Server, s.Stage.Profile));
+
     /// <summary>What the hub last learned about the agent's build (null until the first check after a hub start).</summary>
     public AgentBuildStatus? Build => Server is null ? null : updater.StatusOf(Server.Id);
     public bool AutoUpdate => options.Value.AgentAutoUpdate;
@@ -27,7 +44,49 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         Server = await db.Servers.FindAsync(id);
         if (Server is null) return NotFound();
         if (!Server.IsEnrolled) DnsResolves = await dns.ResolvesAsync(AgentHost, HttpContext.RequestAborted);
+        else await LoadImagesAsync();
         return Page();
+    }
+
+    private async Task LoadImagesAsync()
+    {
+        Images = await images.GetAsync(Server!, agents, TimeSpan.FromMinutes(2), HttpContext.RequestAborted);
+        ImageHistory = await db.ImageUpdates.AsNoTracking().Where(h => h.ServerId == Server!.Id)
+            .OrderByDescending(h => h.StartedAt).Take(12).ToListAsync(HttpContext.RequestAborted);
+    }
+
+    /// <summary>Updates every stage with a newer image, one after the other. Production stages: the server name confirms them all.</summary>
+    public async Task<IActionResult> OnPostImageUpdateAllAsync(Guid id, string? confirm)
+    {
+        if (!Roles.CanOperate(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        Images = await images.GetAsync(Server, agents, TimeSpan.FromMinutes(2), HttpContext.RequestAborted);
+        var todo = ImageCandidates;
+        if (todo.Count == 0)
+        {
+            TempData["Flash"] = "Alle Stages haben das neueste Image.";
+            return Redirect($"/Servers/{id}#images");
+        }
+        if (CandidatesNeedConfirm && confirm?.Trim() != Server.Name)
+        {
+            TempData["FlashError"] = "Darunter sind Produktions-Stages: zur Bestätigung den Servernamen eingeben.";
+            return Redirect($"/Servers/{id}#images");
+        }
+        _ = images.UpdateAllAsync(Server, todo.Select(s => s.Stage.Name).ToList(), "manual", User.Identity?.Name);
+        TempData["Flash"] = $"Image-Update für {todo.Count} {(todo.Count == 1 ? "Stage" : "Stages")} gestartet, eine nach der anderen. Ergebnis im Verlauf.";
+        return Redirect($"/Servers/{id}#images");
+    }
+
+    /// <summary>Switches the host's own image updater (docker-housekeeping's dockerweb phase, dockerweb-update.timer) off or on again.</summary>
+    public async Task<IActionResult> OnPostImageLegacyAsync(Guid id, bool enable)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        var (ok, text) = await images.SetLegacyAsync(Server, enable, agents, audit, User.Identity?.Name, HttpContext.RequestAborted);
+        TempData[ok ? "Flash" : "FlashError"] = ok ? $"Alter Updater: {text}." : $"Alter Updater nicht umgestellt: {text}";
+        return Redirect($"/Servers/{id}#images");
     }
 
     /// <summary>Polled by the onboarding page until the agent has enrolled.</summary>
@@ -213,6 +272,7 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         await db.SaveChangesAsync();
         units.Forget(Server.Id);
         monitors.Forget(Server.Id);
+        images.Forget(Server.Id);
         await audit.WriteAsync("server-delete", true, server: Server.Name);
         TempData["Flash"] = $"Server {Server.Name} entfernt.";
         return RedirectToPage("/Servers/Index");

@@ -127,6 +127,19 @@ problem**) instead of restarting it in a loop. To change the server-wide values,
 fields and `PUT` the whole `settings` object back (`PUT /servers/{server}/monitor`, scope `servers:write`). The monitor's own
 events (restarts, recoveries) are in the audit log as user `monitor`.
 
+## Images of dockerweb stages
+
+`GET /servers/{server}/images` shows for every dockerweb stage the image it runs (`version`, `digest`) and the
+newest build of its tag in the registry (`latestVersion`, `latestDigest`); `state` is `current`, `update`,
+`unknown` (registry could not tell) or `missing` (no container). `POST /servers/{server}/units/dockerweb/{name}/image-update`
+updates one stage as a job: pull, recreate the container if the image changed, wait for healthy, otherwise back to
+the old image. The job's last output line is `[hostcontrol-result] {"result": "updated" | "current" | "rolled-back" |
+"failed" | "skipped", ...}`. Production units need `{"confirm": "<unit name>"}` (428 otherwise). The hub also
+updates by itself at night (`autoHold` says why a stage waits: production delay, an earlier failure,
+`DOCKERWEB_AUTOUPDATE=0`). Every update is kept: `GET /image-updates?server=web1&unit=shop`.
+
+Do not update production stages on your own initiative; a newer image reaches them automatically after the delay.
+
 ## Typical workflows
 
 In the workflows, paths are relative to `/api/v1`.
@@ -181,6 +194,8 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | `start`, `stop`, `restart`, `backup-save N`, `backup-restore N` | the action was sent to the agent (`success` false: refused) |
 | the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish; `detail` is `job <id>, exit <code>` |
 | `backup-delete N` | a backup was deleted |
+| `image-update`, `image-update-done` | an image update was started / has finished; `detail` says `auto` or `manual`, the job and the outcome (user `auto` for the nightly run) |
+| `image-takeover`, `image-legacy-on` | the hub switched the host's own `dockerweb-update` off / on again |
 | `server-add`, `server-delete`, `server-token`, `server-check`, `server-production`, `server-url`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
 | `monitor-settings`, `monitor-test-mail`, `monitor-takeover`, `monitor-legacy-cron` | monitor administration (`monitor-takeover` by user `auto`: the hub took the checks of an older monitoring cron script over and switched it off) |
 | `monitor-down`, `monitor-restarted`, `monitor-restart-failed`, `monitor-suspended`, `monitor-recovered`, `monitor-mail-failed` | written by the agent's monitor (user `monitor`), with the time it happened |

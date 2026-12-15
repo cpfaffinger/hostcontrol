@@ -38,6 +38,7 @@ public static class ApiOpenApi
                 new() { Name = "Servers", Description = "Hosts with a HostControl agent: add, check, update, remove." },
                 new() { Name = "Units", Description = "Dockerweb stages and compose projects: state, details, logs, start/stop/restart." },
                 new() { Name = "Backups", Description = "Backup slots 0-9 of dockerweb stages." },
+                new() { Name = "Images", Description = "Image versions of dockerweb stages, image updates and their history." },
                 new() { Name = "Jobs", Description = "Progress and result of actions." },
                 new() { Name = "Audit", Description = "Log of all changes." },
                 new() { Name = "Users", Description = "Users and roles (admin)." },
