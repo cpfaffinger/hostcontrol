@@ -208,6 +208,18 @@ public sealed class ImageTests : IDisposable
     }
 
     [Fact]
+    public async Task Removed_updater_is_not_reported_even_with_the_switch_left_in_the_config()
+    {
+        var options = new ImageOptions(_root)
+        {
+            HousekeepingConfig = Path.Combine(_root, "docker-housekeeping.conf"),
+            UpdaterScript = Path.Combine(_root, "dockerweb-update"),
+        };
+        File.WriteAllText(options.HousekeepingConfig, LegacyImageUpdater.Rewrite(Housekeeping, enabled: false));
+        Assert.Null(await new LegacyImageUpdater(new FakeSystemd(), options).ReadAsync(default));
+    }
+
+    [Fact]
     public async Task Host_without_old_updater_reports_none()
     {
         var options = new ImageOptions(_root) { HousekeepingConfig = Path.Combine(_root, "none.conf"), UpdaterScript = Path.Combine(_root, "none") };

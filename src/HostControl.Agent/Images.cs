@@ -244,7 +244,8 @@ public sealed class LegacyImageUpdater(IProcessRunner runner, ImageOptions optio
         var timer = await runner.RunAsync("systemctl", ["is-enabled", ImageOptions.Timer], TimeSpan.FromSeconds(10), ct: ct);
         var timerEnabled = timer.Output.Trim() == "enabled";
         var updater = File.Exists(options.UpdaterScript);
-        if (conf is null && !updater && !timerEnabled && !File.Exists(TimerMarker)) return null;
+        // Without the script and its timer there is nothing left to run or to switch on again (removed from the host).
+        if (!updater && !timerEnabled) return null;
         var value = conf is null ? null : Enabled(conf);
         var active = value is "true" or "yes" or "1" || value is "auto" && updater;
         var ours = conf?.Contains("#hostcontrol#", StringComparison.Ordinal) == true || File.Exists(TimerMarker);
