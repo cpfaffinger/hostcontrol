@@ -39,12 +39,25 @@ services:
       Hub__ImageUpdateWindow: ${HOSTCONTROL_IMAGE_UPDATE_WINDOW:-03:00-05:00}
       Hub__ImageUpdateTimeZone: ${TZ:-Europe/Vienna}
       Hub__ImageProductionDelayHours: ${HOSTCONTROL_IMAGE_PRODUCTION_DELAY_HOURS:-24}
+      # Warn by mail when a stage's automatic image update has been due this many hours without happening (0: off),
+      # repeated every REMIND hours while any still lags (0: once).
+      Hub__ImageLagWarnHours: ${HOSTCONTROL_IMAGE_LAG_WARN_HOURS:-30}
+      Hub__ImageLagRemindHours: ${HOSTCONTROL_IMAGE_LAG_REMIND_HOURS:-24}
       # Switch dockerweb-update on the hosts off (docker-housekeeping's dockerweb phase, dockerweb-update.timer).
       Hub__ImageTakeOverLegacy: ${HOSTCONTROL_IMAGE_TAKE_OVER_LEGACY:-true}
       # Compose projects: each night (same window) pull and build their images, recreate changed containers, with rollback.
       Hub__ComposeAutoUpdate: ${HOSTCONTROL_COMPOSE_AUTO_UPDATE:-true}
       # Switch the compose phase of docker-housekeeping on the hosts off.
       Hub__ComposeTakeOverLegacy: ${HOSTCONTROL_COMPOSE_TAKE_OVER_LEGACY:-true}
+      # The hub's own mails (warnings) through an SMTP relay; without a host it sends none.
+      Hub__Mail__Host: ${HOSTCONTROL_MAIL_HOST:-}
+      Hub__Mail__Port: ${HOSTCONTROL_MAIL_PORT:-587}
+      Hub__Mail__Security: ${HOSTCONTROL_MAIL_SECURITY:-starttls}
+      Hub__Mail__Auth: ${HOSTCONTROL_MAIL_AUTH:-auto}
+      Hub__Mail__User: ${HOSTCONTROL_MAIL_USER:-}
+      Hub__Mail__Password: ${HOSTCONTROL_MAIL_PASSWORD:-}
+      Hub__Mail__From: ${HOSTCONTROL_MAIL_FROM:-}
+      Hub__Mail__To: ${HOSTCONTROL_MAIL_TO:-}
       # Optional: create agent DNS records automatically (Cloudflare API token with DNS edit on that zone).
       Hub__Dns__CloudflareApiToken: ${HOSTCONTROL_DNS_CLOUDFLARE_TOKEN:-}
       Hub__Dns__ZoneId: ${HOSTCONTROL_DNS_ZONE_ID:-}

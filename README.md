@@ -149,6 +149,18 @@ ghcr.io repositories, anonymously, at most every 10 minutes per tag. Stage page 
 - **History**: every update (who or `auto`, from/to version and digest, result, detail) is kept per server, stage
   and container (table `image_updates`), shown on the stage and server pages and readable with
   `GET /api/v1/image-updates`; start and result are also in the audit log.
+- **Warning mail**: when a stage's automatic update has been due by the rules above for
+  `HOSTCONTROL_IMAGE_LAG_WARN_HOURS` (30, so at least one window passed) and has not happened – production held back,
+  an update rolled back, an agent unreachable at night, a rule that never lets production follow – the hub mails
+  `HOSTCONTROL_MAIL_TO` (else `HOSTCONTROL_MONITOR_MAIL_TO`) an HTML overview: server and stage, running and newest
+  image with build times, due since, the reason the hub knows (its hold text, a failed update, the last history entry)
+  and a link to the stage. Again after `HOSTCONTROL_IMAGE_LAG_REMIND_HOURS` (24) while stages still lag, at once when
+  another one starts lagging, and once when they are current again. Not checked inside the update window. What was
+  mailed is kept in `/data/image-lag-alerts.json`, so a restart does not mail again; each mail is in the audit log
+  (`image-lag-mail`). The mail goes through the hub's own relay (not the hosts' sendmail):
+  `HOSTCONTROL_MAIL_HOST`, `_PORT` (587), `_SECURITY` (`starttls`, `ssl`, `none`, `auto`), `_AUTH` (`auto`, `plain`,
+  `login`, `cram-md5`, `none`), `_USER`, `_PASSWORD`, `_FROM`. Try it with
+  `docker compose exec hub hostcontrol admin mail-test [address]`, which sends an example of the warning.
 - **Takeover**: until now `dockerweb-update` ran on the hosts themselves, nightly from `docker-housekeeping` (or
   `dockerweb-update.timer`). With automatic updates on, the hub switches that off on every host where the agent finds
   it: in `/etc/docker-housekeeping.conf` the `DOCKERWEB_ENABLED` lines are commented out (`#hostcontrol-off#`) and

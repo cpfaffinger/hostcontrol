@@ -39,7 +39,9 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
             var hold = images.AutoHold(Server!, Image, DateTimeOffset.UtcNow);
             if (Image.State == "update" && hold is not null) return $"Automatisch: {hold}.";
             return $"Neue Images kommen automatisch nachts ({window})" +
-                   (IsProduction ? $", als Produktion erst {(ImageService.MinAge(Image.Stage.MinAge) is { } m ? $"{m.TotalHours:0} h" : $"{o.ImageProductionDelayHours} h")} nach dem Build." : ".");
+                   (!IsProduction ? "." :
+                       ImageService.MinAge(Image.Stage.MinAge) is { } m ? $", als Produktion erst {m.TotalHours:0} h nach dem Build (DOCKERWEB_UPDATE_MIN_AGE)." :
+                       $", als Produktion nur Images, die auf einem Server ohne Produktion erfolgreich laufen, und erst {o.ImageProductionDelayHours} h nach dem ersten neueren Image dort.");
         }
     }
 

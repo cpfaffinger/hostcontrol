@@ -27,6 +27,8 @@ public static class Cli
         if (args is ["server-url", var urlName, var newUrl]) return await ServerUrlAsync(services, urlName, newUrl);
         if (args is ["check", var checkName]) return await CheckAsync(services, checkName);
         if (args is ["update", var updateName]) return await UpdateAsync(services, updateName);
+        if (args is ["mail-test"]) return await MailTestAsync(services, null);
+        if (args is ["mail-test", var mailTo]) return await MailTestAsync(services, mailTo);
         var role = Roles.Admin; // the CLI runs as root on the hub host
         if (args is ["invite", var n, "--role", var r])
         {
@@ -42,6 +44,7 @@ public static class Cli
                        hostcontrol admin server-url <name> <agent-url>  change the agent URL and print the command for the host
                        hostcontrol admin check <server>                 call the agent (signed) and list its units
                        hostcontrol admin update <server>|--all          bring the agent to the build this hub ships and wait for it
+                       hostcontrol admin mail-test [address]            send an example warning through the mail relay (default: the warning recipients)
                 """);
             return 2;
         }
@@ -127,6 +130,39 @@ public static class Cli
             if (status.State != AgentBuildState.Current) failed++;
         }
         return failed == 0 ? 0 : 1;
+    }
+
+    private static async Task<int> MailTestAsync(IServiceProvider services, string? to)
+    {
+        var mail = services.GetRequiredService<MailService>();
+        var options = services.GetRequiredService<IOptions<HubOptions>>().Value;
+        if (mail.Problem is { } problem)
+        {
+            Console.Error.WriteLine($"mail: {problem}");
+            return 1;
+        }
+        var recipients = to is null ? mail.Recipients : [to];
+        if (recipients.Count == 0)
+        {
+            Console.Error.WriteLine("mail: no recipients (HOSTCONTROL_MAIL_TO or HOSTCONTROL_MONITOR_MAIL_TO), or give an address");
+            return 1;
+        }
+        Console.WriteLine($"relay:   {mail.Describe()}");
+        Console.WriteLine($"to:      {string.Join(", ", recipients)}");
+        var (subject, html, text) = ImageLagAlerts.Example(options, DateTimeOffset.UtcNow);
+        try
+        {
+            await mail.SendAsync(recipients, subject, html, text, default);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"mail: not sent - {ex.GetType().Name}: {ex.Message}");
+            return 1;
+        }
+        await using (var scope = services.CreateAsyncScope())
+            await scope.ServiceProvider.GetRequiredService<AuditService>().WriteAsync("mail-test", true, detail: string.Join(", ", recipients), user: "cli");
+        Console.WriteLine("sent");
+        return 0;
     }
 
     private static async Task<int> ServerUrlAsync(IServiceProvider services, string name, string agentUrl)

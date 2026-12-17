@@ -112,6 +112,8 @@ builder.Services.AddHostedService<MonitorRefreshService>();
 builder.Services.AddSingleton<RegistryClient>();
 builder.Services.AddSingleton<ImageService>();
 builder.Services.AddSingleton<ComposeService>();
+builder.Services.AddSingleton<MailService>();
+builder.Services.AddSingleton<ImageLagAlerts>();
 builder.Services.AddSingleton<ImageAutoUpdateService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ImageAutoUpdateService>());
 builder.Services.AddScoped<InviteService>();

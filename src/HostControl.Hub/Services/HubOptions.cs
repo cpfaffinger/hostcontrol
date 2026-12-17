@@ -82,6 +82,19 @@ public sealed class HubOptions
     public int ImageCheckMinutes { get; set; } = 10;
 
     /// <summary>
+    /// A stage whose automatic image update has been due (by the rules above) for this many hours without happening
+    /// counts as lagging behind: the hub mails the recipients of <see cref="Mail"/>. 30 h: one nightly window was missed.
+    /// 0: no such mails.
+    /// </summary>
+    public int ImageLagWarnHours { get; set; } = 30;
+
+    /// <summary>While stages still lag behind, the mail is repeated after this many hours (0: only once per stage).</summary>
+    public int ImageLagRemindHours { get; set; } = 24;
+
+    /// <summary>The hub's own mails (warnings) through an SMTP relay.</summary>
+    public MailOptions Mail { get; set; } = new();
+
+    /// <summary>
     /// With automatic image updates on, the hub switches the host's own updater off (the dockerweb phase of
     /// docker-housekeeping, dockerweb-update.timer), so a stage is not updated twice.
     /// </summary>

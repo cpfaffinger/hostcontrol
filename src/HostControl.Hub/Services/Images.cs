@@ -499,6 +499,24 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
         return from > now ? $"kommt automatisch frühestens ab {from.ToLocalTime():dd.MM. HH:mm} ({options.Value.ImageProductionDelayHours} h nach dem ersten neueren Image auf einem Server ohne Produktion)" : null;
     }
 
+    /// <summary>
+    /// Since when the automatic run should have updated this stage by the rules of <see cref="AutoHold"/> (the nightly
+    /// window aside); null when it is current, not updated automatically, not running or the build time is unknown.
+    /// For production that is the delay after the first newer image ran on a server without production, or after the
+    /// build when there is none: a production stage that waits for servers without production counts as well.
+    /// </summary>
+    public DateTimeOffset? DueSince(Server server, StageImageState s)
+    {
+        if (s.State != "update" || !s.Stage.AutoUpdate || s.Stage.State != "running" || s.Latest?.Digest is null) return null;
+        if (PublishedAt(s.Latest) is not { } published) return null;
+        var minAge = MinAge(s.Stage.MinAge);
+        if (minAge is not null || !ProductionRules.IsProduction(server, s.Stage.Profile)) return published + (minAge ?? TimeSpan.Zero);
+        var delay = TimeSpan.FromHours(Math.Max(0, options.Value.ImageProductionDelayHours));
+        var newer = _proofs.Where(p => p.Reference == s.Stage.Reference && p.Digest != s.Stage.Digest
+                                       && (s.Stage.Created is not { } built || p.At > built)).ToList();
+        return newer.Count > 0 ? newer.Min(p => p.At) + delay : published + delay;
+    }
+
     /// <summary>"24h", "2d", "90m", "3600" (seconds) as in dockerweb-update; null when empty or unreadable.</summary>
     public static TimeSpan? MinAge(string? value)
     {
@@ -562,8 +580,8 @@ public sealed record UpdateWindow(TimeOnly From, TimeOnly To, TimeZoneInfo Zone)
 /// servers after them; on each server the stages one after the other, then the compose projects (each once a night).
 /// It also switches the host's own updaters (phases of docker-housekeeping) off where they still run.
 /// </summary>
-public sealed class ImageAutoUpdateService(ImageService images, ComposeService compose, IServiceScopeFactory scopes, IOptions<HubOptions> options,
-    IHostApplicationLifetime lifetime, ILogger<ImageAutoUpdateService> log) : BackgroundService
+public sealed class ImageAutoUpdateService(ImageService images, ComposeService compose, ImageLagAlerts lagAlerts, IServiceScopeFactory scopes,
+    IOptions<HubOptions> options, IHostApplicationLifetime lifetime, ILogger<ImageAutoUpdateService> log) : BackgroundService
 {
     private static readonly TimeSpan TakeOverRetry = TimeSpan.FromHours(1);
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _takeOverTried = new();
@@ -640,7 +658,20 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
             }
         });
 
-        if (!o.ImageAutoUpdate && !o.ComposeAutoUpdate || !UpdateWindow.Parse(o.ImageUpdateWindow, o.ImageUpdateTimeZone).Contains(now)) return;
+        var inWindow = UpdateWindow.Parse(o.ImageUpdateWindow, o.ImageUpdateTimeZone).Contains(now);
+        // Stages whose update is overdue: a warning mail (not while the window may still update them).
+        if (o.ImageAutoUpdate && !inWindow)
+        {
+            try
+            {
+                await lagAlerts.CheckAsync(servers, now, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                log.LogWarning(ex, "image lag check failed");
+            }
+        }
+        if (!o.ImageAutoUpdate && !o.ComposeAutoUpdate || !inWindow) return;
         // Other servers first: a production unit holds back an image whose update failed there.
         foreach (var round in new[] { servers.Where(s => !s.Production), servers.Where(s => s.Production) })
             await Parallel.ForEachAsync(round, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
