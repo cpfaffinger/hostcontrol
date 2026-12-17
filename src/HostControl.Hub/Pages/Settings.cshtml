@@ -1,0 +1,107 @@
+@page
+@model SettingsModel
+@{
+    ViewData["Title"] = "Einstellungen";
+}
+<div class="page-head">
+    <div>
+        <h1>Einstellungen</h1>
+        <p class="sub">Gelten sofort für den ganzen Hub · jede Änderung steht im Protokoll</p>
+    </div>
+</div>
+
+<div class="layout">
+    <div class="main">
+        <form method="post" id="settings">
+            @foreach (var (id, title, text) in SettingsStore.Sections)
+            {
+                <section class="card pad settings-section" id="@id">
+                    <h2>@title</h2>
+                    <p class="muted small desc">@text</p>
+                    <div class="settings-grid">
+                        @foreach (var d in Model.In(id))
+                        {
+                            var error = Model.Error(d);
+                            var help = d.FieldId + "-help";
+                            if (d.Type == SettingType.Bool)
+                            {
+                                <label class="check wide">
+                                    <input type="checkbox" name="@d.Key" value="true" checked="@Model.Checked(d)" aria-describedby="@help" />
+                                    <span><span class="setting-label">@d.Label</span>
+                                        @if (d.Help.Length > 0) { <span class="muted xs block" id="@help">@d.Help</span> }</span>
+                                </label>
+                                continue;
+                            }
+                            <div class="field setting">
+                                <label for="@d.FieldId">@d.Label</label>
+                                @switch (d.Type)
+                                {
+                                    case SettingType.Choice:
+                                        <select id="@d.FieldId" name="@d.Key" aria-describedby="@help">
+                                            @foreach (var (value, label) in d.Choices!)
+                                            {
+                                                <option value="@value" selected="@(value == Model.Value(d))">@label</option>
+                                            }
+                                        </select>
+                                        break;
+                                    case SettingType.Secret:
+                                        <input id="@d.FieldId" name="@d.Key" type="password" autocomplete="new-password" aria-describedby="@help"
+                                               placeholder="@(Model.HasSecret(d) ? "gespeichert – leer lassen, um es zu behalten" : "nicht gesetzt")" />
+                                        @if (Model.HasSecret(d))
+                                        {
+                                            <label class="check xs"><input type="checkbox" name="clear" value="@d.Key" /> gespeichertes löschen</label>
+                                        }
+                                        break;
+                                    case SettingType.Int:
+                                        <input id="@d.FieldId" name="@d.Key" value="@Model.Value(d)" inputmode="numeric" pattern="[0-9]*" min="@d.Min"
+                                               max="@(d.Max == int.MaxValue ? null : d.Max)" aria-describedby="@help" aria-invalid="@(error is null ? null : "true")" />
+                                        break;
+                                    default:
+                                        <input id="@d.FieldId" name="@d.Key" value="@Model.Value(d)" placeholder="@d.Placeholder" autocomplete="off" autocapitalize="none"
+                                               spellcheck="false" aria-describedby="@help" aria-invalid="@(error is null ? null : "true")" />
+                                        break;
+                                }
+                                @if (error is not null)
+                                {
+                                    <span class="error-text xs">@error</span>
+                                }
+                                @if (d.Help.Length > 0)
+                                {
+                                    <span class="muted xs" id="@help">@d.Help</span>
+                                }
+                            </div>
+                        }
+                    </div>
+                </section>
+            }
+            <div class="settings-save">
+                <button type="submit" class="btn primary">@Icon.Svg("check")Speichern</button>
+            </div>
+        </form>
+    </div>
+
+    <aside class="side">
+        <section class="card pad">
+            <h2>Testmail</h2>
+            @if (Model.MailProblem is { } problem)
+            {
+                <p class="muted small mt-xs">Noch nicht möglich: @problem.</p>
+            }
+            else
+            {
+                <p class="muted small mt-xs">Schickt ein Beispiel der Rückstands-Warnung über <span class="mono">@Model.MailRelay</span> – mit den gespeicherten Einstellungen.</p>
+                <form method="post" asp-page-handler="TestMail" class="mt">
+                    <label class="field">Empfänger
+                        <input name="to" placeholder="@(Model.MailRecipients.Count > 0 ? string.Join(", ", Model.MailRecipients) : "adresse@example.com")" autocomplete="off" autocapitalize="none" />
+                    </label>
+                    <div class="mt"><button type="submit" class="btn">@Icon.Svg("mail")Testmail senden</button></div>
+                </form>
+            }
+        </section>
+        <section class="card pad">
+            <h2>Was in der .env bleibt</h2>
+            <p class="muted small mt-xs">Nur was der Hub vor dem ersten Lesen der Datenbank braucht: öffentliche Adresse (<span class="mono">@Model.PublicUrl</span>, an sie sind die Passkeys gebunden), Port, Datenbank-Passwort, Image-Tag und <span class="mono">TZ</span>.</p>
+            <p class="faint xs mt">Beim ersten Start mit dieser Seite hat der Hub die bisherigen Werte aus der .env übernommen; danach gelten nur noch die hier gespeicherten.</p>
+        </section>
+    </aside>
+</div>

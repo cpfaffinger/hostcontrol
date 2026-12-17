@@ -135,6 +135,18 @@ public sealed class ImageUpdate
     public bool Success => Result is "updated" or "current" or "pending" or "running";
 }
 
+/// <summary>
+/// A setting of the hub made on the settings page (key as in <see cref="HostControl.Hub.Services.HubOptions"/>, e.g.
+/// Mail:Host). Secrets are encrypted with ASP.NET Core Data Protection.
+/// </summary>
+public sealed class HubSetting
+{
+    public string Key { get; set; } = "";
+    public string Value { get; set; } = "";
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public string? UpdatedBy { get; set; }
+}
+
 /// <summary>The hub's signing key. The private key is encrypted with ASP.NET Core Data Protection.</summary>
 public sealed class HubKey
 {

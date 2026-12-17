@@ -92,7 +92,7 @@ public sealed class ImageLagAlerts(ImageService images, MailService mail, IServi
             if (!decision.Mail) return;
             if (mail.Problem is { } problem || mail.Recipients.Count == 0)
             {
-                var why = mail.Problem ?? "keine Empfänger (HOSTCONTROL_MAIL_TO)";
+                var why = mail.Problem ?? "keine Empfänger eingestellt";
                 if (_offLogged != why) log.LogWarning("{Count} stages lag behind their image, no mail: {Why}", lags.Count, why);
                 _offLogged = why;
                 return;

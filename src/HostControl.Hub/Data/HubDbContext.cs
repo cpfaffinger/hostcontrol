@@ -12,6 +12,7 @@ public sealed class HubDbContext(DbContextOptions<HubDbContext> options) : Ident
     public DbSet<HubKey> HubKeys => Set<HubKey>();
     public DbSet<ApiToken> ApiTokens => Set<ApiToken>();
     public DbSet<ImageUpdate> ImageUpdates => Set<ImageUpdate>();
+    public DbSet<HubSetting> Settings => Set<HubSetting>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -51,6 +52,14 @@ public sealed class HubDbContext(DbContextOptions<HubDbContext> options) : Ident
         });
 
         b.Entity<HubKey>(e => e.ToTable("hub_keys"));
+
+        b.Entity<HubSetting>(e =>
+        {
+            e.ToTable("settings");
+            e.HasKey(x => x.Key);
+            e.Property(x => x.Key).HasMaxLength(100);
+            e.Property(x => x.UpdatedBy).HasMaxLength(128);
+        });
 
         b.Entity<ApiToken>(e =>
         {

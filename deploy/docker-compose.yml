@@ -15,57 +15,14 @@ services:
     ports:
       - "127.0.0.1:${HOSTCONTROL_PORT:-33040}:8080"
     environment:
+      # Only what the hub needs before it reads its database; everything else is set on the settings page
+      # (Einstellungen). Older Hub__* variables are taken over once, at the first start with that page.
       Hub__PublicUrl: ${HOSTCONTROL_PUBLIC_URL:?set HOSTCONTROL_PUBLIC_URL in .env}
-      Hub__AgentUrlTemplate: ${HOSTCONTROL_AGENT_URL_TEMPLATE:-}
-      Hub__AgentPort: ${HOSTCONTROL_AGENT_PORT:-33041}
-      Hub__AgentTlsCert: ${HOSTCONTROL_AGENT_TLS_CERT:-}
-      Hub__AgentTlsKey: ${HOSTCONTROL_AGENT_TLS_KEY:-}
-      # The hub keeps the agents on its own build (after a hub update and at every interval); false: by hand only.
-      Hub__AgentAutoUpdate: ${HOSTCONTROL_AGENT_AUTO_UPDATE:-true}
-      Hub__AgentUpdateIntervalMinutes: ${HOSTCONTROL_AGENT_UPDATE_INTERVAL_MINUTES:-30}
-      # Production servers get automatic agent updates only this long after a new hub build started.
-      Hub__AgentProductionUpdateDelayMinutes: ${HOSTCONTROL_AGENT_PRODUCTION_UPDATE_DELAY_MINUTES:-60}
-      # The hub refreshes the unit lists of all servers this often, so the overview opens at once (0: off).
-      Hub__UnitRefreshSeconds: ${HOSTCONTROL_UNIT_REFRESH_SECONDS:-60}
-      # Monitor of the agents: default mail recipients and sender ({host} = host name) for servers where it is switched on.
-      Hub__MonitorMailTo: ${HOSTCONTROL_MONITOR_MAIL_TO:-}
-      Hub__MonitorMailFrom: ${HOSTCONTROL_MONITOR_MAIL_FROM:-}
-      Hub__MonitorRefreshSeconds: ${HOSTCONTROL_MONITOR_REFRESH_SECONDS:-60}
-      # Replace an older monitoring cron script automatically where an agent finds one (only when every entry belongs to a unit).
-      Hub__MonitorTakeOverLegacy: ${HOSTCONTROL_MONITOR_TAKE_OVER_LEGACY:-true}
-      # Images of the dockerweb stages: the hub pulls newer builds of each stage's tag at night (window in TZ) and
-      # recreates the container, with rollback; production units only after the delay. false: by hand only.
-      Hub__ImageAutoUpdate: ${HOSTCONTROL_IMAGE_AUTO_UPDATE:-true}
-      Hub__ImageUpdateWindow: ${HOSTCONTROL_IMAGE_UPDATE_WINDOW:-03:00-05:00}
-      Hub__ImageUpdateTimeZone: ${TZ:-Europe/Vienna}
-      Hub__ImageProductionDelayHours: ${HOSTCONTROL_IMAGE_PRODUCTION_DELAY_HOURS:-24}
-      # Warn by mail when a stage's automatic image update has been due this many hours without happening (0: off),
-      # repeated every REMIND hours while any still lags (0: once).
-      Hub__ImageLagWarnHours: ${HOSTCONTROL_IMAGE_LAG_WARN_HOURS:-30}
-      Hub__ImageLagRemindHours: ${HOSTCONTROL_IMAGE_LAG_REMIND_HOURS:-24}
-      # Switch dockerweb-update on the hosts off (docker-housekeeping's dockerweb phase, dockerweb-update.timer).
-      Hub__ImageTakeOverLegacy: ${HOSTCONTROL_IMAGE_TAKE_OVER_LEGACY:-true}
-      # Compose projects: each night (same window) pull and build their images, recreate changed containers, with rollback.
-      Hub__ComposeAutoUpdate: ${HOSTCONTROL_COMPOSE_AUTO_UPDATE:-true}
-      # Switch the compose phase of docker-housekeeping on the hosts off.
-      Hub__ComposeTakeOverLegacy: ${HOSTCONTROL_COMPOSE_TAKE_OVER_LEGACY:-true}
-      # The hub's own mails (warnings) through an SMTP relay; without a host it sends none.
-      Hub__Mail__Host: ${HOSTCONTROL_MAIL_HOST:-}
-      Hub__Mail__Port: ${HOSTCONTROL_MAIL_PORT:-587}
-      Hub__Mail__Security: ${HOSTCONTROL_MAIL_SECURITY:-starttls}
-      Hub__Mail__Auth: ${HOSTCONTROL_MAIL_AUTH:-auto}
-      Hub__Mail__User: ${HOSTCONTROL_MAIL_USER:-}
-      Hub__Mail__Password: ${HOSTCONTROL_MAIL_PASSWORD:-}
-      Hub__Mail__From: ${HOSTCONTROL_MAIL_FROM:-}
-      Hub__Mail__To: ${HOSTCONTROL_MAIL_TO:-}
-      # Optional: create agent DNS records automatically (Cloudflare API token with DNS edit on that zone).
-      Hub__Dns__CloudflareApiToken: ${HOSTCONTROL_DNS_CLOUDFLARE_TOKEN:-}
-      Hub__Dns__ZoneId: ${HOSTCONTROL_DNS_ZONE_ID:-}
-      Hub__Dns__TargetTemplate: ${HOSTCONTROL_DNS_TARGET_TEMPLATE:-}
       ConnectionStrings__Default: Host=db;Database=hostcontrol;Username=hostcontrol;Password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env};GSS Encryption Mode=Disable
       TZ: ${TZ:-Europe/Vienna}
     volumes:
-      # Data Protection keys (encrypt the hub signing key and cookies) - back this up together with the database.
+      # Data Protection keys (encrypt the hub signing key, the secrets of the settings and the cookies) - back this
+      # up together with the database: without it the stored secrets (mail password, DNS token) cannot be read.
       - ./data/hub:/data
     logging:
       driver: json-file

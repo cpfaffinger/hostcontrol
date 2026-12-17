@@ -7,7 +7,7 @@ using MimeKit;
 
 namespace HostControl.Hub.Services;
 
-/// <summary>SMTP relay of the hub for its own mails (warnings), independent of the hosts' sendmail.</summary>
+/// <summary>SMTP relay of the hub for its own mails (warnings), independent of the hosts' sendmail; set on the settings page.</summary>
 public sealed class MailOptions
 {
     /// <summary>Relay host name; empty: the hub sends no mails.</summary>
@@ -52,12 +52,12 @@ public sealed class MailService(IOptions<HubOptions> options, ILogger<MailServic
         get
         {
             var m = Mail;
-            if (string.IsNullOrWhiteSpace(m.Host)) return "kein Mail-Relay eingestellt (HOSTCONTROL_MAIL_HOST)";
-            if (m.Port is < 1 or > 65535) return $"ungültiger Port {m.Port} (HOSTCONTROL_MAIL_PORT)";
-            if (!MailOptions.SecurityValues.Contains(SecurityMode(m.Security))) return $"HOSTCONTROL_MAIL_SECURITY: {string.Join(", ", MailOptions.SecurityValues)}";
-            if (!MailOptions.AuthValues.Contains(Norm(m.Auth, "auto"))) return $"HOSTCONTROL_MAIL_AUTH: {string.Join(", ", MailOptions.AuthValues)}";
+            if (string.IsNullOrWhiteSpace(m.Host)) return "kein Relay-Host eingestellt (Einstellungen → E-Mail-Versand)";
+            if (m.Port is < 1 or > 65535) return $"ungültiger Port {m.Port}";
+            if (!MailOptions.SecurityValues.Contains(SecurityMode(m.Security))) return $"Verschlüsselung: {string.Join(", ", MailOptions.SecurityValues)}";
+            if (!MailOptions.AuthValues.Contains(Norm(m.Auth, "auto"))) return $"Anmeldung: {string.Join(", ", MailOptions.AuthValues)}";
             if (AuthMode(m) is not "none" && string.IsNullOrEmpty(m.Password))
-                return "Benutzer ohne Passwort (HOSTCONTROL_MAIL_PASSWORD)";
+                return "Benutzer ohne Passwort";
             return null;
         }
     }
@@ -77,7 +77,7 @@ public sealed class MailService(IOptions<HubOptions> options, ILogger<MailServic
     public async Task SendAsync(IReadOnlyList<string> to, string subject, string html, string text, CancellationToken ct)
     {
         if (Problem is { } problem) throw new InvalidOperationException(problem);
-        if (to.Count == 0) throw new InvalidOperationException("keine Empfänger (HOSTCONTROL_MAIL_TO)");
+        if (to.Count == 0) throw new InvalidOperationException("keine Empfänger eingestellt");
         var m = Mail;
         var message = new MimeMessage();
         message.From.Add(MailboxAddress.Parse(Sender));

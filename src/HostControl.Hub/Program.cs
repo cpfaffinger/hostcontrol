@@ -112,6 +112,7 @@ builder.Services.AddHostedService<MonitorRefreshService>();
 builder.Services.AddSingleton<RegistryClient>();
 builder.Services.AddSingleton<ImageService>();
 builder.Services.AddSingleton<ComposeService>();
+builder.Services.AddSingleton<SettingsStore>();
 builder.Services.AddSingleton<MailService>();
 builder.Services.AddSingleton<ImageLagAlerts>();
 builder.Services.AddSingleton<ImageAutoUpdateService>();
@@ -126,6 +127,7 @@ builder.Services.AddRazorPages(o =>
 {
     o.Conventions.AuthorizeFolder("/");
     o.Conventions.AuthorizePage("/Users", Roles.AdminPolicy);
+    o.Conventions.AuthorizePage("/Settings", Roles.AdminPolicy);
     o.Conventions.AllowAnonymousToPage("/Login");
     o.Conventions.AllowAnonymousToPage("/Enroll");
     o.Conventions.AllowAnonymousToPage("/Error");
@@ -143,6 +145,8 @@ await using (var scope = app.Services.CreateAsyncScope())
         {
             await db.Database.MigrateAsync();
             await Roles.EnsureAsync(scope.ServiceProvider);
+            // Settings of the settings page, before the background services (and the CLI) read them.
+            await app.Services.GetRequiredService<SettingsStore>().LoadAsync();
             break;
         }
         catch (Exception ex) when (attempt < 15 && ex is Npgsql.NpgsqlException or System.Net.Sockets.SocketException or TimeoutException)

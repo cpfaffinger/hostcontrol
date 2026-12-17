@@ -144,7 +144,7 @@ public static class Cli
         var recipients = to is null ? mail.Recipients : [to];
         if (recipients.Count == 0)
         {
-            Console.Error.WriteLine("mail: no recipients (HOSTCONTROL_MAIL_TO or HOSTCONTROL_MONITOR_MAIL_TO), or give an address");
+            Console.Error.WriteLine("mail: no recipients (settings page: E-Mail-Versand → Empfänger), or give an address");
             return 1;
         }
         Console.WriteLine($"relay:   {mail.Describe()}");

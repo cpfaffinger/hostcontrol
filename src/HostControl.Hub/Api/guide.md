@@ -210,6 +210,7 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | `backup-delete N` | a backup was deleted |
 | `image-update`, `image-update-done` | an image update was started / has finished; `detail` says `auto` or `manual`, the job and the outcome (user `auto` for the nightly run) |
 | `image-takeover`, `image-legacy-on` | the hub switched the host's own `dockerweb-update` off / on again |
+| `settings` | an admin changed settings of the hub (detail: keys and new values, secrets by name only) |
 | `image-lag-mail`, `mail-test` | the hub mailed that stages lag behind their image (user `auto`; failed: the relay's error) / a test mail from the CLI |
 | `compose-update`, `compose-check`, `compose-update-done` | an update or check of a compose project was started / has finished (`detail`: trigger, job, result, changed services, errors) |
 | `compose-takeover`, `compose-legacy-on` | the hub switched the compose phase of `docker-housekeeping` off / on again |

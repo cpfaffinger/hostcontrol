@@ -59,7 +59,7 @@ Units the agent finds:
 mkdir -p /etc/docker/compose/hostcontrol && cd /etc/docker/compose/hostcontrol
 curl -fsSLO https://raw.githubusercontent.com/cpfaffinger/hostcontrol/main/deploy/docker-compose.yml
 curl -fsSL https://raw.githubusercontent.com/cpfaffinger/hostcontrol/main/deploy/.env.example -o .env
-chmod 600 .env   # set HOSTCONTROL_PUBLIC_URL, POSTGRES_PASSWORD (openssl rand -hex 24), agent URL template
+chmod 600 .env   # set HOSTCONTROL_PUBLIC_URL and POSTGRES_PASSWORD (openssl rand -hex 24)
 install -d -m 700 -o 1654 -g 1654 data/hub   # hub runs as uid 1654 (app)
 install -d -m 700 -o 70 -g 70 data/postgres   # postgres:alpine runs as uid 70
 docker compose up -d
@@ -69,11 +69,23 @@ docker compose exec hub hostcontrol admin invite <your-name>   # admin; prints a
 Put a TLS reverse proxy in front (`deploy/nginx/hub.conf.example`), open `https://<hub>/Enroll`, enter the code and
 register a passkey. Back up `data/postgres` (or `pg_dump`) **and** `data/hub` (Data Protection keys).
 
+### Settings
+
+The `.env` holds only what the hub needs before it can read its database: public URL (passkeys are bound to it),
+port, database password, image tag and `TZ`. Everything else is set by an admin in the hub under **Einstellungen**
+and applies at once: mail relay (host, port, encryption `starttls`/`ssl`/`none`/`auto`, login `auto`/`plain`/`login`/
+`cram-md5`/none, user, password, sender, recipients) with a test mail, the lag warning, image and compose update
+window and rules, agent updates and install defaults, monitor defaults and the Cloudflare DNS automation. They are
+stored in the table `settings`; secrets (mail password, DNS token) encrypted with the Data Protection keys in
+`data/hub`. Each change is in the audit log (`settings`, secrets by name only). At the first start with this page the
+hub takes the values of the older `Hub__*` variables (or the defaults) over once; after that only the page counts.
+
 ## Adding a host
 
 1. In the hub: *Server → Server hinzufügen* (or `hostcontrol admin server-add web1 https://web1-agent.example.com`).
 2. A DNS name for the agent that reaches the host's reverse proxy (e.g. `web1-agent.example.com`). With
-   `HOSTCONTROL_DNS_*` set, the hub creates it as a proxied Cloudflare CNAME; otherwise create it by hand.
+   the DNS settings filled in (*Einstellungen → DNS*), the hub creates it as a proxied Cloudflare CNAME; otherwise
+   create it by hand.
 3. Run the shown command as root on the host:
 
    ```sh
@@ -107,14 +119,14 @@ The hub image carries the agent programs, so a hub update is also the agent rele
 the program each agent runs with the one it ships. Where they differ it sends a signed order with the expected hash;
 the agent downloads the program from the hub, installs it only if the hash matches and it starts on that machine,
 and exits so that systemd starts the new one. This happens about a minute after the hub has started and then every
-`HOSTCONTROL_AGENT_UPDATE_INTERVAL_MINUTES` (30). An agent that has unit jobs running is skipped until they are done; a
+30 minutes (*Einstellungen → Agents*). An agent that has unit jobs running is skipped until they are done; a
 build that failed to install on a host is not ordered again automatically.
 
-- `HOSTCONTROL_AGENT_AUTO_UPDATE=false`: the hub only shows the state (*Server → Build*).
+- Automatic agent updates off (*Einstellungen*): the hub only shows the state (*Server → Build*).
 - By hand: *Server → Jetzt aktualisieren*, or `docker compose exec hub hostcontrol admin update <server>|--all`.
 - Agents older than this feature (API 1) need the install command once more (no token needed).
 - **Production servers** (marked in the hub, see below) get automatic updates last: only
-  `HOSTCONTROL_AGENT_PRODUCTION_UPDATE_DELAY_MINUTES` (60) after the hub with the new build started, and not at all
+  60 minutes (setting) after the hub with the new build started, and not at all
   while the update of that build has failed on another server. They show "kommt für Produktion automatisch ab …".
   *Jetzt aktualisieren* works at any time.
 
@@ -136,10 +148,9 @@ ghcr.io repositories, anonymously, at most every 10 minutes per tag. Stage page 
   Otherwise it tags the old image back and recreates the container again (*zurückgerollt*). Stages that are not
   running are skipped. Production units (server marked as production, or profile `prd`) need the unit name (all at
   once on the server page: the server name) as confirmation.
-- **Automatically** (`HOSTCONTROL_IMAGE_AUTO_UPDATE`, default on) inside `HOSTCONTROL_IMAGE_UPDATE_WINDOW`
-  (03:00-05:00, time zone `TZ`): other servers first, one stage after the other per server. Production units take
+- **Automatically** (default on) inside the update window (03:00-05:00, Europe/Vienna; *Einstellungen*): other servers first, one stage after the other per server. Production units take
   only an image that was applied successfully on a server not marked as production, and only once newer images
-  have run there for `HOSTCONTROL_IMAGE_PRODUCTION_DELAY_HOURS` (24): the delay counts from the first successful
+  have run there for the production delay (24 h): the delay counts from the first successful
   update there, not from the build, so new builds every few hours do not keep production waiting. Then production
   gets the newest image that has run there, even one applied there in the same night (dev servers go first). Not
   while its update has failed on another unit. Without a stage of the same tag on other servers the delay counts
@@ -149,24 +160,23 @@ ghcr.io repositories, anonymously, at most every 10 minutes per tag. Stage page 
 - **History**: every update (who or `auto`, from/to version and digest, result, detail) is kept per server, stage
   and container (table `image_updates`), shown on the stage and server pages and readable with
   `GET /api/v1/image-updates`; start and result are also in the audit log.
-- **Warning mail**: when a stage's automatic update has been due by the rules above for
-  `HOSTCONTROL_IMAGE_LAG_WARN_HOURS` (30, so at least one window passed) and has not happened – production held back,
+- **Warning mail**: when a stage's automatic update has been due by the rules above for 30 hours (so at least one
+  window passed; *Einstellungen → Warnung bei Rückstand*) and has not happened – production held back,
   an update rolled back, an agent unreachable at night, a rule that never lets production follow – the hub mails
-  `HOSTCONTROL_MAIL_TO` (else `HOSTCONTROL_MONITOR_MAIL_TO`) an HTML overview: server and stage, running and newest
-  image with build times, due since, the reason the hub knows (its hold text, a failed update, the last history entry)
-  and a link to the stage. Again after `HOSTCONTROL_IMAGE_LAG_REMIND_HOURS` (24) while stages still lag, at once when
+  the recipients of the mail settings (else the monitor's default recipients) an HTML overview: server and stage,
+  running and newest image with build times, due since, the reason the hub knows (its hold text, a failed update, the last history entry)
+  and a link to the stage. Again after 24 hours while stages still lag, at once when
   another one starts lagging, and once when they are current again. Not checked inside the update window. What was
   mailed is kept in `/data/image-lag-alerts.json`, so a restart does not mail again; each mail is in the audit log
-  (`image-lag-mail`). The mail goes through the hub's own relay (not the hosts' sendmail):
-  `HOSTCONTROL_MAIL_HOST`, `_PORT` (587), `_SECURITY` (`starttls`, `ssl`, `none`, `auto`), `_AUTH` (`auto`, `plain`,
-  `login`, `cram-md5`, `none`), `_USER`, `_PASSWORD`, `_FROM`. Try it with
-  `docker compose exec hub hostcontrol admin mail-test [address]`, which sends an example of the warning.
+  (`image-lag-mail`). The mail goes through the hub's own relay (*Einstellungen → E-Mail-Versand*, not the hosts'
+  sendmail); *Testmail senden* there, or `docker compose exec hub hostcontrol admin mail-test [address]`, sends an
+  example of the warning.
 - **Takeover**: until now `dockerweb-update` ran on the hosts themselves, nightly from `docker-housekeeping` (or
   `dockerweb-update.timer`). With automatic updates on, the hub switches that off on every host where the agent finds
   it: in `/etc/docker-housekeeping.conf` the `DOCKERWEB_ENABLED` lines are commented out (`#hostcontrol-off#`) and
   `DOCKERWEB_ENABLED="false"  #hostcontrol#` is added; an enabled timer is disabled. The rest of docker-housekeeping
   (compose projects, cleanup, mail) keeps running. The server page can switch it back on (exactly what was changed);
-  `HOSTCONTROL_IMAGE_TAKE_OVER_LEGACY=false` leaves the hosts alone.
+  A setting leaves the hosts alone.
 
 ## Compose updates
 
@@ -184,7 +194,7 @@ The compose projects in `/etc/docker/compose` are updated by the hub as well (be
   A partly stopped project only gets its running services recreated; a stopped one is skipped. On a production
   server the project name is the confirmation.
 - **Check only** (*Nur prüfen*, `?check=true`): pull and build, recreate nothing; result *neues Image bereit* (`pending`).
-- **Automatically** (`HOSTCONTROL_COMPOSE_AUTO_UPDATE`, default on) once a night in the image update window, on each
+- **Automatically** (default on) once a night in the image update window, on each
   server after its stages, one project after the other, the hub's own project last. `HOSTCONTROL_AUTOUPDATE=0` in a
   project's `.env` leaves it out. Images whose update was rolled back are not applied again automatically (*zurückgehalten*).
 - **History**: per run (result, services that changed with image ids or versions, pull and build errors) in the same
@@ -192,7 +202,7 @@ The compose projects in `/etc/docker/compose` are updated by the hub as well (be
   The entry is written when the job starts, so the hub follows the job again after it restarted itself.
 - **Takeover**: the hub sets `COMPOSE_ENABLED="false"  #hostcontrol#` in `/etc/docker-housekeeping.conf` (the old line
   stays, commented with `#hostcontrol-off#`); the server page can switch it back on.
-  `HOSTCONTROL_COMPOSE_TAKE_OVER_LEGACY=false` leaves the hosts alone.
+  A setting leaves the hosts alone.
 
 ## Monitoring
 
@@ -209,8 +219,8 @@ interval, restart limit, mail) is on the server's page or `GET/PUT /api/v1/serve
   stopped on purpose and are left alone; nothing is restarted while a job of the unit or an agent update runs, and
   the first round starts 2 minutes after the agent (containers come up after a reboot).
 - Mails go out only on changes (down, restarted – healthy again or not –, restart failed, suspended, recovered),
-  through the host's own `sendmail`. Defaults for new servers: `HOSTCONTROL_MONITOR_MAIL_TO`,
-  `HOSTCONTROL_MONITOR_MAIL_FROM` (`{host}` = host name).
+  through the host's own `sendmail`. Default recipients and sender for new servers: *Einstellungen → Überwachung*
+  (`{host}` = host name).
 - Events appear on the unit's and the server's page and in the audit log (user `monitor`); the overview marks units
   the monitor finds down.
 - Older monitoring cron scripts (an ini file of URL checks with `systemctl restart dockerweb@…|docker-compose@…`
@@ -218,7 +228,7 @@ interval, restart limit, mail) is on the server's page or `GET/PUT /api/v1/serve
   the monitor on and only then comments the cron line out (`#hostcontrol-off#`), audit user `auto`. It leaves the
   script running when an entry restarts something that is not a unit of the host (move such services to
   `docker-compose@`) and says so on the server's page, where an admin can take it over anyway;
-  `HOSTCONTROL_MONITOR_TAKE_OVER_LEGACY=false` turns the automatic takeover off.
+  a setting turns the automatic takeover off.
 - Settings live on the host in `/etc/hostcontrol-agent/monitor.json`, events in `monitor-events.json`.
 
 ## Production servers

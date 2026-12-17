@@ -184,6 +184,28 @@ namespace HostControl.Hub.Data.Migrations
                     b.ToTable("hub_keys", (string)null);
                 });
 
+            modelBuilder.Entity("HostControl.Hub.Data.HubSetting", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("UpdatedBy")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Value")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("settings", (string)null);
+                });
+
             modelBuilder.Entity("HostControl.Hub.Data.HubUser", b =>
                 {
                     b.Property<string>("Id")

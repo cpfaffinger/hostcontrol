@@ -240,9 +240,9 @@ public sealed class ImageLagTests : IDisposable
     [Fact]
     public void Relay_settings_are_checked()
     {
-        Assert.Contains("HOSTCONTROL_MAIL_HOST", Mailer(new MailOptions()).Problem);
-        Assert.Contains("HOSTCONTROL_MAIL_AUTH", Mailer(new MailOptions { Host = "x", Auth = "kerberos" }).Problem);
-        Assert.Contains("HOSTCONTROL_MAIL_SECURITY", Mailer(new MailOptions { Host = "x", Security = "tls13" }).Problem);
+        Assert.Contains("Relay-Host", Mailer(new MailOptions()).Problem);
+        Assert.Contains("Anmeldung", Mailer(new MailOptions { Host = "x", Auth = "kerberos" }).Problem);
+        Assert.Contains("Verschlüsselung", Mailer(new MailOptions { Host = "x", Security = "tls13" }).Problem);
         Assert.Contains("Passwort", Mailer(new MailOptions { Host = "x", User = "u" }).Problem);
         Assert.Null(Mailer(new MailOptions { Host = "x", Security = "", Auth = "" }).Problem);
         Assert.Equal(MailKit.Security.SecureSocketOptions.SslOnConnect, MailService.SocketOptions("SSL"));
