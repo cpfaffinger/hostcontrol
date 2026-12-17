@@ -113,6 +113,10 @@ public static class Display
         "current" => ("neutral", "war aktuell"),
         "rolled-back" => ("warn", "zurückgerollt"),
         "skipped" => ("neutral", "übersprungen"),
+        "running" => ("neutral", "läuft"),
+        "pending" => ("warn", "neues Image bereit"),
+        "held" => ("warn", "zurückgehalten"),
+        "partial" => ("warn", "teilweise"),
         _ => ("bad", "fehlgeschlagen"),
     };
 

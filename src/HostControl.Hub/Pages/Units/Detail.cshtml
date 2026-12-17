@@ -304,6 +304,81 @@
                     }
                 </section>
             }
+            @if (u.Kind == UnitKinds.Compose)
+            {
+                <section class="card pad" id="image">
+                    @{
+                        var cp = Model.Compose;
+                        var outdated = cp?.Services.Count(x => x.Outdated) ?? 0;
+                        var last = Model.ImageHistory.FirstOrDefault(h => h.Result != "running");
+                        var (cTone, cText) = Model.ComposeUpdating ? ("neutral", "Update läuft")
+                            : outdated > 0 ? ("warn", "neues Image bereit")
+                            : last is not null ? Display.ImageResult(last.Result) : ("neutral", "noch nicht geprüft");
+                    }
+                    <div class="card-title-row"><h2 class="m0">@Icon.Svg("download", 18) Images &amp; Updates</h2><span class="badge @cTone"><span class="dot"></span>@cText</span></div>
+                    @if (Model.ComposeError is not null)
+                    {
+                        <p class="small warn-text mt-s m0">@Model.ComposeError</p>
+                    }
+                    @if (cp is not null)
+                    {
+                        <ul class="plain-list small mt-s">
+                            @foreach (var x in cp.Services)
+                            {
+                                <li>
+                                    <span class="mono">@x.Service</span>
+                                    @if (x.Outdated) { <span class="badge warn">neues Image</span> }
+                                    @if (x.Built) { <span class="badge neutral" title="wird auf dem Server gebaut (build:)">gebaut</span> }
+                                    @if (x.State is not ("running" or "completed")) { <span class="badge neutral">@x.State</span> }
+                                    <br /><span class="mono xs muted wrap-any">@(x.Reference ?? "–") · @(x.Version ?? Display.ShortDigest(x.ImageId))</span>
+                                </li>
+                            }
+                        </ul>
+                        @if (last is not null)
+                        {
+                            <p class="muted xs mt-s m0">Zuletzt geprüft @Display.Time(last.FinishedAt ?? last.StartedAt) (@(last.Trigger == "auto" ? "automatisch" : last.User ?? "von Hand")).</p>
+                        }
+                        <p class="muted xs mt-xs m0">@Model.ComposeAutoText</p>
+                        @if (canOperate && cp.State is "running" or "partial" && !Model.ComposeUpdating)
+                        {
+                            <div class="toolbar mt-s">
+                                <form method="post" asp-page-handler="ComposeUpdate" class="inline @(Model.Server!.Production ? "" : "confirm-form")"
+                                      data-confirm="@Model.Name aktualisieren? Images werden gezogen und gebaut, Container mit neuem Image neu erstellt (kurze Unterbrechung).">
+                                    @if (Model.Server!.Production)
+                                    {
+                                        <input name="confirm" class="confirm-input" placeholder="@Model.Name" required aria-label="Unit-Name zur Bestätigung für das Update" autocomplete="off" />
+                                    }
+                                    <button type="submit" class="btn sm @(outdated > 0 ? "primary" : "")">@Icon.Svg("download")Aktualisieren</button>
+                                </form>
+                                <form method="post" asp-page-handler="ComposeUpdate" class="inline">
+                                    <input type="hidden" name="check" value="true" />
+                                    <button type="submit" class="btn sm" title="Zieht und baut die Images, erstellt aber keinen Container neu">@Icon.Svg("refresh")Nur prüfen</button>
+                                </form>
+                            </div>
+                            <p class="muted xs mt-xs m0">Zieht die Images, baut Services mit <code>build:</code> neu und erstellt nur Container mit neuem Image neu. Werden sie nicht gesund, laufen wieder die alten Images.</p>
+                        }
+                    }
+                    else if (Model.ComposeError is null)
+                    {
+                        <p class="muted small mt-s m0">Noch kein Stand.</p>
+                    }
+                    @if (Model.ImageHistory.Count > 0)
+                    {
+                        <h3 class="small mt mb-4">Verlauf</h3>
+                        <ul class="plain-list small">
+                            @foreach (var h in Model.ImageHistory)
+                            {
+                                var (hTone, hText) = Display.ImageResult(h.Result);
+                                <li>
+                                    <span class="badge @hTone">@hText</span> <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span>
+                                    @if (h.Container is not null) { <br /><span class="mono xs">@h.Container</span> }
+                                    @if (h.Detail is not null && h.Result != "current") { <br /><span class="muted xs wrap-any pre-line">@h.Detail</span> }
+                                </li>
+                            }
+                        </ul>
+                    }
+                </section>
+            }
             <section class="card pad">
                 <h2 class="mb">Details</h2>
                 <dl class="facts">

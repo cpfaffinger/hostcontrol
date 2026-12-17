@@ -154,6 +154,9 @@ public sealed record ServerImages(IReadOnlyList<StageImageState>? Stages, Legacy
 /// <summary>An image update the hub started and follows until it has finished.</summary>
 public sealed record StartedImageUpdate(JobInfo Job, Task<ImageUpdateOutcome> Done);
 
+/// <summary>An image that was applied successfully on a stage of a server not marked as production.</summary>
+public sealed record ImageProof(string Reference, string Digest, DateTimeOffset At);
+
 /// <summary>
 /// Image updates of dockerweb stages: the state per server (what each stage runs, what its tag has in the registry),
 /// updates by hand or by <see cref="ImageAutoUpdateService"/>, and their history (table image_updates, audit log).
@@ -169,6 +172,11 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
     private readonly ConcurrentDictionary<(Guid Server, string Stage), byte> _running = new();
     // When the hub first saw a digest in the registry (for images without a build time label).
     private readonly ConcurrentDictionary<string, DateTimeOffset> _firstSeen = new(StringComparer.Ordinal);
+    // Successful image updates on servers not marked as production (last ProofDays): when production may follow.
+    private volatile IReadOnlyList<ImageProof> _proofs = [];
+
+    /// <summary>How far back successful updates on other servers count for production.</summary>
+    public const int ProofDays = 30;
 
     /// <summary>Pause between two looks at a running update job.</summary>
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(3);
@@ -184,6 +192,27 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
 
     /// <summary>The digest whose update failed on this stage, if the last automatic attempt failed.</summary>
     public string? FailedDigest(Guid server, string stage) => _failed.GetValueOrDefault((server, stage));
+
+    /// <summary>Successful updates on servers not marked as production, for <see cref="AutoHold"/>.</summary>
+    public IReadOnlyList<ImageProof> Proofs
+    {
+        get => _proofs;
+        set => _proofs = value;
+    }
+
+    /// <summary>Reads <see cref="Proofs"/> from the update history again.</summary>
+    public async Task LoadProofsAsync(CancellationToken ct)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+        var since = DateTimeOffset.UtcNow - TimeSpan.FromDays(ProofDays);
+        var production = db.Servers.Where(s => s.Production).Select(s => s.Id);
+        var rows = await db.ImageUpdates.AsNoTracking()
+            .Where(h => h.Kind == UnitKinds.Dockerweb && h.Result == "updated" && h.FinishedAt > since
+                        && h.Reference != null && h.ToDigest != null && !production.Contains(h.ServerId))
+            .Select(h => new { h.Reference, h.ToDigest, h.FinishedAt }).ToListAsync(ct);
+        _proofs = rows.Select(r => new ImageProof(r.Reference!, r.ToDigest!, r.FinishedAt!.Value)).ToList();
+    }
 
     /// <summary>The cached state when it is at most <paramref name="maxAge"/> old, else asks the agent and the registry.</summary>
     public async Task<ServerImages> GetAsync(Server server, AgentClient agents, TimeSpan maxAge, CancellationToken ct) =>
@@ -396,6 +425,17 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
             Detail = Cut(o.Detail, 2000),
         });
         await db.SaveChangesAsync();
+        if (o.Result == "updated")
+        {
+            try
+            {
+                await LoadProofsAsync(CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning(ex, "image proofs not read");
+            }
+        }
         var text = o.Result switch
         {
             "updated" => $"{o.FromVersion ?? "?"} → {o.ToVersion ?? "?"}",
@@ -412,9 +452,14 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
     private static string? Cut(string? s, int max) => s is { Length: > 0 } ? s.Length > max ? s[..max] : s : null;
 
     /// <summary>
-    /// Whether the automatic run may update this stage now, else why not (shown on the pages). Production units
-    /// (server or stage profile prd) wait <see cref="HubOptions.ImageProductionDelayHours"/> and get no image whose update
-    /// failed on another unit; DOCKERWEB_UPDATE_MIN_AGE of the stage replaces the wait.
+    /// Whether the automatic run may update this stage now, else why not (shown on the pages).
+    /// Production units (server or stage profile prd) get no image whose update failed on another unit, and only
+    /// an image that was applied successfully on a server not marked as production; they wait
+    /// <see cref="HubOptions.ImageProductionDelayHours"/> from the first successful update there to any image newer
+    /// than the one they run. So a series of builds does not keep production waiting: once newer images have run
+    /// there for the delay, production takes the newest one that has run there, even if only since the same night.
+    /// Without such updates of the image's tag (no stage on other servers) the delay counts from the build time.
+    /// DOCKERWEB_UPDATE_MIN_AGE of the stage replaces all of this by a minimum age of the image.
     /// </summary>
     public string? AutoHold(Server server, StageImageState s, DateTimeOffset now)
     {
@@ -424,12 +469,34 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
         var digest = s.Latest!.Digest!;
         if (FailedDigest(server.Id, s.Stage.Name) == digest) return "letztes Update dieses Images fehlgeschlagen – von Hand erneut auslösen";
         var production = ProductionRules.IsProduction(server, s.Stage.Profile);
-        var wait = MinAge(s.Stage.MinAge) ?? (production ? TimeSpan.FromHours(Math.Max(0, options.Value.ImageProductionDelayHours)) : TimeSpan.Zero);
-        if (PublishedAt(s.Latest) is { } published && published + wait > now)
-            return $"kommt automatisch frühestens ab {(published + wait).ToLocalTime():dd.MM. HH:mm}";
-        if (production && _failed.Any(f => f.Value == digest))
+        var minAge = MinAge(s.Stage.MinAge);
+        if (minAge is not null || !production)
+        {
+            var wait = minAge ?? TimeSpan.Zero;
+            if (PublishedAt(s.Latest) is { } published && published + wait > now)
+                return $"kommt automatisch frühestens ab {(published + wait).ToLocalTime():dd.MM. HH:mm}";
+            if (production && _failed.Any(f => f.Value == digest))
+                return "für Produktion zurückgehalten, weil das Update dieses Images anderswo fehlgeschlagen ist";
+            return null;
+        }
+
+        if (_failed.Any(f => f.Value == digest))
             return "für Produktion zurückgehalten, weil das Update dieses Images anderswo fehlgeschlagen ist";
-        return null;
+        var delay = TimeSpan.FromHours(Math.Max(0, options.Value.ImageProductionDelayHours));
+        var proofs = _proofs.Where(p => p.Reference == s.Stage.Reference && p.At <= now).ToList();
+        if (proofs.Count == 0)
+        {
+            // Nothing runs this tag outside production: the delay counts from the build.
+            if (PublishedAt(s.Latest) is { } published && published + delay > now)
+                return $"kommt automatisch frühestens ab {(published + delay).ToLocalTime():dd.MM. HH:mm}";
+            return null;
+        }
+        // Images newer than the one this stage runs: other than it and applied after it was built.
+        var newer = proofs.Where(p => p.Digest != s.Stage.Digest && (s.Stage.Created is not { } built || p.At > built)).ToList();
+        if (newer.Count == 0 || !proofs.Any(p => p.Digest == digest))
+            return "wartet, bis dieses Image auf einem Server ohne Produktion erfolgreich läuft";
+        var from = newer.Min(p => p.At) + delay;
+        return from > now ? $"kommt automatisch frühestens ab {from.ToLocalTime():dd.MM. HH:mm} ({options.Value.ImageProductionDelayHours} h nach dem ersten neueren Image auf einem Server ohne Produktion)" : null;
     }
 
     /// <summary>"24h", "2d", "90m", "3600" (seconds) as in dockerweb-update; null when empty or unreadable.</summary>
@@ -490,24 +557,35 @@ public sealed record UpdateWindow(TimeOnly From, TimeOnly To, TimeZoneInfo Zone)
 }
 
 /// <summary>
-/// Looks at the images of all servers every few minutes (for the pages) and, with <see cref="HubOptions.ImageAutoUpdate"/>,
-/// updates the stages inside the nightly window: other servers first, production servers after them; one stage
-/// after the other on each server. It also switches the host's own updater off where one still runs.
+/// Looks at the images of all servers every few minutes (for the pages) and, with <see cref="HubOptions.ImageAutoUpdate"/>
+/// and <see cref="HubOptions.ComposeAutoUpdate"/>, updates inside the nightly window: other servers first, production
+/// servers after them; on each server the stages one after the other, then the compose projects (each once a night).
+/// It also switches the host's own updaters (phases of docker-housekeeping) off where they still run.
 /// </summary>
-public sealed class ImageAutoUpdateService(ImageService images, IServiceScopeFactory scopes, IOptions<HubOptions> options, IHostApplicationLifetime lifetime,
-    ILogger<ImageAutoUpdateService> log) : BackgroundService
+public sealed class ImageAutoUpdateService(ImageService images, ComposeService compose, IServiceScopeFactory scopes, IOptions<HubOptions> options,
+    IHostApplicationLifetime lifetime, ILogger<ImageAutoUpdateService> log) : BackgroundService
 {
     private static readonly TimeSpan TakeOverRetry = TimeSpan.FromHours(1);
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _takeOverTried = new();
+    private readonly ConcurrentDictionary<Guid, DateTimeOffset> _composeTakeOverTried = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var o = options.Value;
         var window = UpdateWindow.Parse(o.ImageUpdateWindow, o.ImageUpdateTimeZone);
-        log.LogInformation("image updates: {Mode}", o.ImageAutoUpdate ? $"automatic {window} ({window.Zone.Id})" : "by hand only");
+        log.LogInformation("image updates: {Mode}; compose updates: {Compose}", o.ImageAutoUpdate ? $"automatic {window} ({window.Zone.Id})" : "by hand only",
+            o.ComposeAutoUpdate ? "automatic" : "by hand only");
         try
         {
             await HubStartup.WhenStartedAsync(lifetime, TimeSpan.FromSeconds(30), stoppingToken);
+            try
+            {
+                await compose.ResumeAsync(stoppingToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                log.LogWarning(ex, "open compose updates not resumed");
+            }
             while (!stoppingToken.IsCancellationRequested)
             {
                 try
@@ -534,6 +612,7 @@ public sealed class ImageAutoUpdateService(ImageService images, IServiceScopeFac
         await using (var scope = scopes.CreateAsyncScope())
             servers = await scope.ServiceProvider.GetRequiredService<HubDbContext>().Servers.AsNoTracking()
                 .Where(s => s.AgentPublicKeyPem != null).OrderBy(s => s.Name).ToListAsync(ct);
+        await images.LoadProofsAsync(ct);
 
         await Parallel.ForEachAsync(servers, new ParallelOptions { MaxDegreeOfParallelism = 6, CancellationToken = ct }, async (server, token) =>
         {
@@ -548,9 +627,20 @@ public sealed class ImageAutoUpdateService(ImageService images, IServiceScopeFac
                 else _takeOverTried[server.Id] = now;
                 log.LogInformation("old image updater on {Server}: {Result}", server.Name, text);
             }
+
+            var composeState = await compose.RefreshAsync(server, scope.ServiceProvider.GetRequiredService<AgentClient>(), token);
+            if (o.ComposeAutoUpdate && o.ComposeTakeOverLegacy && composeState.Legacy is { HousekeepingActive: true }
+                && (!_composeTakeOverTried.TryGetValue(server.Id, out var composeTried) || now - composeTried > TakeOverRetry))
+            {
+                var (ok, text) = await compose.SetLegacyAsync(server, enabled: false, scope.ServiceProvider.GetRequiredService<AgentClient>(),
+                    scope.ServiceProvider.GetRequiredService<AuditService>(), "auto", token);
+                if (ok) _composeTakeOverTried.TryRemove(server.Id, out _);
+                else _composeTakeOverTried[server.Id] = now;
+                log.LogInformation("compose phase of docker-housekeeping on {Server}: {Result}", server.Name, text);
+            }
         });
 
-        if (!o.ImageAutoUpdate || !UpdateWindow.Parse(o.ImageUpdateWindow, o.ImageUpdateTimeZone).Contains(now)) return;
+        if (!o.ImageAutoUpdate && !o.ComposeAutoUpdate || !UpdateWindow.Parse(o.ImageUpdateWindow, o.ImageUpdateTimeZone).Contains(now)) return;
         // Other servers first: a production unit holds back an image whose update failed there.
         foreach (var round in new[] { servers.Where(s => !s.Production), servers.Where(s => s.Production) })
             await Parallel.ForEachAsync(round, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
@@ -558,6 +648,40 @@ public sealed class ImageAutoUpdateService(ImageService images, IServiceScopeFac
     }
 
     private async Task UpdateServerAsync(Server server, DateTimeOffset now, CancellationToken ct)
+    {
+        if (options.Value.ImageAutoUpdate) await UpdateStagesAsync(server, now, ct);
+        if (options.Value.ComposeAutoUpdate) await UpdateComposeAsync(server, now, ct);
+    }
+
+    private async Task UpdateComposeAsync(Server server, DateTimeOffset now, CancellationToken ct)
+    {
+        if (compose.Cached(server.Id) is not { Projects: not null } state) return;
+        HashSet<string> done;
+        await using (var scope = scopes.CreateAsyncScope())
+        {
+            // Once a night: the window is at most a day long, a run counts for 20 hours.
+            var since = now - TimeSpan.FromHours(20);
+            done = (await scope.ServiceProvider.GetRequiredService<HubDbContext>().ImageUpdates.AsNoTracking()
+                .Where(h => h.ServerId == server.Id && h.Kind == UnitKinds.Compose && h.Trigger == "auto" && h.StartedAt > since)
+                .Select(h => h.Unit).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
+        }
+        foreach (var project in ComposeService.AutoCandidates(state, done))
+        {
+            if (compose.IsRunning(server.Id, project)) continue;
+            await using var scope = scopes.CreateAsyncScope();
+            // The hub confirms production units itself; images whose update was rolled back are not applied again.
+            var (started, error, _) = await compose.StartAsync(server, project, true, "auto", "auto", project,
+                scope.ServiceProvider.GetRequiredService<AgentClient>(), ct, compose.FailedImages(server.Id, project));
+            if (started is null)
+            {
+                log.LogInformation("compose update of {Server} {Project} not started: {Error}", server.Name, project, error);
+                continue;
+            }
+            await started.Done.WaitAsync(ct);
+        }
+    }
+
+    private async Task UpdateStagesAsync(Server server, DateTimeOffset now, CancellationToken ct)
     {
         if (images.Cached(server.Id)?.Stages is not { } stages) return;
         foreach (var s in stages.Where(s => s.State == "update"))

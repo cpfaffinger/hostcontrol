@@ -13,8 +13,17 @@ public sealed record ImageOptions(string Dir)
 
     public TimeSpan PullTimeout { get; init; } = TimeSpan.FromMinutes(20);
 
+    /// <summary>How long the containers of a compose project may take to become healthy after an update.</summary>
+    public TimeSpan ComposeHealthTimeout { get; init; } = TimeSpan.FromSeconds(300);
+
+    /// <summary>Longest "docker compose build" of one project.</summary>
+    public TimeSpan BuildTimeout { get; init; } = TimeSpan.FromMinutes(45);
+
     /// <summary>Config of docker-housekeeping, whose "dockerweb" phase runs dockerweb-update every night.</summary>
     public string HousekeepingConfig { get; init; } = "/etc/docker-housekeeping.conf";
+
+    /// <summary>docker-housekeeping itself; without it its config switches nothing.</summary>
+    public string HousekeepingScript { get; init; } = "/usr/local/sbin/docker-housekeeping";
 
     /// <summary>The updater of the dockerweb repository (host/install.sh).</summary>
     public string UpdaterScript { get; init; } = "/usr/local/sbin/dockerweb-update";
@@ -227,15 +236,98 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
 }
 
 /// <summary>
+/// Switches one phase of docker-housekeeping (/etc/docker-housekeeping.conf, run nightly by cron) off or on again
+/// by its variable (DOCKERWEB_ENABLED, COMPOSE_ENABLED). Off: the existing lines of the variable stay, commented
+/// with a marker, and a line of HostControl sets it to "false". On: exactly that is undone.
+/// </summary>
+public static class HousekeepingSwitch
+{
+    public const string OffMarker = "#hostcontrol-off# ";
+    public const string OwnMarker = "#hostcontrol#";
+
+    /// <summary>The effective value of the variable (the last assignment wins, as in bash), default auto.</summary>
+    public static string Value(string conf, string variable)
+    {
+        var value = "auto";
+        foreach (var raw in conf.Replace("\r", "").Split('\n'))
+        {
+            var line = raw.Trim();
+            if (!line.StartsWith(variable + "=", StringComparison.Ordinal)) continue;
+            var v = line[(variable.Length + 1)..];
+            var hash = v.IndexOf(" #", StringComparison.Ordinal);
+            if (hash >= 0) v = v[..hash];
+            value = v.Trim().Trim('"', '\'').ToLowerInvariant();
+        }
+        return value;
+    }
+
+    /// <summary>True when HostControl switched the variable off in this config.</summary>
+    public static bool IsOurs(string conf, string variable) =>
+        conf.Replace("\r", "").Split('\n').Any(l => IsOwnLine(l, variable));
+
+    private static bool IsOwnLine(string line, string variable) =>
+        line.TrimStart().StartsWith(variable + "=", StringComparison.Ordinal) && line.Contains(OwnMarker, StringComparison.Ordinal);
+
+    /// <summary>The config with the phase switched off (or on again); null when nothing changes.</summary>
+    public static string? Rewrite(string conf, string variable, string reason, bool enabled)
+    {
+        var lines = conf.Replace("\r", "").TrimEnd('\n').Split('\n').ToList();
+        var changed = false;
+        if (!enabled)
+        {
+            if (lines.Any(l => IsOwnLine(l, variable))) return null;
+            for (var i = 0; i < lines.Count; i++)
+            {
+                if (!lines[i].TrimStart().StartsWith(variable + "=", StringComparison.Ordinal)) continue;
+                lines[i] = OffMarker + lines[i];
+            }
+            lines.Add($"{variable}=\"false\"   {OwnMarker} {reason}");
+            changed = true;
+        }
+        else
+        {
+            var before = lines.Count;
+            lines.RemoveAll(l => IsOwnLine(l, variable));
+            changed = lines.Count != before;
+            for (var i = 0; i < lines.Count; i++)
+            {
+                if (!lines[i].StartsWith(OffMarker, StringComparison.Ordinal)
+                    || !lines[i][OffMarker.Length..].TrimStart().StartsWith(variable + "=", StringComparison.Ordinal)) continue;
+                lines[i] = lines[i][OffMarker.Length..];
+                changed = true;
+            }
+        }
+        return changed ? string.Join('\n', lines) + "\n" : null;
+    }
+
+    /// <summary>Rewrites the config file in place (it keeps owner and mode; it can hold an SMTP password). Null when nothing changed.</summary>
+    public static async Task<(bool Ok, bool Changed, string? Error)> SetAsync(string path, string variable, string reason, bool enabled, CancellationToken ct)
+    {
+        if (!File.Exists(path)) return (true, false, null);
+        try
+        {
+            var conf = await File.ReadAllTextAsync(path, ct);
+            if (Rewrite(conf, variable, reason, enabled) is not { } updated) return (true, false, null);
+            await File.WriteAllTextAsync(path, updated, ct);
+            return (true, true, null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (false, false, $"{path}: {ex.Message}");
+        }
+    }
+}
+
+/// <summary>
 /// The host's own updater that HostControl replaces: docker-housekeeping (cron, nightly) runs dockerweb-update in
 /// its "dockerweb" phase, older hosts use dockerweb-update.timer. Switching off sets DOCKERWEB_ENABLED="false" in
-/// the housekeeping config (the old line stays, commented with a marker) and disables the timer; switching on
-/// undoes exactly that. The rest of docker-housekeeping (compose projects, cleanup, mail) keeps running.
+/// the housekeeping config (see <see cref="HousekeepingSwitch"/>) and disables the timer; switching on undoes
+/// exactly that. The rest of docker-housekeeping keeps running.
 /// </summary>
 public sealed class LegacyImageUpdater(IProcessRunner runner, ImageOptions options)
 {
-    private const string OffMarker = "#hostcontrol-off# ";
-    private const string OwnLine = "DOCKERWEB_ENABLED=\"false\"   #hostcontrol# dockerweb image updates are done by HostControl";
+    private const string Variable = "DOCKERWEB_ENABLED";
+    private const string Reason = "dockerweb image updates are done by HostControl";
     private string TimerMarker => Path.Combine(options.Dir, "legacy-image-timer-off");
 
     public async Task<LegacyImageUpdaterInfo?> ReadAsync(CancellationToken ct)
@@ -248,82 +340,23 @@ public sealed class LegacyImageUpdater(IProcessRunner runner, ImageOptions optio
         if (!updater && !timerEnabled) return null;
         var value = conf is null ? null : Enabled(conf);
         var active = value is "true" or "yes" or "1" || value is "auto" && updater;
-        var ours = conf?.Contains("#hostcontrol#", StringComparison.Ordinal) == true || File.Exists(TimerMarker);
+        var ours = conf is not null && HousekeepingSwitch.IsOurs(conf, Variable) || File.Exists(TimerMarker);
         return new LegacyImageUpdaterInfo(active, timerEnabled, ours);
     }
 
-    /// <summary>The effective DOCKERWEB_ENABLED of a housekeeping config (the last assignment wins, as in bash), default auto.</summary>
-    public static string Enabled(string conf)
-    {
-        var value = "auto";
-        foreach (var raw in conf.Replace("\r", "").Split('\n'))
-        {
-            var line = raw.Trim();
-            if (!line.StartsWith("DOCKERWEB_ENABLED=", StringComparison.Ordinal)) continue;
-            var v = line["DOCKERWEB_ENABLED=".Length..];
-            var hash = v.IndexOf(" #", StringComparison.Ordinal);
-            if (hash >= 0) v = v[..hash];
-            value = v.Trim().Trim('"', '\'').ToLowerInvariant();
-        }
-        return value;
-    }
+    /// <summary>The effective DOCKERWEB_ENABLED of a housekeeping config, default auto.</summary>
+    public static string Enabled(string conf) => HousekeepingSwitch.Value(conf, Variable);
 
     /// <summary>The config with the dockerweb phase switched off (or on again); null when nothing changes.</summary>
-    public static string? Rewrite(string conf, bool enabled)
-    {
-        var lines = conf.Replace("\r", "").TrimEnd('\n').Split('\n').ToList();
-        var changed = false;
-        if (!enabled)
-        {
-            if (lines.Any(l => l.Contains("#hostcontrol#", StringComparison.Ordinal))) return null;
-            for (var i = 0; i < lines.Count; i++)
-            {
-                if (!lines[i].TrimStart().StartsWith("DOCKERWEB_ENABLED=", StringComparison.Ordinal)) continue;
-                lines[i] = OffMarker + lines[i];
-            }
-            lines.Add(OwnLine);
-            changed = true;
-        }
-        else
-        {
-            var before = lines.Count;
-            lines.RemoveAll(l => l.Contains("#hostcontrol#", StringComparison.Ordinal));
-            changed = lines.Count != before;
-            for (var i = 0; i < lines.Count; i++)
-            {
-                if (!lines[i].StartsWith(OffMarker, StringComparison.Ordinal)) continue;
-                lines[i] = lines[i][OffMarker.Length..];
-                changed = true;
-            }
-        }
-        return changed ? string.Join('\n', lines) + "\n" : null;
-    }
+    public static string? Rewrite(string conf, bool enabled) => HousekeepingSwitch.Rewrite(conf, Variable, Reason, enabled);
 
     /// <summary>Switches the old updater off (or what HostControl switched off on again). Returns what happened.</summary>
     public async Task<(bool Ok, string Text)> SetAsync(bool enabled, CancellationToken ct)
     {
         var done = new List<string>();
-        if (File.Exists(options.HousekeepingConfig))
-        {
-            try
-            {
-                var conf = await File.ReadAllTextAsync(options.HousekeepingConfig, ct);
-                if (Rewrite(conf, enabled) is { } updated)
-                {
-                    // Overwrites in place: the file keeps its owner and mode (it can hold an SMTP password).
-                    await File.WriteAllTextAsync(options.HousekeepingConfig, updated, ct);
-                    done.Add(enabled ? "docker-housekeeping runs dockerweb-update again" : "dockerweb phase of docker-housekeeping switched off");
-                }
-            }
-            catch (IOException ex)
-            {
-                return (false, $"{options.HousekeepingConfig}: {ex.Message}");
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                return (false, $"{options.HousekeepingConfig}: {ex.Message}");
-            }
-        }
+        var (ok, changed, error) = await HousekeepingSwitch.SetAsync(options.HousekeepingConfig, Variable, Reason, enabled, ct);
+        if (!ok) return (false, error!);
+        if (changed) done.Add(enabled ? "docker-housekeeping runs dockerweb-update again" : "dockerweb phase of docker-housekeeping switched off");
 
         var timer = await runner.RunAsync("systemctl", ["is-enabled", ImageOptions.Timer], TimeSpan.FromSeconds(10), ct: ct);
         if (!enabled && timer.Output.Trim() == "enabled")

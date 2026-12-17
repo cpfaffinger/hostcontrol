@@ -138,8 +138,12 @@ ghcr.io repositories, anonymously, at most every 10 minutes per tag. Stage page 
   once on the server page: the server name) as confirmation.
 - **Automatically** (`HOSTCONTROL_IMAGE_AUTO_UPDATE`, default on) inside `HOSTCONTROL_IMAGE_UPDATE_WINDOW`
   (03:00-05:00, time zone `TZ`): other servers first, one stage after the other per server. Production units take
-  a new image only `HOSTCONTROL_IMAGE_PRODUCTION_DELAY_HOURS` (24) after it was built and not while its update has
-  failed on another unit. A stage's `.env` can say `DOCKERWEB_AUTOUPDATE=0` (never automatically) or
+  only an image that was applied successfully on a server not marked as production, and only once newer images
+  have run there for `HOSTCONTROL_IMAGE_PRODUCTION_DELAY_HOURS` (24): the delay counts from the first successful
+  update there, not from the build, so new builds every few hours do not keep production waiting. Then production
+  gets the newest image that has run there, even one applied there in the same night (dev servers go first). Not
+  while its update has failed on another unit. Without a stage of the same tag on other servers the delay counts
+  from the build. A stage's `.env` can say `DOCKERWEB_AUTOUPDATE=0` (never automatically) or
   `DOCKERWEB_UPDATE_MIN_AGE=48h` (its own waiting time), as for `dockerweb-update`. An image whose update failed on a
   stage is not tried there again automatically; a person can.
 - **History**: every update (who or `auto`, from/to version and digest, result, detail) is kept per server, stage
@@ -151,6 +155,32 @@ ghcr.io repositories, anonymously, at most every 10 minutes per tag. Stage page 
   `DOCKERWEB_ENABLED="false"  #hostcontrol#` is added; an enabled timer is disabled. The rest of docker-housekeeping
   (compose projects, cleanup, mail) keeps running. The server page can switch it back on (exactly what was changed);
   `HOSTCONTROL_IMAGE_TAKE_OVER_LEGACY=false` leaves the hosts alone.
+
+## Compose updates
+
+The compose projects in `/etc/docker/compose` are updated by the hub as well (before: the compose phase of
+`docker-housekeeping`, which restarted every project with a new image and never rolled back).
+
+- **Update** (*Aktualisieren* on the project page, *Alle aktualisieren* on the server, or
+  `POST /api/v1/servers/{server}/units/compose/{name}/compose-update`): the agent pulls the project's images
+  (`docker compose pull --ignore-buildable`), builds services with a `build:` section with fresh base images
+  (`docker compose build --pull`, without BuildKit attestations, so an unchanged build keeps its image), and compares
+  what each container runs with what its reference points at now. Only when something changed it runs
+  `docker compose up -d --remove-orphans` (what `docker-compose@<project>` does; only changed containers are
+  recreated) and waits up to 300 s until the containers run and are healthy (finished one-shot containers count as
+  fine). Otherwise it points the references back at the old images and brings the project up again (*zurückgerollt*).
+  A partly stopped project only gets its running services recreated; a stopped one is skipped. On a production
+  server the project name is the confirmation.
+- **Check only** (*Nur prüfen*, `?check=true`): pull and build, recreate nothing; result *neues Image bereit* (`pending`).
+- **Automatically** (`HOSTCONTROL_COMPOSE_AUTO_UPDATE`, default on) once a night in the image update window, on each
+  server after its stages, one project after the other, the hub's own project last. `HOSTCONTROL_AUTOUPDATE=0` in a
+  project's `.env` leaves it out. Images whose update was rolled back are not applied again automatically (*zurückgehalten*).
+- **History**: per run (result, services that changed with image ids or versions, pull and build errors) in the same
+  table as the image updates (`kind` compose), on the project and server pages and via `GET /api/v1/image-updates?kind=compose`.
+  The entry is written when the job starts, so the hub follows the job again after it restarted itself.
+- **Takeover**: the hub sets `COMPOSE_ENABLED="false"  #hostcontrol#` in `/etc/docker-housekeeping.conf` (the old line
+  stays, commented with `#hostcontrol-off#`); the server page can switch it back on.
+  `HOSTCONTROL_COMPOSE_TAKE_OVER_LEGACY=false` leaves the hosts alone.
 
 ## Monitoring
 

@@ -72,8 +72,9 @@ public sealed class HubOptions
 
     /// <summary>
     /// Production units (server marked as production, or stage profile prd) get a new image automatically only when it
-    /// is this many hours old and its update has not failed on another unit. DOCKERWEB_UPDATE_MIN_AGE in a stage's
-    /// .env overrides it for that stage.
+    /// was applied successfully on a server not marked as production, newer images have run there for this many hours
+    /// and its update has not failed on another unit (without such a stage: when the image is this many hours old).
+    /// DOCKERWEB_UPDATE_MIN_AGE in a stage's .env replaces this by a minimum age of the image for that stage.
     /// </summary>
     public int ImageProductionDelayHours { get; set; } = 24;
 
@@ -85,6 +86,16 @@ public sealed class HubOptions
     /// docker-housekeeping, dockerweb-update.timer), so a stage is not updated twice.
     /// </summary>
     public bool ImageTakeOverLegacy { get; set; } = true;
+
+    /// <summary>
+    /// The hub updates the compose projects itself: every night in <see cref="ImageUpdateWindow"/> the agent pulls and
+    /// builds each running project's images, recreates the containers whose image changed and rolls back when they
+    /// do not get healthy. HOSTCONTROL_AUTOUPDATE=0 in a project's .env leaves it out. Off: updates by hand only.
+    /// </summary>
+    public bool ComposeAutoUpdate { get; set; } = true;
+
+    /// <summary>With automatic compose updates on, the hub switches the compose phase of docker-housekeeping off.</summary>
+    public bool ComposeTakeOverLegacy { get; set; } = true;
 
     /// <summary>Directory for Data Protection keys (must survive container updates).</summary>
     public string DataPath { get; set; } = "/data";

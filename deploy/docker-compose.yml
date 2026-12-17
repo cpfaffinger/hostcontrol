@@ -41,6 +41,10 @@ services:
       Hub__ImageProductionDelayHours: ${HOSTCONTROL_IMAGE_PRODUCTION_DELAY_HOURS:-24}
       # Switch dockerweb-update on the hosts off (docker-housekeeping's dockerweb phase, dockerweb-update.timer).
       Hub__ImageTakeOverLegacy: ${HOSTCONTROL_IMAGE_TAKE_OVER_LEGACY:-true}
+      # Compose projects: each night (same window) pull and build their images, recreate changed containers, with rollback.
+      Hub__ComposeAutoUpdate: ${HOSTCONTROL_COMPOSE_AUTO_UPDATE:-true}
+      # Switch the compose phase of docker-housekeeping on the hosts off.
+      Hub__ComposeTakeOverLegacy: ${HOSTCONTROL_COMPOSE_TAKE_OVER_LEGACY:-true}
       # Optional: create agent DNS records automatically (Cloudflare API token with DNS edit on that zone).
       Hub__Dns__CloudflareApiToken: ${HOSTCONTROL_DNS_CLOUDFLARE_TOKEN:-}
       Hub__Dns__ZoneId: ${HOSTCONTROL_DNS_ZONE_ID:-}

@@ -521,3 +521,4 @@ details.monitor-settings[open] > summary { opacity: .8; }
 @media (max-width: 720px) {
     .server-summary { order: 5; width: 100%; }
 }
+.pre-line { white-space: pre-line; }

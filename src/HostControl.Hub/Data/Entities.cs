@@ -109,7 +109,9 @@ public sealed class ImageUpdate
     public long Id { get; set; }
     public Guid ServerId { get; set; }
     public string Server { get; set; } = "";
-    /// <summary>Stage name (unit dockerweb/&lt;Unit&gt;).</summary>
+    /// <summary>dockerweb (image update of a stage) or compose (update of a compose project).</summary>
+    public string Kind { get; set; } = "dockerweb";
+    /// <summary>Stage or project name (unit &lt;Kind&gt;/&lt;Unit&gt;).</summary>
     public string Unit { get; set; } = "";
     public string? Container { get; set; }
     public string? Reference { get; set; }
@@ -117,7 +119,10 @@ public sealed class ImageUpdate
     public string? FromDigest { get; set; }
     public string? ToVersion { get; set; }
     public string? ToDigest { get; set; }
-    /// <summary>updated, current, rolled-back, failed or skipped (see ImageUpdateOutcome).</summary>
+    /// <summary>
+    /// updated, current, rolled-back, failed or skipped (see ImageUpdateOutcome); compose also pending, held, partial
+    /// (see ComposeUpdateOutcome) and running while the hub follows the job.
+    /// </summary>
     public string Result { get; set; } = "";
     /// <summary>auto (nightly by the hub) or manual.</summary>
     public string Trigger { get; set; } = "";
@@ -127,7 +132,7 @@ public sealed class ImageUpdate
     public DateTimeOffset? FinishedAt { get; set; }
     public string? Detail { get; set; }
 
-    public bool Success => Result is "updated" or "current";
+    public bool Success => Result is "updated" or "current" or "pending" or "running";
 }
 
 /// <summary>The hub's signing key. The private key is encrypted with ASP.NET Core Data Protection.</summary>

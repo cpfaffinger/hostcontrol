@@ -108,6 +108,10 @@ public static class HubApi
         };
     }
 
+    private static ApiImageUpdate ToApi(ImageUpdate h) =>
+        new(h.Id, h.Server, h.Unit, h.Container, h.Reference, h.FromVersion, h.FromDigest, h.ToVersion, h.ToDigest,
+            h.Result, h.Trigger, h.User, h.JobId, h.StartedAt, h.FinishedAt, h.Detail, h.Kind);
+
     private static IResult ServerNotFound(string key) => Error(404, $"server '{key}' not found");
 
     private static IResult NotEnrolled(Server s) => Error(409, $"server {s.Name} is not enrolled yet (run its install command)");
@@ -696,7 +700,58 @@ public static class HubApi
             .Accepts<ActionRequest>(isOptional: true, "application/json")
             .Produces<JobInfo>(202).Errors(400, 403, 404, 409, 428, 503);
 
-        api.MapGet("/image-updates", async ([Description("Only this server (name).")] string? server, [Description("Only this stage (name).")] string? unit,
+        api.MapGet("/servers/{server}/compose", async ([Description("Server name or id.")] string server,
+                [Description("Seconds the hub may answer from its last look (0-3600, default 60; 0 asks the agent now)."), Range(0, 3600)] int? maxAge,
+                HttpContext ctx, HubDbContext db, AgentClient agents, ComposeService compose) =>
+            {
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var state = await compose.GetAsync(s, agents, TimeSpan.FromSeconds(Math.Clamp(maxAge ?? 60, 0, 3600)), ctx.RequestAborted);
+                if (state.Projects is null) return Error(AgentUnavailable, "agent: " + state.Error);
+                var recent = await db.ImageUpdates.AsNoTracking().Where(h => h.ServerId == s.Id && h.Kind == UnitKinds.Compose && h.Result != "running")
+                    .OrderByDescending(h => h.StartedAt).Take(500).ToListAsync(ctx.RequestAborted);
+                var last = new Dictionary<string, ImageUpdate>(StringComparer.Ordinal);
+                foreach (var h in recent) last.TryAdd(h.Unit, h);
+                return Results.Ok(new ApiServerCompose(s.Name, state.Projects.Select(p => new ApiComposeProject(p.Name, p.State, p.AutoUpdate,
+                    compose.IsRunning(s.Id, p.Name), p.Services, last.GetValueOrDefault(p.Name) is { } h ? ToApi(h) : null)).ToList(),
+                    state.Legacy, state.FetchedAt, state.Error));
+            })
+            .Scope(ApiScopes.UnitsRead)
+            .Doc("listCompose", TagImages, "Image state of the compose projects",
+                "For every compose project: what each container runs, whether its image reference points at a newer image on the host (outdated: pulled or built " +
+                "but not applied) and the last update or check. Whether the registry or a build has something new is only known after a check (updateCompose with check=true).")
+            .Produces<ApiServerCompose>().Errors(404, 409, 503);
+
+        api.MapPost("/servers/{server}/units/{kind}/{name}/compose-update", async ([Description("Server name or id.")] string server,
+                [Description("compose.")] string kind, [Description("Project name.")] string name,
+                [Description("true: only pull and build (result pending when something is new), recreate nothing.")] bool? check, [FromBody] ActionRequest? body,
+                HttpContext ctx, HubDbContext db, AgentClient agents, ComposeService compose) =>
+            {
+                if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
+                if (kind != UnitKinds.Compose) return Error(400, "compose updates are for compose projects; dockerweb stages use image-update");
+                if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (!s.IsEnrolled) return NotEnrolled(s);
+                var apply = check != true;
+                if (apply && await ProductionGuardAsync(ctx, agents, s, kind, name, "compose-update", body?.Confirm) is { } refused) return refused;
+                var (started, error, status) = await compose.StartAsync(s, name, apply, "manual", $"{ctx.User.Identity?.Name} [{Caller(ctx).TokenName}]",
+                    body?.Confirm, agents, ctx.RequestAborted);
+                if (started is null)
+                    return status is 400 or 403 or 404 or 409 or 428 ? Error(status, error ?? "refused") : Error(AgentUnavailable, "agent: " + error);
+                return Results.Json(started.Job, statusCode: 202);
+            })
+            .Scope(ApiScopes.UnitsControl, production: true)
+            .Doc("updateCompose", TagImages, "Update a compose project",
+                "Starts a compose-update job and answers 202 with it: the agent pulls the project's images, builds services with a build: section " +
+                "(with fresh base images), recreates only the containers whose image changed and waits until they are healthy; otherwise it puts the old " +
+                "images back (result rolled-back). With check=true it only pulls and builds. The last output line of the job is " +
+                "\"[hostcontrol-compose] {json}\" with the outcome; the hub also writes it to the history (listImageUpdates, kind compose). " +
+                "Production servers need {\"confirm\": \"<project name>\"} for an update, otherwise 428. 409: a job of the project is running.")
+            .Accepts<ActionRequest>(isOptional: true, "application/json")
+            .Produces<JobInfo>(202).Errors(400, 403, 404, 409, 428, 503);
+
+        api.MapGet("/image-updates", async ([Description("Only this server (name).")] string? server,
+                [Description("Only this unit: name, or kind/name.")] string? unit,
+                [Description("Only dockerweb or compose.")] string? kind,
                 [Description("Number of entries (1-500, default 50)."), Range(1, 500)] int? limit,
                 [Description("Only entries with a smaller id (paging).")] long? before, HttpContext ctx, HubDbContext db) =>
             {
@@ -708,21 +763,23 @@ public static class HubApi
                     q = q.Where(h => ids.Contains(h.ServerId));
                 }
                 if (!string.IsNullOrWhiteSpace(server)) q = q.Where(h => h.Server == server.Trim().ToLowerInvariant());
+                var k = kind?.Trim();
                 if (!string.IsNullOrWhiteSpace(unit))
                 {
                     var u = unit.Trim();
-                    if (u.StartsWith(UnitKinds.Dockerweb + "/", StringComparison.Ordinal)) u = u[(UnitKinds.Dockerweb.Length + 1)..];
+                    var slash = u.IndexOf('/');
+                    if (slash > 0 && UnitKinds.IsValid(u[..slash])) (k, u) = (u[..slash], u[(slash + 1)..]);
                     q = q.Where(h => h.Unit == u);
                 }
+                if (!string.IsNullOrEmpty(k)) q = q.Where(h => h.Kind == k);
                 if (before is { } b) q = q.Where(h => h.Id < b);
-                var list = await q.OrderByDescending(h => h.Id).Take(Math.Clamp(limit ?? 50, 1, 500))
-                    .Select(h => new ApiImageUpdate(h.Id, h.Server, h.Unit, h.Container, h.Reference, h.FromVersion, h.FromDigest, h.ToVersion, h.ToDigest,
-                        h.Result, h.Trigger, h.User, h.JobId, h.StartedAt, h.FinishedAt, h.Detail)).ToListAsync(ctx.RequestAborted);
-                return Results.Ok(list);
+                var list = await q.OrderByDescending(h => h.Id).Take(Math.Clamp(limit ?? 50, 1, 500)).ToListAsync(ctx.RequestAborted);
+                return Results.Ok(list.Select(ToApi).ToList());
             })
             .Scope(ApiScopes.UnitsRead)
-            .Doc("listImageUpdates", TagImages, "History of image updates",
-                "Newest first: every image update of a stage, by hand or automatic (trigger auto), with versions and digests before and after, result and detail.")
+            .Doc("listImageUpdates", TagImages, "History of image and compose updates",
+                "Newest first: every image update of a stage and every update or check of a compose project, by hand or automatic (trigger auto), " +
+                "with versions or image ids before and after, result and detail.")
             .Produces<List<ApiImageUpdate>>();
     }
 

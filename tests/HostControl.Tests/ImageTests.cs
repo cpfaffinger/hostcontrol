@@ -354,6 +354,37 @@ public sealed class ImageTests : IDisposable
     }
 
     [Fact]
+    public void Production_follows_what_ran_on_servers_without_production()
+    {
+        var images = new ImageService(null!, null!, null!, null!, Options.Create(new HubOptions { ImageProductionDelayHours = 24 }), NullLogger<ImageService>.Instance);
+        var web = new Server { Id = Guid.NewGuid(), Name = "web1", Production = true };
+        var now = new DateTimeOffset(2026, 12, 18, 3, 30, 0, TimeSpan.Zero);
+        const string Between = "sha256:5555555555555555555555555555555555555555555555555555555555555555";
+        // A build every few hours: the newest is only two hours old.
+        var latest = Latest(now.AddHours(-2));
+        string? Hold(params ImageProof[] proofs)
+        {
+            images.Proofs = proofs;
+            var stage = Stage(OldDigest) with { Created = now.AddDays(-14) };
+            var (state, text) = ImageService.Compare(stage, latest);
+            return images.AutoHold(web, new StageImageState(stage, latest, state, text), now);
+        }
+
+        // Newer images have run on dev for a day, the newest since tonight: production takes the newest.
+        Assert.Null(Hold(new ImageProof(Ref, Between, now.AddHours(-48)), new ImageProof(Ref, NewDigest, now.AddMinutes(-20))));
+        // The first newer image on dev is younger than the delay.
+        Assert.Contains("frühestens ab", Hold(new ImageProof(Ref, NewDigest, now.AddMinutes(-20))));
+        // The newest image has not run on dev (yet).
+        Assert.Contains("wartet", Hold(new ImageProof(Ref, Between, now.AddHours(-48))));
+        // Updates on dev to the image production runs, or before production's image was built, are not newer.
+        Assert.Contains("frühestens ab", Hold(new ImageProof(Ref, OldDigest, now.AddHours(-30)), new ImageProof(Ref, NewDigest, now.AddMinutes(-20))));
+        Assert.Contains("frühestens ab", Hold(new ImageProof(Ref, Between, now.AddDays(-20)), new ImageProof(Ref, NewDigest, now.AddMinutes(-20))));
+        // Another tag on dev says nothing about this one: the delay counts from the build.
+        Assert.Contains("frühestens ab", Hold(new ImageProof(Ref + "-other", NewDigest, now.AddHours(-48))));
+        Assert.Null(images.AutoHold(web, new StageImageState(Stage(OldDigest), Latest(now.AddHours(-25)), "update", ""), now));
+    }
+
+    [Fact]
     public void Update_window_may_span_midnight()
     {
         var utc = TimeZoneInfo.Utc;

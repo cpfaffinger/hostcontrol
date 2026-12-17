@@ -8,8 +8,23 @@ using Microsoft.EntityFrameworkCore;
 namespace HostControl.Hub.Pages.Servers;
 
 public sealed class DetailModel(HubDbContext db, ServerService servers, AgentClient agents, DnsService dns, AuditService audit,
-    AgentUpdater updater, UnitCache units, MonitorService monitors, ImageService images, Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
+    AgentUpdater updater, UnitCache units, MonitorService monitors, ImageService images, ComposeService compose,
+    Microsoft.Extensions.Options.IOptions<HubOptions> options) : PageModel
 {
+    /// <summary>Compose projects and their images (null for a server without agent answer yet).</summary>
+    public ServerCompose? Compose { get; private set; }
+    public List<ImageUpdate> ComposeHistory { get; private set; } = [];
+    public bool ComposeAutoUpdate => options.Value.ComposeAutoUpdate;
+    public bool ComposeTakeOverLegacy => options.Value.ComposeTakeOverLegacy;
+    public bool ComposeUpdating(string project) => Server is not null && compose.IsRunning(Server.Id, project);
+
+    /// <summary>Last finished run per project (for the list).</summary>
+    public Dictionary<string, ImageUpdate> ComposeLast { get; private set; } = new(StringComparer.Ordinal);
+
+    /// <summary>Projects "Alle aktualisieren" would update: running (or partly), no update running.</summary>
+    public List<ComposeProjectImages> ComposeCandidates =>
+        Compose?.Projects?.Where(p => p.State is "running" or "partial" && !ComposeUpdating(p.Name)).ToList() ?? [];
+
     /// <summary>Images of the dockerweb stages (null for a server without agent answer yet).</summary>
     public ServerImages? Images { get; private set; }
     public List<ImageUpdate> ImageHistory { get; private set; } = [];
@@ -51,8 +66,48 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
     private async Task LoadImagesAsync()
     {
         Images = await images.GetAsync(Server!, agents, TimeSpan.FromMinutes(2), HttpContext.RequestAborted);
-        ImageHistory = await db.ImageUpdates.AsNoTracking().Where(h => h.ServerId == Server!.Id)
+        ImageHistory = await db.ImageUpdates.AsNoTracking().Where(h => h.ServerId == Server!.Id && h.Kind == UnitKinds.Dockerweb)
             .OrderByDescending(h => h.StartedAt).Take(12).ToListAsync(HttpContext.RequestAborted);
+        Compose = await compose.GetAsync(Server!, agents, TimeSpan.FromMinutes(2), HttpContext.RequestAborted);
+        var recent = await db.ImageUpdates.AsNoTracking().Where(h => h.ServerId == Server!.Id && h.Kind == UnitKinds.Compose)
+            .OrderByDescending(h => h.StartedAt).Take(200).ToListAsync(HttpContext.RequestAborted);
+        foreach (var h in recent.Where(h => h.Result != "running")) ComposeLast.TryAdd(h.Unit, h);
+        // Nightly "nothing new" runs would push everything else out of the list.
+        ComposeHistory = recent.Where(h => h.Result != "current").Take(12).ToList();
+    }
+
+    /// <summary>Updates every running compose project, one after the other. Production server: the server name confirms them all.</summary>
+    public async Task<IActionResult> OnPostComposeUpdateAllAsync(Guid id, string? confirm)
+    {
+        if (!Roles.CanOperate(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        Compose = await compose.GetAsync(Server, agents, TimeSpan.FromMinutes(2), HttpContext.RequestAborted);
+        var todo = ComposeCandidates;
+        if (todo.Count == 0)
+        {
+            TempData["Flash"] = "Kein laufendes Compose-Projekt zum Aktualisieren.";
+            return Redirect($"/Servers/{id}#compose");
+        }
+        if (Server.Production && confirm?.Trim() != Server.Name)
+        {
+            TempData["FlashError"] = "Produktionsserver: zur Bestätigung den Servernamen eingeben.";
+            return Redirect($"/Servers/{id}#compose");
+        }
+        _ = compose.UpdateAllAsync(Server, todo.Select(p => p.Name).ToList(), "manual", User.Identity?.Name);
+        TempData["Flash"] = $"Update für {todo.Count} {(todo.Count == 1 ? "Projekt" : "Projekte")} gestartet, eines nach dem anderen. Ergebnis im Verlauf.";
+        return Redirect($"/Servers/{id}#compose");
+    }
+
+    /// <summary>Switches docker-housekeeping's compose phase off or on again.</summary>
+    public async Task<IActionResult> OnPostComposeLegacyAsync(Guid id, bool enable)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        var (ok, text) = await compose.SetLegacyAsync(Server, enable, agents, audit, User.Identity?.Name, HttpContext.RequestAborted);
+        TempData[ok ? "Flash" : "FlashError"] = ok ? $"docker-housekeeping: {text}." : $"docker-housekeeping nicht umgestellt: {text}";
+        return Redirect($"/Servers/{id}#compose");
     }
 
     /// <summary>Updates every stage with a newer image, one after the other. Production stages: the server name confirms them all.</summary>
@@ -273,6 +328,7 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         units.Forget(Server.Id);
         monitors.Forget(Server.Id);
         images.Forget(Server.Id);
+        compose.Forget(Server.Id);
         await audit.WriteAsync("server-delete", true, server: Server.Name);
         TempData["Flash"] = $"Server {Server.Name} entfernt.";
         return RedirectToPage("/Servers/Index");

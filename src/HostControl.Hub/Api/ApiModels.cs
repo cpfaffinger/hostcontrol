@@ -119,13 +119,31 @@ public sealed record ApiImageUpdate(
     string? FromDigest,
     string? ToVersion,
     string? ToDigest,
-    [property: Description("updated, current, rolled-back, failed or skipped; running while not finished.")] string Result,
+    [property: Description("updated, current, rolled-back, failed or skipped; compose also pending, held and partial; running while not finished.")] string Result,
     [property: Description("auto or manual.")] string Trigger,
     string? User,
     string? JobId,
     DateTimeOffset StartedAt,
     DateTimeOffset? FinishedAt,
-    string? Detail);
+    string? Detail,
+    [property: Description("dockerweb (image update of a stage) or compose (update of a compose project; container lists the services that changed).")] string Kind = "dockerweb");
+
+[Description("A compose project, the images of its containers and its last update.")]
+public sealed record ApiComposeProject(
+    [property: Description("Project name (unit compose/<name>).")] string Name,
+    [property: Description("running, partial, stopped or missing.")] string State,
+    [property: Description("False when the project's .env has HOSTCONTROL_AUTOUPDATE=0.")] bool AutoUpdate,
+    [property: Description("True while the hub runs an update of the project.")] bool Updating,
+    IReadOnlyList<ComposeServiceImage> Services,
+    [property: Description("The last finished update or check, if any.")] ApiImageUpdate? LastRun);
+
+[Description("Compose projects of one server.")]
+public sealed record ApiServerCompose(
+    string Server,
+    IReadOnlyList<ApiComposeProject> Projects,
+    [property: Description("docker-housekeeping's compose phase that the hub replaces; null when the host has no docker-housekeeping.")] LegacyComposeUpdaterInfo? Legacy,
+    DateTimeOffset FetchedAt,
+    [property: Description("Set when the agent did not answer this time (projects then show the last known state, if any).")] string? Error);
 
 [Description("How the agent watches one unit, and what it last found.")]
 public sealed record ApiUnitMonitor(

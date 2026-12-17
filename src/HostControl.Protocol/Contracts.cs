@@ -9,8 +9,12 @@ public static class ProtocolInfo
     /// <summary>
     /// API version spoken between hub and agent. 2: the agent can update itself (POST /v1/agent/update).
     /// 3: the agent watches its units itself (/v1/monitor). 4: image state and image updates of dockerweb stages (/v1/images).
+    /// 5: image state and updates of compose projects (/v1/compose, compose-update).
     /// </summary>
-    public const int ApiVersion = 4;
+    public const int ApiVersion = 5;
+
+    /// <summary>First API version with compose updates (/v1/compose, compose-update).</summary>
+    public const int ComposeApiVersion = 5;
 
     /// <summary>First API version with image state and image updates (/v1/images, image-update).</summary>
     public const int ImagesApiVersion = 4;
@@ -263,12 +267,65 @@ public sealed record ImageUpdateOutcome(
     public const string Marker = "[hostcontrol-result] ";
 }
 
+[Description("A container of a compose project and the image it runs.")]
+public sealed record ComposeServiceImage(
+    [property: Description("Service name in the compose file.")] string Service,
+    string Container,
+    [property: Description("running, exited, ... or completed (a one-shot container that finished fine).")] string State,
+    [property: Description("Image reference of the container, e.g. postgres:18-alpine or the name of a locally built image.")] string? Reference,
+    [property: Description("Id of the image the container runs.")] string? ImageId,
+    [property: Description("Id the reference points at on the host now. Differs from imageId when a newer image was pulled or built but the container was not recreated.")] string? TagImageId,
+    [property: Description("True when the container runs an older image than its reference points at.")] bool Outdated,
+    [property: Description("True for an image built on the host (it has no registry digest).")] bool Built,
+    [property: Description("Version label of the running image, if it has one.")] string? Version);
+
+[Description("A docker compose project and the images of its containers.")]
+public sealed record ComposeProjectImages(
+    string Name,
+    [property: Description("running, partial, stopped or missing, as for the unit.")] string State,
+    [property: Description("False when the project's .env says HOSTCONTROL_AUTOUPDATE=0: no automatic updates.")] bool AutoUpdate,
+    IReadOnlyList<ComposeServiceImage> Services);
+
+[Description("The compose phase of docker-housekeeping (nightly pull, build and restart of the compose projects) that HostControl replaces.")]
+public sealed record LegacyComposeUpdaterInfo(
+    [property: Description("True while docker-housekeeping updates the compose projects every night (COMPOSE_ENABLED).")] bool HousekeepingActive,
+    [property: Description("True when HostControl switched it off (and can switch it on again).")] bool SwitchedOffByHostControl);
+
+[Description("Images of the compose projects of one host.")]
+public sealed record ComposeStatus(
+    IReadOnlyList<ComposeProjectImages> Projects,
+    [property: Description("Null when the host has no docker-housekeeping.")] LegacyComposeUpdaterInfo? Legacy);
+
+[Description("Order for a compose update.")]
+public sealed record ComposeUpdateRequest(
+    [property: Description("The project name, for production units.")] string? Confirm = null,
+    [property: Description("False: only pull and build (result pending), do not recreate containers.")] bool Apply = true,
+    [property: Description("Image ids not to apply (their update failed before); the job then ends with result held.")] IReadOnlyList<string>? Hold = null);
+
+[Description("A service whose container got (or would get) a new image.")]
+public sealed record ComposeImageChange(string Service, string? Reference, string? FromImageId, string? ToImageId, string? FromVersion, string? ToVersion);
+
+[Description("Outcome of a compose update, the last line of a compose-update job.")]
+public sealed record ComposeUpdateOutcome(
+    [property: Description("updated, current (nothing new), pending (new images ready, not applied), held (not applied: failed before), partial (updated, but a pull or build failed), " +
+                           "rolled-back (did not get healthy, the old images run again), failed, skipped (project not running).")] string Result,
+    IReadOnlyList<ComposeImageChange> Changes,
+    [property: Description("Pull and build errors.")] IReadOnlyList<string> Errors,
+    [property: Description("What went wrong, or a short note.")] string? Detail)
+{
+    /// <summary>Prefix of the job output line that carries the outcome as JSON.</summary>
+    public const string Marker = "[hostcontrol-compose] ";
+}
+
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web, WriteIndented = false, DefaultIgnoreCondition = JsonIgnoreCondition.Never)]
 [JsonSerializable(typeof(MonitorSettings))]
 [JsonSerializable(typeof(MonitorStatus))]
 [JsonSerializable(typeof(MailTestRequest))]
 [JsonSerializable(typeof(ImagesStatus))]
 [JsonSerializable(typeof(ImageUpdateOutcome))]
+[JsonSerializable(typeof(ComposeStatus))]
+[JsonSerializable(typeof(ComposeUpdateRequest))]
+[JsonSerializable(typeof(ComposeUpdateOutcome))]
 [JsonSerializable(typeof(List<MonitorEvent>))]
 [JsonSerializable(typeof(AgentInfo))]
 [JsonSerializable(typeof(UnitSummary))]

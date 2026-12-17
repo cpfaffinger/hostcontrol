@@ -138,7 +138,21 @@ the old image. The job's last output line is `[hostcontrol-result] {"result": "u
 updates by itself at night (`autoHold` says why a stage waits: production delay, an earlier failure,
 `DOCKERWEB_AUTOUPDATE=0`). Every update is kept: `GET /image-updates?server=web1&unit=shop`.
 
-Do not update production stages on your own initiative; a newer image reaches them automatically after the delay.
+Do not update production stages on your own initiative; a newer image reaches them automatically once newer
+images have run on servers without production for the delay.
+
+## Updates of compose projects
+
+`GET /servers/{server}/compose` lists every compose project with its containers: the image each one runs and
+`outdated` when its reference already points at a newer image on the host (pulled or built, not applied yet), plus
+`lastRun`, the last update or check. Whether the registry or a build has something new is only known after a check:
+`POST /servers/{server}/units/compose/{name}/compose-update?check=true` pulls and builds and recreates nothing (result
+`pending` when something is new). Without `check` the job also recreates only the containers whose image changed,
+waits until the project is healthy and otherwise puts the old images back. The job's last output line is
+`[hostcontrol-compose] {"result": "updated" | "current" | "pending" | "held" | "partial" | "rolled-back" | "failed" |
+"skipped", "changes": [...], "errors": [...]}` (`partial`: applied, but a pull or build failed). On production servers
+an update needs `{"confirm": "<project name>"}`. The hub runs it for every running project each night
+(`HOSTCONTROL_AUTOUPDATE=0` in a project's `.env` leaves it out). History: `GET /image-updates?kind=compose&server=web1`.
 
 ## Typical workflows
 
@@ -196,6 +210,8 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | `backup-delete N` | a backup was deleted |
 | `image-update`, `image-update-done` | an image update was started / has finished; `detail` says `auto` or `manual`, the job and the outcome (user `auto` for the nightly run) |
 | `image-takeover`, `image-legacy-on` | the hub switched the host's own `dockerweb-update` off / on again |
+| `compose-update`, `compose-check`, `compose-update-done` | an update or check of a compose project was started / has finished (`detail`: trigger, job, result, changed services, errors) |
+| `compose-takeover`, `compose-legacy-on` | the hub switched the compose phase of `docker-housekeeping` off / on again |
 | `server-add`, `server-delete`, `server-token`, `server-check`, `server-production`, `server-url`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
 | `monitor-settings`, `monitor-test-mail`, `monitor-takeover`, `monitor-legacy-cron` | monitor administration (`monitor-takeover` by user `auto`: the hub took the checks of an older monitoring cron script over and switched it off) |
 | `monitor-down`, `monitor-restarted`, `monitor-restart-failed`, `monitor-suspended`, `monitor-recovered`, `monitor-mail-failed` | written by the agent's monitor (user `monitor`), with the time it happened |

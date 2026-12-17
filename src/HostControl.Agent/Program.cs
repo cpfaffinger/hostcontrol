@@ -100,6 +100,8 @@ namespace HostControl.Agent
             builder.Services.AddSingleton(images ?? TestImageOptions());
             builder.Services.AddSingleton<ImageOperations>();
             builder.Services.AddSingleton<LegacyImageUpdater>();
+            builder.Services.AddSingleton<ComposeOperations>();
+            builder.Services.AddSingleton<LegacyComposeUpdater>();
 
             var app = builder.Build();
             app.UseMiddleware<SignatureMiddleware>();
@@ -114,6 +116,7 @@ namespace HostControl.Agent
             {
                 HousekeepingConfig = Path.Combine(dir, "docker-housekeeping.conf"),
                 UpdaterScript = Path.Combine(dir, "dockerweb-update"),
+                HousekeepingScript = Path.Combine(dir, "docker-housekeeping"),
             };
         }
     }
@@ -178,6 +181,33 @@ namespace HostControl.Agent
                 if (action is not ("disable" or "enable")) return Error("unknown action", StatusCodes.Status404NotFound);
                 var (ok, text) = await legacy.SetAsync(action == "enable", ct);
                 return ok ? Results.Json(new ErrorResult(text), ProtocolJson.Default.ErrorResult) : Error(text, StatusCodes.Status500InternalServerError);
+            });
+
+            // Updates of the compose projects and docker-housekeeping's compose phase (see ComposeOperations, LegacyComposeUpdater).
+            v1.MapGet("/compose", async (ComposeOperations compose, LegacyComposeUpdater legacy, CancellationToken ct) =>
+                Results.Json(new ComposeStatus(await compose.ProjectsAsync(ct), await legacy.ReadAsync(ct)), ProtocolJson.Default.ComposeStatus));
+
+            v1.MapPost("/compose/legacy/{action}", async (string action, LegacyComposeUpdater legacy, CancellationToken ct) =>
+            {
+                if (action is not ("disable" or "enable")) return Error("unknown action", StatusCodes.Status404NotFound);
+                var (ok, text) = await legacy.SetAsync(action == "enable", ct);
+                return ok ? Results.Json(new ErrorResult(text), ProtocolJson.Default.ErrorResult) : Error(text, StatusCodes.Status500InternalServerError);
+            });
+
+            v1.MapPost("/units/{kind}/{name}/compose-update", async (string kind, string name, HttpRequest req, HostInventory inv, ComposeOperations compose) =>
+            {
+                if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
+                if (!Policy.AllowedActions(unit).Contains("compose-update")) return Error($"'compose-update' is not allowed for {unit.Key}", StatusCodes.Status403Forbidden);
+                ComposeUpdateRequest? body = null;
+                if (req.Body is MemoryStream { Length: > 0 } || req.ContentLength > 0)
+                {
+                    try { body = await req.ReadFromJsonAsync(ProtocolJson.Default.ComposeUpdateRequest); }
+                    catch (System.Text.Json.JsonException) { return Error("invalid request body", StatusCodes.Status400BadRequest); }
+                }
+                if (Policy.NeedsConfirmation(unit, "compose-update") && body?.Confirm != unit.Name)
+                    return Error($"'compose-update' on {unit.Key} needs the unit name as confirmation", StatusCodes.Status428PreconditionRequired);
+                var job = compose.Update(unit, body?.Apply ?? true, body?.Hold);
+                return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
             });
 
             v1.MapPost("/units/{kind}/{name}/backups/{slot:int}/{action}", async (string kind, string name, int slot, string action, HttpRequest req, HostInventory inv, UnitOperations ops) =>

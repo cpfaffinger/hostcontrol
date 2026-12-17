@@ -95,6 +95,7 @@ public sealed class HubApiTests : IAsyncLifetime
         s.AddScoped<MonitorService>();
         s.AddSingleton<RegistryClient>();
         s.AddSingleton<ImageService>();
+        s.AddSingleton<ComposeService>();
         s.AddHubApi(options);
         _hub = builder.Build();
         _hub.UseRouting();
@@ -601,7 +602,7 @@ public sealed class HubApiTests : IAsyncLifetime
             .SelectMany(p => p.Value.EnumerateObject().Select(o => o.Value)).ToList();
         var ids = operations.Select(o => o.GetProperty("operationId").GetString()).ToHashSet();
         foreach (var id in new[] { "getMe", "listServers", "addServer", "listAllUnits", "getUnit", "getUnitLogs", "restartUnit", "saveBackup",
-                     "restoreBackup", "deleteBackup", "getJob", "listAudit", "inviteUser", "updateAgent", "listImages", "updateImage", "listImageUpdates" })
+                     "restoreBackup", "deleteBackup", "getJob", "listAudit", "inviteUser", "updateAgent", "listImages", "updateImage", "listImageUpdates", "listCompose", "updateCompose" })
             Assert.Contains(id, ids);
         Assert.All(operations, o => Assert.True(o.TryGetProperty("security", out _)));
         var restart = operations.Single(o => o.GetProperty("operationId").GetString() == "restartUnit");

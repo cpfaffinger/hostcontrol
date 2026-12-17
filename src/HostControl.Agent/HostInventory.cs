@@ -299,10 +299,14 @@ public static class Policy
             list.Add("image-update");
             if (!def.IsProduction) list.Add("backup-delete");
         }
+        else
+        {
+            list.Add("compose-update");
+        }
         return list;
     }
 
     /// <summary>Actions that need the unit name typed as confirmation.</summary>
     public static bool NeedsConfirmation(UnitDef def, string action) =>
-        action == "backup-restore" || def.IsProduction && action is "stop" or "restart" or "image-update";
+        action == "backup-restore" || def.IsProduction && action is "stop" or "restart" or "image-update" or "compose-update";
 }

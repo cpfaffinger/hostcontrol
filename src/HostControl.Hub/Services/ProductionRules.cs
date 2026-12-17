@@ -13,7 +13,7 @@ public static class ProductionRules
     public static bool IsProduction(Server server, string? profile) => server.Production || profile == "prd";
 
     /// <summary>Actions that need the unit name as confirmation on a production unit.</summary>
-    public static bool NeedsConfirmation(string action) => action is "stop" or "restart" or "backup-restore" or "image-update";
+    public static bool NeedsConfirmation(string action) => action is "stop" or "restart" or "backup-restore" or "image-update" or "compose-update";
 
     /// <summary>The hub's own check for units on a production server; <paramref name="action"/> as the agent names it (backup-save, ...).</summary>
     public static Refusal Check(Server server, string unitName, string action, string? confirm)

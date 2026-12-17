@@ -9,7 +9,7 @@ using Microsoft.Extensions.Options;
 namespace HostControl.Hub.Pages.Units;
 
 public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited, UnitCache units, MonitorService monitors,
-    ImageService images, IOptions<HubOptions> options) : PageModel
+    ImageService images, ComposeService compose, IOptions<HubOptions> options) : PageModel
 {
     [BindProperty(SupportsGet = true)] public Guid ServerId { get; set; }
     [BindProperty(SupportsGet = true)] public string Kind { get; set; } = "";
@@ -43,6 +43,24 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         }
     }
 
+    /// <summary>The images of the compose project's containers (compose only); null while unknown.</summary>
+    public ComposeProjectImages? Compose { get; private set; }
+    public string? ComposeError { get; private set; }
+    public bool ComposeUpdating => Server is not null && compose.IsRunning(Server.Id, Name);
+
+    /// <summary>When the hub updates this project on its own, or why not.</summary>
+    public string ComposeAutoText
+    {
+        get
+        {
+            var o = options.Value;
+            if (!o.ComposeAutoUpdate) return "Automatische Updates sind im Hub aus; aktualisiert wird nur von Hand.";
+            if (Compose is { AutoUpdate: false }) return "Dieses Projekt wird nicht automatisch aktualisiert (HOSTCONTROL_AUTOUPDATE=0 in der .env).";
+            var window = UpdateWindow.Parse(o.ImageUpdateWindow, o.ImageUpdateTimeZone);
+            return $"Nachts ({window}) werden die Images gezogen und gebaut; nur Container mit neuem Image werden neu erstellt.";
+        }
+    }
+
     private string UnitPath => $"v1/units/{Uri.EscapeDataString(Kind)}/{Uri.EscapeDataString(Name)}";
     private string UnitLabel => $"{Kind}/{Name}";
 
@@ -73,6 +91,7 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         if (r.Ok) Detail = r.Value;
         else Error = r.Status == 404 ? "Unit gibt es auf diesem Server nicht." : $"Agent: {r.Error}";
         if (Detail is not null && Kind == UnitKinds.Dockerweb) await LoadImageAsync();
+        if (Detail is not null && Kind == UnitKinds.Compose) await LoadComposeAsync();
         return Page();
     }
 
@@ -81,8 +100,40 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
         var state = await images.GetAsync(Server!, agents, TimeSpan.FromMinutes(1), HttpContext.RequestAborted);
         Image = state.Stage(Name);
         ImageError = state.Error;
-        ImageHistory = await db.ImageUpdates.AsNoTracking().Where(h => h.ServerId == ServerId && h.Unit == Name)
-            .OrderByDescending(h => h.StartedAt).Take(10).ToListAsync(HttpContext.RequestAborted);
+        ImageHistory = await History(10);
+    }
+
+    private Task<List<ImageUpdate>> History(int count) =>
+        db.ImageUpdates.AsNoTracking().Where(h => h.ServerId == ServerId && h.Kind == Kind && h.Unit == Name)
+            .OrderByDescending(h => h.StartedAt).Take(count).ToListAsync(HttpContext.RequestAborted);
+
+    private async Task LoadComposeAsync()
+    {
+        var state = await compose.GetAsync(Server!, agents, TimeSpan.FromMinutes(1), HttpContext.RequestAborted);
+        Compose = state.Project(Name);
+        ComposeError = state.Error;
+        ImageHistory = await History(10);
+    }
+
+    /// <summary>Pulls and builds the project's images; with <paramref name="check"/> false also recreates the changed containers (with rollback).</summary>
+    public async Task<IActionResult> OnPostComposeUpdateAsync(string? confirm, bool check)
+    {
+        if (!await LoadServerAsync()) return NotFound();
+        if (!Roles.CanOperate(User)) return Forbid();
+        if (Kind != UnitKinds.Compose) return BadRequest();
+        var back = $"/Units/{ServerId}/{Uri.EscapeDataString(Kind)}/{Uri.EscapeDataString(Name)}#image";
+        if (!check && Server!.Production && confirm?.Trim() != Name)
+        {
+            TempData["FlashError"] = "Produktionsserver: zur Bestätigung den Unit-Namen eingeben.";
+            return Redirect(back);
+        }
+        var (started, error, _) = await compose.StartAsync(Server!, Name, !check, "manual", User.Identity?.Name, confirm, agents, HttpContext.RequestAborted);
+        if (started is null)
+        {
+            TempData["FlashError"] = $"Update nicht gestartet: {error}";
+            return Redirect(back);
+        }
+        return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name, job = started.Job.Id });
     }
 
     /// <summary>Pulls the stage's tag and recreates the container when the image changed (with rollback); the hub writes the history.</summary>

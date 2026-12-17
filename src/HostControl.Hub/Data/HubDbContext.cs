@@ -70,7 +70,9 @@ public sealed class HubDbContext(DbContextOptions<HubDbContext> options) : Ident
             e.ToTable("image_updates");
             e.HasIndex(x => new { x.ServerId, x.Unit, x.StartedAt });
             e.HasIndex(x => x.StartedAt);
+            e.HasIndex(x => x.Result);
             e.Property(x => x.Server).HasMaxLength(63);
+            e.Property(x => x.Kind).HasMaxLength(16).HasDefaultValue("dockerweb");
             e.Property(x => x.Unit).HasMaxLength(128);
             e.Property(x => x.Container).HasMaxLength(160);
             e.Property(x => x.Reference).HasMaxLength(255);

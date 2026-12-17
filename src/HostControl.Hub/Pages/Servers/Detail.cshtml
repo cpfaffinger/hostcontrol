@@ -364,7 +364,7 @@ else
                 <p class="muted xs mt-s m0">
                     @if (Model.ImageAutoUpdate)
                     {
-                        <text>Neue Images kommen automatisch nachts (@Model.ImageWindow), Produktion erst @Model.ImageProductionDelayHours h nach dem Build und nur, wenn das Update nirgends fehlgeschlagen ist. Wird ein Container nicht gesund, läuft wieder das alte Image.</text>
+                        <text>Neue Images kommen automatisch nachts (@Model.ImageWindow), Produktion nur Images, die auf einem Server ohne Produktion erfolgreich laufen, und erst @Model.ImageProductionDelayHours h nach dem ersten neueren Image dort; nie eines, dessen Update irgendwo fehlgeschlagen ist. Wird ein Container nicht gesund, läuft wieder das alte Image.</text>
                     }
                     else
                     {
@@ -417,6 +417,115 @@ else
                             <span class="mono xs muted">@(h.FromVersion ?? Display.ShortDigest(h.FromDigest))@if (h.Result == "updated") { <text> → @(h.ToVersion ?? Display.ShortDigest(h.ToDigest))</text> }</span>
                             <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span>
                             @if (h.Detail is not null && !h.Success) { <br /><span class="muted xs wrap-any">@h.Detail</span> }
+                        </li>
+                    }
+                </ul>
+            }
+        </section>
+
+        <section class="card pad" id="compose">
+            <div class="card-title-row">
+                <h2 class="m0">@Icon.Svg("download", 18) Compose-Updates</h2>
+                @if (Model.Compose?.Projects is { } cps && cps.Count > 0)
+                {
+                    var bad = cps.Count(p => Model.ComposeLast.GetValueOrDefault(p.Name) is { Success: false });
+                    var ready = cps.Count(p => p.Services.Any(x => x.Outdated));
+                    <span class="badge @(bad > 0 ? "bad" : ready > 0 ? "warn" : "ok")"><span class="dot"></span>@(bad > 0 ? $"{bad} mit Fehler" : ready > 0 ? $"{ready} bereit" : "aktuell")</span>
+                }
+            </div>
+            @if (Model.Compose?.Error is { } cError)
+            {
+                <p class="small warn-text mt-s m0">@cError</p>
+            }
+            @if (Model.Compose?.Projects is { } projects)
+            {
+                @if (projects.Count == 0)
+                {
+                    <p class="muted small mt-s m0">Keine Compose-Projekte auf diesem Server.</p>
+                }
+                else
+                {
+                    <ul class="plain-list small mt-s">
+                        @foreach (var p in projects.OrderBy(p => p.Name))
+                        {
+                            var last = Model.ComposeLast.GetValueOrDefault(p.Name);
+                            var outdated = p.Services.Count(x => x.Outdated);
+                            var (tone, text) = Model.ComposeUpdating(p.Name) ? ("neutral", "läuft")
+                                : p.State is not ("running" or "partial") ? ("neutral", "gestoppt")
+                                : outdated > 0 ? ("warn", "neues Image bereit")
+                                : last is not null ? Display.ImageResult(last.Result) : ("neutral", "noch nicht geprüft");
+                            <li>
+                                <span class="badge @tone">@text</span> <a href="/Units/@s.Id/compose/@Uri.EscapeDataString(p.Name)#image">@p.Name</a>
+                                @if (!p.AutoUpdate) { <span class="badge neutral" title="HOSTCONTROL_AUTOUPDATE=0">nur von Hand</span> }
+                                @if (last is not null) { <span class="faint xs">@Display.Time(last.FinishedAt ?? last.StartedAt)</span> }
+                                @if (last is { Success: false } && last.Detail is not null) { <br /><span class="muted xs wrap-any">@last.Detail.Split('\n')[0]</span> }
+                            </li>
+                        }
+                    </ul>
+                    var todo = Model.ComposeCandidates;
+                    @if (Roles.CanOperate(User) && todo.Count > 0)
+                    {
+                        <form method="post" asp-page-handler="ComposeUpdateAll" asp-route-id="@s.Id" class="inline mt-s @(s.Production ? "" : "confirm-form")"
+                              data-confirm="@todo.Count @(todo.Count == 1 ? "Projekt" : "Projekte") aktualisieren? Images werden gezogen und gebaut, Container mit neuem Image nacheinander neu erstellt.">
+                            @if (s.Production)
+                            {
+                                <input name="confirm" class="confirm-input" placeholder="@s.Name" required aria-label="Servername zur Bestätigung" autocomplete="off" />
+                            }
+                            <button type="submit" class="btn sm">@Icon.Svg("download")Alle aktualisieren (@todo.Count)</button>
+                        </form>
+                    }
+                }
+                <p class="muted xs mt-s m0">
+                    @if (Model.ComposeAutoUpdate)
+                    {
+                        <text>Jede Nacht (@Model.ImageWindow) werden die Images aller laufenden Projekte gezogen und gebaut; nur Container mit neuem Image werden neu erstellt. Wird einer nicht gesund, laufen wieder die alten Images.</text>
+                    }
+                    else
+                    {
+                        <text>Automatische Compose-Updates sind aus (<code>HOSTCONTROL_COMPOSE_AUTO_UPDATE</code>); aktualisiert wird nur von Hand.</text>
+                    }
+                </p>
+            }
+            else if (Model.Compose?.Error is null)
+            {
+                <p class="muted small mt-s m0">Noch kein Stand.</p>
+            }
+            @if (Model.Compose?.Legacy is { } hk && (hk.HousekeepingActive || hk.SwitchedOffByHostControl))
+            {
+                <div class="note @(hk.HousekeepingActive && Model.ComposeAutoUpdate ? "warn" : "") mt-s">
+                    <p class="small m0">
+                        @if (hk.HousekeepingActive)
+                        {
+                            <text>Auf dem Server aktualisiert noch <code>docker-housekeeping</code> die Compose-Projekte (nächtlich, mit Neustart des ganzen Projekts).</text>
+                            @if (Model.ComposeAutoUpdate && Model.ComposeTakeOverLegacy) { <text> Der Hub schaltet das in den nächsten Minuten ab und übernimmt.</text> }
+                        }
+                        else
+                        {
+                            <text>Die Compose-Phase von <code>docker-housekeeping</code> ist abgeschaltet; die Projekte aktualisiert der Hub.</text>
+                        }
+                    </p>
+                    @if (isAdmin)
+                    {
+                        <form method="post" asp-page-handler="ComposeLegacy" asp-route-id="@s.Id" class="inline mt-s confirm-form"
+                              data-confirm="@(hk.HousekeepingActive ? "Compose-Phase von docker-housekeeping abschalten? Danach aktualisiert nur noch der Hub." : "Compose-Phase von docker-housekeeping wieder einschalten? Dann aktualisieren Hub und Skript.")">
+                            <input type="hidden" name="enable" value="@(hk.HousekeepingActive ? "false" : "true")" />
+                            <button type="submit" class="btn sm">@Icon.Svg(hk.HousekeepingActive ? "import" : "refresh")@(hk.HousekeepingActive ? "Jetzt übernehmen" : "Skript wieder einschalten")</button>
+                        </form>
+                    }
+                </div>
+            }
+            @if (Model.ComposeHistory.Count > 0)
+            {
+                <h3 class="small mt mb-4">Verlauf</h3>
+                <ul class="plain-list small">
+                    @foreach (var h in Model.ComposeHistory)
+                    {
+                        var (hTone, hText) = Display.ImageResult(h.Result);
+                        <li>
+                            <span class="badge @hTone">@hText</span> <a href="/Units/@s.Id/compose/@Uri.EscapeDataString(h.Unit)#image">@h.Unit</a>
+                            @if (h.Container is not null) { <span class="mono xs muted">@h.Container</span> }
+                            <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span>
+                            @if (h.Detail is not null && !h.Success) { <br /><span class="muted xs wrap-any">@h.Detail.Split('\n')[0]</span> }
                         </li>
                     }
                 </ul>
