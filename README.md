@@ -154,9 +154,10 @@ ghcr.io repositories, anonymously, at most every 10 minutes per tag. Stage page 
   update there, not from the build, so new builds every few hours do not keep production waiting. Then production
   gets the newest image that has run there, even one applied there in the same night (dev servers go first). Not
   while its update has failed on another unit. Without a stage of the same tag on other servers the delay counts
-  from the build. A stage's `.env` can say `DOCKERWEB_AUTOUPDATE=0` (never automatically) or
+  from the build. No update starts once the window has closed; the rest follows the next night. A stage's `.env` can say `DOCKERWEB_AUTOUPDATE=0` (never automatically) or
   `DOCKERWEB_UPDATE_MIN_AGE=48h` (its own waiting time), as for `dockerweb-update`. An image whose update failed on a
-  stage is not tried there again automatically; a person can.
+  stage is not tried there again automatically, also not after a restart of the hub (it reads the last failures from
+  the history); a person can.
 - **History**: every update (who or `auto`, from/to version and digest, result, detail) is kept per server, stage
   and container (table `image_updates`), shown on the stage and server pages and readable with
   `GET /api/v1/image-updates`; start and result are also in the audit log.
@@ -166,7 +167,8 @@ ghcr.io repositories, anonymously, at most every 10 minutes per tag. Stage page 
   the recipients of the mail settings (else the monitor's default recipients) an HTML overview: server and stage,
   running and newest image with build times, due since, the reason the hub knows (its hold text, a failed update, the last history entry)
   and a link to the stage. Again after 24 hours while stages still lag, at once when
-  another one starts lagging, and once when they are current again. Not checked inside the update window. What was
+  another one starts lagging, and once when they are current again. A stage whose state is unknown for now (agent or
+  registry does not answer) counts as neither. Not checked inside the update window. What was
   mailed is kept in `/data/image-lag-alerts.json`, so a restart does not mail again; each mail is in the audit log
   (`image-lag-mail`). The mail goes through the hub's own relay (*Einstellungen → E-Mail-Versand*, not the hosts'
   sendmail); *Testmail senden* there, or `docker compose exec hub hostcontrol admin mail-test [address]`, sends an
@@ -196,7 +198,8 @@ The compose projects in `/etc/docker/compose` are updated by the hub as well (be
 - **Check only** (*Nur prüfen*, `?check=true`): pull and build, recreate nothing; result *neues Image bereit* (`pending`).
 - **Automatically** (default on) once a night in the image update window, on each
   server after its stages, one project after the other, the hub's own project last. `HOSTCONTROL_AUTOUPDATE=0` in a
-  project's `.env` leaves it out. Images whose update was rolled back are not applied again automatically (*zurückgehalten*).
+  project's `.env` leaves it out. Images whose update was rolled back are not applied again automatically
+  (*zurückgehalten*; kept in `/data/compose-failed-images.json`).
 - **History**: per run (result, services that changed with image ids or versions, pull and build errors) in the same
   table as the image updates (`kind` compose), on the project and server pages and via `GET /api/v1/image-updates?kind=compose`.
   The entry is written when the job starts, so the hub follows the job again after it restarted itself.
@@ -215,7 +218,8 @@ interval, restart limit, mail) is on the server's page or `GET/PUT /api/v1/serve
   2xx, redirects followed, certificate not checked; e.g. web and ingest of one compose project) or, without any, by its containers (all running, none `unhealthy`; `starting`
   counts as fine). A unit is down after 3 failed attempts 15 s apart.
 - A down unit is restarted through its systemd service (`dockerweb@…` / `docker-compose@…`), at most 3 times in
-  6 hours; then restarts are suspended until it is healthy again. Units whose systemd service is not active were
+  6 hours; then restarts are suspended until it is healthy again, however long that takes. When docker itself does not
+  answer, the units watched by their containers are reported but not restarted. Units whose systemd service is not active were
   stopped on purpose and are left alone; nothing is restarted while a job of the unit or an agent update runs, and
   the first round starts 2 minutes after the agent (containers come up after a reboot).
 - Mails go out only on changes (down, restarted – healthy again or not –, restart failed, suspended, recovered),

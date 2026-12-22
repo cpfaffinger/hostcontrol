@@ -170,10 +170,9 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
         if (state != "running") return Skipped(created, $"container {container} is {state} - start the stage first");
 
         // The tag the stage asks for now (DOCKERWEB_TAG in its .env may have changed since the container was created).
-        var config = await runner.RunAsync("docker", ["compose", "config", "--images", service], QueryTimeout, workDir: stage.Path, ct: ct);
-        var reference = config.Ok
-            ? config.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault(l => !l.Contains(' ')) ?? created
-            : created;
+        // Not "config --images <service>": that also lists the images of the services it depends on, in random order.
+        var config = await runner.RunAsync("docker", ["compose", "config", "--format", "json"], QueryTimeout, workDir: stage.Path, ct: ct);
+        var reference = (config.Ok ? ComposeOperations.ServiceImage(config.Output, service) : null) ?? created;
 
         var old = (await InspectImagesAsync([oldId], ct)).GetValueOrDefault(oldId);
         var (fromVersion, fromDigest) = (old?.Version, ImageRef.DigestFor(reference, old?.RepoDigests));

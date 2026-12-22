@@ -282,6 +282,8 @@ public static class HubApi
                 await db.SaveChangesAsync();
                 cache.Forget(s.Id);
                 ctx.RequestServices.GetRequiredService<MonitorService>().Forget(s.Id);
+                ctx.RequestServices.GetRequiredService<ImageService>().Forget(s.Id);
+                ctx.RequestServices.GetRequiredService<ComposeService>().Forget(s.Id);
                 await audit.WriteAsync("server-delete", true, server: s.Name);
                 return Results.Ok(new ApiMessage($"server {s.Name} removed from the hub (the agent on the host keeps running until uninstalled)"));
             })

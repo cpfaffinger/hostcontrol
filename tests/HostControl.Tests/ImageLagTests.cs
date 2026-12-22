@@ -131,6 +131,42 @@ public sealed class ImageLagTests : IDisposable
     }
 
     [Fact]
+    public async Task Unknown_state_neither_resolves_a_lag_nor_forgets_it()
+    {
+        using var smtp = new FakeSmtp("hub", "secret");
+        var o = new HubOptions
+        {
+            DataPath = _root,
+            ImageLagWarnHours = 30,
+            Mail = new MailOptions { Host = "127.0.0.1", Port = smtp.Port, Security = "none", Auth = "login", User = "hub", Password = "secret", To = "ops@example.com" },
+        };
+        await using var services = Services(o);
+        var alerts = services.GetRequiredService<ImageLagAlerts>();
+        var lagging = State("stale", profile: "dev");
+        await alerts.CheckAsync([(Dev, [lagging])], Now, default);
+        Assert.Single(smtp.Messages);
+
+        // The agent did not answer since the hub started, then the registry could not be asked: nobody knows.
+        await alerts.CheckAsync([(Dev, null)], Now.AddHours(1), default);
+        var error = lagging.Latest! with { Digest = null, Error = "Registry nicht erreichbar" };
+        await alerts.CheckAsync([(Dev, [lagging with { Latest = error, State = "unknown" }])], Now.AddHours(2), default);
+        // Known again and still lagging: neither "current again" nor a new warning was mailed.
+        await alerts.CheckAsync([(Dev, [lagging])], Now.AddHours(3), default);
+        Assert.Single(smtp.Messages);
+
+        // A warning about another stage keeps the notice of the unknown one.
+        await alerts.CheckAsync([(Dev, null), (Prd, [State("shop")])], Now.AddHours(4), default);
+        Assert.Equal(2, smtp.Messages.Count);
+        Assert.DoesNotContain("Nicht mehr im", smtp.Messages[1].Data);
+        await alerts.CheckAsync([(Dev, [lagging]), (Prd, [State("shop")])], Now.AddHours(5), default);
+        Assert.Equal(2, smtp.Messages.Count);
+
+        // A removed server is settled.
+        await alerts.CheckAsync([(Prd, [State("shop")])], Now.AddHours(6), default);
+        Assert.Equal(3, smtp.Messages.Count);
+    }
+
+    [Fact]
     public void Mail_names_stages_reasons_and_links()
     {
         var o = new HubOptions { PublicUrl = "https://hc.example.com", ImageLagWarnHours = 30 };
@@ -168,7 +204,7 @@ public sealed class ImageLagTests : IDisposable
             Mail = new MailOptions { Host = "127.0.0.1", Port = smtp.Port, Security = "none", Auth = "login", User = "hub", Password = "secret", To = "ops@example.com" },
         };
         await using var services = Services(o);
-        var states = new List<(Server, IReadOnlyList<StageImageState>)> { (Dev, [State("stale", profile: "dev")]) };
+        var states = new List<(Server, IReadOnlyList<StageImageState>?)> { (Dev, [State("stale", profile: "dev")]) };
 
         await services.GetRequiredService<ImageLagAlerts>().CheckAsync(states, Now, default);
         var mail = Assert.Single(smtp.Messages);

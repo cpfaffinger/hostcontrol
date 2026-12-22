@@ -169,6 +169,7 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
     private readonly ConcurrentDictionary<Guid, ServerImages> _cache = new();
     // Stage → digest whose update failed there: the automatic run does not try that image again (a person can).
     private readonly ConcurrentDictionary<(Guid Server, string Stage), string> _failed = new();
+    private volatile bool _failedRestored;
     private readonly ConcurrentDictionary<(Guid Server, string Stage), byte> _running = new();
     // When the hub first saw a digest in the registry (for images without a build time label).
     private readonly ConcurrentDictionary<string, DateTimeOffset> _firstSeen = new(StringComparer.Ordinal);
@@ -186,7 +187,12 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
 
     public ServerImages? Cached(Guid server) => _cache.GetValueOrDefault(server);
 
-    public void Forget(Guid server) => _cache.TryRemove(server, out _);
+    /// <summary>The server was removed: nothing that failed there holds production back any more.</summary>
+    public void Forget(Guid server)
+    {
+        _cache.TryRemove(server, out _);
+        foreach (var key in _failed.Keys.Where(k => k.Server == server)) _failed.TryRemove(key, out _);
+    }
 
     public bool IsRunning(Guid server, string stage) => _running.ContainsKey((server, stage));
 
@@ -212,6 +218,28 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
                         && h.Reference != null && h.ToDigest != null && !production.Contains(h.ServerId))
             .Select(h => new { h.Reference, h.ToDigest, h.FinishedAt }).ToListAsync(ct);
         _proofs = rows.Select(r => new ImageProof(r.Reference!, r.ToDigest!, r.FinishedAt!.Value)).ToList();
+    }
+
+    /// <summary>
+    /// Reads once after the hub's start which images failed on which stage: those whose last update that tried an
+    /// image failed. Otherwise a restart of the hub would try them again and let production have them.
+    /// </summary>
+    public async Task RestoreFailedAsync(CancellationToken ct)
+    {
+        if (_failedRestored) return;
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+        var servers = db.Servers.Select(s => s.Id);
+        var last = db.ImageUpdates
+            .Where(h => h.Kind == UnitKinds.Dockerweb && servers.Contains(h.ServerId)
+                        && (h.Result == "rolled-back" || h.Result == "failed" || h.Result == "updated" || h.Result == "current"))
+            .GroupBy(h => new { h.ServerId, h.Unit }).Select(g => g.Max(h => h.Id));
+        var rows = await db.ImageUpdates.AsNoTracking()
+            .Where(h => last.Contains(h.Id) && (h.Result == "rolled-back" || h.Result == "failed") && h.ToDigest != null)
+            .Select(h => new { h.ServerId, h.Unit, h.ToDigest }).ToListAsync(ct);
+        // An update that finished meanwhile knows better.
+        foreach (var r in rows) _failed.TryAdd((r.ServerId, r.Unit), r.ToDigest!);
+        _failedRestored = true;
     }
 
     /// <summary>The cached state when it is at most <paramref name="maxAge"/> old, else asks the agent and the registry.</summary>
@@ -400,7 +428,8 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
         DateTimeOffset started, ImageUpdateOutcome o)
     {
         var target = o.ToDigest ?? known?.Latest?.Digest;
-        if (o.Result is "rolled-back" or "failed" && target is not null) _failed[(serverId, stage)] = target;
+        var failed = o.Result is "rolled-back" or "failed";
+        if (failed && target is not null) _failed[(serverId, stage)] = target;
         else if (o.Result is "updated" or "current") _failed.TryRemove((serverId, stage), out _);
 
         await using var scope = scopes.CreateAsyncScope();
@@ -415,7 +444,8 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
             FromVersion = Cut(o.FromVersion ?? known?.Stage.Version, 128),
             FromDigest = Cut(o.FromDigest ?? known?.Stage.Digest, 80),
             ToVersion = Cut(o.ToVersion, 128),
-            ToDigest = Cut(o.ToDigest, 80),
+            // Also when the agent did not get as far as naming it: RestoreFailedAsync needs the image that failed.
+            ToDigest = Cut(failed ? target : o.ToDigest, 80),
             Result = o.Result,
             Trigger = trigger,
             User = Cut(user, 128),
@@ -608,7 +638,7 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
             {
                 try
                 {
-                    await RunOnceAsync(DateTimeOffset.UtcNow, stoppingToken);
+                    await RunOnceAsync(() => DateTimeOffset.UtcNow, stoppingToken);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -623,14 +653,16 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
         }
     }
 
-    internal async Task RunOnceAsync(DateTimeOffset now, CancellationToken ct)
+    internal async Task RunOnceAsync(Func<DateTimeOffset> clock, CancellationToken ct)
     {
+        var now = clock();
         var o = options.Value;
         List<Server> servers;
         await using (var scope = scopes.CreateAsyncScope())
             servers = await scope.ServiceProvider.GetRequiredService<HubDbContext>().Servers.AsNoTracking()
                 .Where(s => s.AgentPublicKeyPem != null).OrderBy(s => s.Name).ToListAsync(ct);
         await images.LoadProofsAsync(ct);
+        await images.RestoreFailedAsync(ct);
 
         await Parallel.ForEachAsync(servers, new ParallelOptions { MaxDegreeOfParallelism = 6, CancellationToken = ct }, async (server, token) =>
         {
@@ -658,7 +690,7 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
             }
         });
 
-        var inWindow = UpdateWindow.Parse(o.ImageUpdateWindow, o.ImageUpdateTimeZone).Contains(now);
+        var inWindow = InWindow(clock());
         // Stages whose update is overdue: a warning mail (not while the window may still update them).
         if (o.ImageAutoUpdate && !inWindow)
         {
@@ -675,29 +707,33 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
         // Other servers first: a production unit holds back an image whose update failed there.
         foreach (var round in new[] { servers.Where(s => !s.Production), servers.Where(s => s.Production) })
             await Parallel.ForEachAsync(round, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
-                async (server, token) => await UpdateServerAsync(server, now, token));
+                async (server, token) => await UpdateServerAsync(server, clock, token));
     }
 
-    private async Task UpdateServerAsync(Server server, DateTimeOffset now, CancellationToken ct)
+    private bool InWindow(DateTimeOffset at) => UpdateWindow.Parse(options.Value.ImageUpdateWindow, options.Value.ImageUpdateTimeZone).Contains(at);
+
+    // A round takes as long as its updates: whether the window is still open is asked again before each one.
+    private async Task UpdateServerAsync(Server server, Func<DateTimeOffset> clock, CancellationToken ct)
     {
-        if (options.Value.ImageAutoUpdate) await UpdateStagesAsync(server, now, ct);
-        if (options.Value.ComposeAutoUpdate) await UpdateComposeAsync(server, now, ct);
+        if (options.Value.ImageAutoUpdate) await UpdateStagesAsync(server, clock, ct);
+        if (options.Value.ComposeAutoUpdate) await UpdateComposeAsync(server, clock, ct);
     }
 
-    private async Task UpdateComposeAsync(Server server, DateTimeOffset now, CancellationToken ct)
+    private async Task UpdateComposeAsync(Server server, Func<DateTimeOffset> clock, CancellationToken ct)
     {
         if (compose.Cached(server.Id) is not { Projects: not null } state) return;
         HashSet<string> done;
         await using (var scope = scopes.CreateAsyncScope())
         {
             // Once a night: the window is at most a day long, a run counts for 20 hours.
-            var since = now - TimeSpan.FromHours(20);
+            var since = clock() - TimeSpan.FromHours(20);
             done = (await scope.ServiceProvider.GetRequiredService<HubDbContext>().ImageUpdates.AsNoTracking()
                 .Where(h => h.ServerId == server.Id && h.Kind == UnitKinds.Compose && h.Trigger == "auto" && h.StartedAt > since)
                 .Select(h => h.Unit).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
         }
         foreach (var project in ComposeService.AutoCandidates(state, done))
         {
+            if (!InWindow(clock())) return;
             if (compose.IsRunning(server.Id, project)) continue;
             await using var scope = scopes.CreateAsyncScope();
             // The hub confirms production units itself; images whose update was rolled back are not applied again.
@@ -712,11 +748,13 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
         }
     }
 
-    private async Task UpdateStagesAsync(Server server, DateTimeOffset now, CancellationToken ct)
+    private async Task UpdateStagesAsync(Server server, Func<DateTimeOffset> clock, CancellationToken ct)
     {
         if (images.Cached(server.Id)?.Stages is not { } stages) return;
         foreach (var s in stages.Where(s => s.State == "update"))
         {
+            var now = clock();
+            if (!InWindow(now)) return;
             if (images.AutoHold(server, s, now) is not null || images.IsRunning(server.Id, s.Stage.Name)) continue;
             await using var scope = scopes.CreateAsyncScope();
             // The hub confirms production stages itself: the rules above decided that this one is due.

@@ -437,7 +437,7 @@ public sealed class HubApiTests : IAsyncLifetime
         }
         var entries = await admin.GetFromJsonAsync<List<ApiAuditEntry>>("audit?action=monitor-");
         Assert.Equal(["monitor-recovered", "monitor-restarted", "monitor-settings", "monitor-settings"], entries!.Select(e => e.Action));
-        Assert.Equal("monitor", entries[1].User);
+        Assert.Equal("monitor", entries![1].User);
         Assert.Equal("dockerweb/shop", entries[1].Unit);
     }
 
@@ -591,6 +591,33 @@ public sealed class HubApiTests : IAsyncLifetime
         Assert.Equal(Roles.Operator, users!.Single(u => u.Name == "nina").Role);
         Assert.Equal(Roles.Admin, users!.Single(u => u.Name == "olga").Role);
         Assert.Equal(HttpStatusCode.OK, (await http.DeleteAsync("users/nina")).StatusCode);
+
+        // Sign-in names are ASCII: refused with the hub's own text, not with Identity's.
+        var umlaut = await http.PostAsJsonAsync("users", new ApiInviteRequest("jörg", Roles.Viewer));
+        Assert.Equal(HttpStatusCode.BadRequest, umlaut.StatusCode);
+        Assert.StartsWith("Name: 2-64 Zeichen", await ErrorOf(umlaut));
+    }
+
+    [Fact]
+    public async Task Removed_server_leaves_no_image_state_in_the_hub()
+    {
+        var http = Client(await TokenAsync("alice", [ApiScopes.ServersWrite, ApiScopes.UnitsRead]));
+        await http.GetAsync("servers/web1/images");
+        await http.GetAsync("servers/web1/compose");
+        var (images, compose) = (_hub!.Services.GetRequiredService<ImageService>(), _hub.Services.GetRequiredService<ComposeService>());
+        Assert.NotNull(images.Cached(_web1));
+        Assert.NotNull(compose.Cached(_web1));
+
+        Assert.Equal(HttpStatusCode.OK, (await http.DeleteAsync("servers/web1?confirm=web1")).StatusCode);
+        Assert.Null(images.Cached(_web1));
+        Assert.Null(compose.Cached(_web1));
+    }
+
+    [Fact]
+    public async Task Cli_takes_server_names_in_any_case()
+    {
+        Assert.Equal(0, await HostControl.Hub.Cli.AdminAsync(_hub!.Services, ["check", " WEB1 "]));
+        Assert.Equal(1, await HostControl.Hub.Cli.AdminAsync(_hub.Services, ["check", "nope"]));
     }
 
     [Fact]

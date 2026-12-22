@@ -61,8 +61,8 @@ public sealed class InviteService(HubDbContext db, UserManager<HubUser> users, I
     public async Task<Created> CreateAsync(string userName, string? createdBy, string roleForNewUser = Roles.Viewer)
     {
         userName = userName.Trim();
-        if (userName.Length is < 2 or > 64 || !userName.All(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_' or '@'))
-            throw new ArgumentException("Name: 2-64 Zeichen, Buchstaben, Ziffern, . - _ @");
+        if (userName.Length is < 2 or > 64 || !userName.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_' or '@'))
+            throw new ArgumentException("Name: 2-64 Zeichen, Buchstaben (ohne Umlaute), Ziffern, . - _ @");
         if (!Roles.IsValid(roleForNewUser)) throw new ArgumentException("unbekannte Rolle");
 
         var user = await users.FindByNameAsync(userName);

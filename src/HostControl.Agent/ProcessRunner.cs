@@ -22,6 +22,9 @@ public sealed class ProcessRunner : IProcessRunner
 {
     private const int MaxOutputChars = 2 * 1024 * 1024;
 
+    /// <summary>How long the output of a stopped program is still read: a child it left behind may keep the pipes open.</summary>
+    private static readonly TimeSpan DrainTime = TimeSpan.FromSeconds(2);
+
     /// <summary>Exit code reported when the program could not be started at all (not installed).</summary>
     public const int CannotStart = 127;
 
@@ -65,12 +68,7 @@ public sealed class ProcessRunner : IProcessRunner
         {
             return new ProcResult(CannotStart, $"cannot start {file}: {ex.Message}\n", false);
         }
-        if (input is not null)
-        {
-            try { await proc.StandardInput.WriteAsync(input); }
-            catch (IOException) { /* the program exited without reading it all */ }
-        }
-        proc.StandardInput.Close();
+        // Read before writing: a program that prints while it reads its input would block on a full pipe.
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
 
@@ -79,17 +77,38 @@ public sealed class ProcessRunner : IProcessRunner
         var timedOut = false;
         try
         {
+            // Detached: a program that does not read its input blocks the write, not the timeout.
+            await Task.Run(() => WriteInput(proc, input), CancellationToken.None).WaitAsync(cts.Token);
+            // Also waits until stdout and stderr are closed.
             await proc.WaitForExitAsync(cts.Token);
         }
         catch (OperationCanceledException)
         {
             timedOut = !ct.IsCancellationRequested;
             try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            try
+            {
+                using var drain = new CancellationTokenSource(DrainTime);
+                await proc.WaitForExitAsync(drain.Token);
+            }
+            catch (OperationCanceledException) { /* still open: take what has been read so far */ }
             Append(timedOut ? $"[hostcontrol] stopped after {timeout.TotalSeconds:0} s" : "[hostcontrol] cancelled");
         }
-        proc.WaitForExit(); // flush the async readers
         string text;
         lock (gate) text = output.ToString();
-        return new ProcResult(timedOut ? 124 : proc.ExitCode, text, timedOut);
+        return new ProcResult(timedOut ? 124 : proc.HasExited ? proc.ExitCode : -1, text, timedOut);
+    }
+
+    private static void WriteInput(Process proc, string? input)
+    {
+        try
+        {
+            if (input is not null) proc.StandardInput.Write(input);
+            proc.StandardInput.Close();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            // the program exited (or was stopped) without reading it all
+        }
     }
 }

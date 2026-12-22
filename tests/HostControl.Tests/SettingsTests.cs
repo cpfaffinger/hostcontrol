@@ -83,6 +83,9 @@ public sealed class SettingsTests
         Assert.Empty(none);
         Assert.Equal(["ImageUpdateTimeZone", "ImageUpdateWindow", "Mail:Port", "Mail:To"], errors.Keys.Order());
         Assert.Equal("", o.Mail.Host); // nothing stored when one value is wrong
+        // A window without length would never open, and nothing would be updated any more.
+        (_, errors) = await store.SaveAsync(new Dictionary<string, string?> { ["ImageUpdateWindow"] = "03:00-03:00" }, new HashSet<string>(), "cp");
+        Assert.Equal(["ImageUpdateWindow"], errors.Keys);
 
         var (changed, ok) = await store.SaveAsync(new Dictionary<string, string?>
         {

@@ -71,6 +71,7 @@ public static class Cli
 
     private static async Task<int> CheckAsync(IServiceProvider services, string name)
     {
+        name = ServerService.NormalizeName(name);
         await using var scope = services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<HostControl.Hub.Data.HubDbContext>();
         var agents = scope.ServiceProvider.GetRequiredService<AgentClient>();
@@ -110,6 +111,7 @@ public static class Cli
 
     private static async Task<int> UpdateAsync(IServiceProvider services, string name)
     {
+        name = ServerService.NormalizeName(name);
         List<HostControl.Hub.Data.Server> servers;
         await using (var scope = services.CreateAsyncScope())
         {

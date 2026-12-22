@@ -3,6 +3,7 @@ using System.Text.Json;
 using HostControl.Hub.Data;
 using HostControl.Protocol;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace HostControl.Hub.Services;
 
@@ -22,12 +23,16 @@ public sealed record StartedComposeUpdate(JobInfo Job, Task<ComposeUpdateOutcome
 /// (kind compose). The history entry is written when the job starts (result running), so a hub that restarts in
 /// between - it may be part of the project being updated - picks the job up again (<see cref="ResumeAsync"/>).
 /// </summary>
-public sealed class ComposeService(IServiceScopeFactory scopes, JobAuditTracker audited, UnitCache units, ILogger<ComposeService> log)
+public sealed class ComposeService(IServiceScopeFactory scopes, JobAuditTracker audited, UnitCache units, IOptions<HubOptions> options, ILogger<ComposeService> log)
 {
     private readonly ConcurrentDictionary<Guid, ServerCompose> _cache = new();
     private readonly ConcurrentDictionary<(Guid Server, string Project), byte> _running = new();
-    // Project → image ids whose update was rolled back there: the automatic run does not apply them again (a person can).
-    private readonly ConcurrentDictionary<(Guid Server, string Project), string[]> _failed = new();
+    // "server id/project" → image ids whose update was rolled back there: the automatic run does not apply them again
+    // (a person can). Kept in a file: the history holds the ids only of updates with a single changed image.
+    private readonly Lock _failedGate = new();
+    private Dictionary<string, string[]>? _failed;
+
+    private string FailedPath => Path.Combine(options.Value.DataPath, "compose-failed-images.json");
 
     /// <summary>Pause between two looks at a running job.</summary>
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(5);
@@ -37,12 +42,60 @@ public sealed class ComposeService(IServiceScopeFactory scopes, JobAuditTracker 
 
     public ServerCompose? Cached(Guid server) => _cache.GetValueOrDefault(server);
 
-    public void Forget(Guid server) => _cache.TryRemove(server, out _);
+    /// <summary>The server was removed.</summary>
+    public void Forget(Guid server)
+    {
+        _cache.TryRemove(server, out _);
+        ChangeFailed(failed =>
+        {
+            var keys = failed.Keys.Where(k => k.StartsWith($"{server}/", StringComparison.Ordinal)).ToList();
+            foreach (var key in keys) failed.Remove(key);
+            return keys.Count > 0;
+        });
+    }
 
     public bool IsRunning(Guid server, string project) => _running.ContainsKey((server, project));
 
     /// <summary>Image ids whose update was rolled back on this project (not applied again automatically).</summary>
-    public IReadOnlyList<string> FailedImages(Guid server, string project) => _failed.GetValueOrDefault((server, project)) ?? [];
+    public IReadOnlyList<string> FailedImages(Guid server, string project)
+    {
+        lock (_failedGate) return LoadFailed().GetValueOrDefault($"{server}/{project}") ?? [];
+    }
+
+    /// <summary>Applies a change (true: something changed) and saves it.</summary>
+    private void ChangeFailed(Func<Dictionary<string, string[]>, bool> change)
+    {
+        lock (_failedGate)
+        {
+            var failed = LoadFailed();
+            if (!change(failed)) return;
+            try
+            {
+                Directory.CreateDirectory(options.Value.DataPath);
+                var tmp = FailedPath + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(failed));
+                File.Move(tmp, FailedPath, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                log.LogWarning(ex, "{Path} not written", FailedPath);
+            }
+        }
+    }
+
+    private Dictionary<string, string[]> LoadFailed()
+    {
+        if (_failed is not null) return _failed;
+        try
+        {
+            if (File.Exists(FailedPath)) _failed = JsonSerializer.Deserialize<Dictionary<string, string[]>>(File.ReadAllText(FailedPath));
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            log.LogWarning(ex, "{Path} unreadable, no images are held back", FailedPath);
+        }
+        return _failed ??= [];
+    }
 
     public async Task<ServerCompose> GetAsync(Server server, AgentClient agents, TimeSpan maxAge, CancellationToken ct) =>
         Cached(server.Id) is { } known && DateTimeOffset.UtcNow - known.FetchedAt <= maxAge ? known : await RefreshAsync(server, agents, ct);
@@ -239,8 +292,14 @@ public sealed class ComposeService(IServiceScopeFactory scopes, JobAuditTracker 
 
     private async Task RecordAsync(long entryId, Guid serverId, string serverName, string project, string jobId, string trigger, string? user, ComposeUpdateOutcome o)
     {
-        if (o.Result == "rolled-back") _failed[(serverId, project)] = o.Changes.Select(c => c.ToImageId).OfType<string>().ToArray();
-        else if (o.Result is "updated" or "partial" or "current") _failed.TryRemove((serverId, project), out _);
+        var key = $"{serverId}/{project}";
+        if (o.Result == "rolled-back")
+            ChangeFailed(failed =>
+            {
+                failed[key] = o.Changes.Select(c => c.ToImageId).OfType<string>().ToArray();
+                return true;
+            });
+        else if (o.Result is "updated" or "partial" or "current") ChangeFailed(failed => failed.Remove(key));
 
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();

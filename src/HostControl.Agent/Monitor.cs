@@ -16,6 +16,9 @@ public sealed record MonitorOptions(string Dir)
     /// <summary>Factor for every wait of the monitor (tests use a tiny one).</summary>
     public double TimeScale { get; init; } = 1;
 
+    /// <summary>The clock for the restart window (tests move it).</summary>
+    public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
+
     public string SendmailPath { get; init; } = "/usr/sbin/sendmail";
     /// <summary>Config file of the cron script this monitor replaces; its checks are taken over once.</summary>
     public string LegacyConfig { get; init; } = "/etc/pulseservice.conf";
@@ -42,6 +45,9 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
     private MonitorSettings _settings = LoadSettings(options.Dir, log);
     private DateTimeOffset? _lastRunAt;
 
+    /// <summary>What is wrong with a unit. <see cref="Unknown"/>: docker itself did not answer, a restart of the unit would not help.</summary>
+    private sealed record Failure(string Text, bool Unknown = false);
+
     private sealed class UnitState
     {
         public string Mode = "off";
@@ -49,6 +55,11 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         public IReadOnlyList<string>? MoreUrls;
         public bool AutoRestart = true;
         public string Status = "pending";
+        /// <summary>
+        /// The last status that was a problem (failing, restarted, suspended) until the unit is healthy, stopped or no
+        /// longer watched. <see cref="Status"/> does not tell: it is "busy" while a job runs or systemd starts the unit.
+        /// </summary>
+        public string? Incident;
         public string? Detail;
         public DateTimeOffset? CheckedAt;
         public DateTimeOffset? Since;
@@ -154,7 +165,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
             var u = s.Value;
             lock (u)
             {
-                var since = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(_settings.RestartWindowMinutes);
+                var since = options.Now() - TimeSpan.FromMinutes(_settings.RestartWindowMinutes);
                 return new MonitorUnitState(s.Key, u.Mode, u.Url, u.AutoRestart, u.Status, u.Detail, u.CheckedAt, u.Since,
                     u.Restarts.Count(r => r > since), u.LastRestartAt, u.MoreUrls);
             }
@@ -221,7 +232,17 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         var s = _settings;
         var defs = inventory.Discover();
         var systemd = await inventory.SystemdAsync(defs.Select(d => d.SystemdUnit).ToList(), ct);
-        var containers = await inventory.ContainersAsync(ct);
+        IReadOnlyList<HostInventory.DockerContainer>? containers;
+        try
+        {
+            containers = await inventory.ContainersAsync(ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // docker does not answer: the units ask again on their own, those watched by URL do not need it.
+            log.LogWarning("monitor: {Error}", ex.Message);
+            containers = null;
+        }
         var checks = (s.Checks ?? []).ToDictionary(c => c.Unit, StringComparer.Ordinal);
         await Parallel.ForEachAsync(defs, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
             async (def, token) => await CheckUnitAsync(def, s, checks.GetValueOrDefault(def.Key), systemd, containers, token));
@@ -230,7 +251,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
     }
 
     private async Task CheckUnitAsync(UnitDef def, MonitorSettings s, MonitorCheck? own, IReadOnlyDictionary<string, (string Active, string Enabled)> systemd,
-        IReadOnlyList<HostInventory.DockerContainer> containers, CancellationToken ct)
+        IReadOnlyList<HostInventory.DockerContainer>? containers, CancellationToken ct)
     {
         var st = _states.GetOrAdd(def.Key, _ => new UnitState());
         var check = own ?? (s.WatchAll ? new MonitorCheck(def.Key) : null);
@@ -248,15 +269,16 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         }
 
         var (active, _) = systemd.GetValueOrDefault(def.SystemdUnit, ("unknown", ""));
-        // A oneshot service stays "active" while its containers run; "inactive" means someone stopped the unit.
-        if (active is "inactive" or "deactivating" or "unknown")
+        // First, as systemd reports a unit that is being restarted as inactive for a moment.
+        if (active is "activating" or "deactivating" or "reloading" || jobs.IsClosed || jobs.IsBusy(def))
         {
-            SetStatus(st, "stopped", $"systemd: {active}");
+            SetStatus(st, "busy", active is "activating" or "deactivating" or "reloading" ? $"systemd: {active}" : "job running");
             return;
         }
-        if (active is "activating" or "reloading" || jobs.IsClosed || jobs.IsBusy(def))
+        // A oneshot service stays "active" while its containers run; "inactive" means someone stopped the unit.
+        if (active is "inactive" or "unknown")
         {
-            SetStatus(st, "busy", active is "activating" or "reloading" ? $"systemd: {active}" : "job running");
+            SetStatus(st, "stopped", $"systemd: {active}");
             return;
         }
 
@@ -274,10 +296,10 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
 
         if (failure is null)
         {
-            string previous;
-            lock (st) previous = st.Status;
+            string? previous;
+            lock (st) previous = st.Incident;
             SetStatus(st, "ok", null);
-            if (previous is "failing" or "restarted" or "suspended")
+            if (previous is not null)
             {
                 AddEvent(def.Key, "recovered", "läuft wieder");
                 await MailAsync(s, def, "läuft wieder", $"{def.Key} ist wieder gesund (vorher: {StatusText(previous)}).", ct);
@@ -287,19 +309,31 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         await HandleDownAsync(def, st, check, s, failure, ct);
     }
 
-    private async Task HandleDownAsync(UnitDef def, UnitState st, MonitorCheck check, MonitorSettings s, string failure, CancellationToken ct)
+    private async Task HandleDownAsync(UnitDef def, UnitState st, MonitorCheck check, MonitorSettings s, Failure problem, CancellationToken ct)
     {
-        string previous;
+        var failure = problem.Text;
+        string? previous;
         int restartsInWindow;
         lock (st)
         {
-            previous = st.Status;
-            var since = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(s.RestartWindowMinutes);
+            previous = st.Incident;
+            var since = options.Now() - TimeSpan.FromMinutes(s.RestartWindowMinutes);
             st.Restarts.RemoveAll(r => r <= since);
             restartsInWindow = st.Restarts.Count;
         }
         var attempts = $"{s.Attempts}× im Abstand von {s.RetryDelaySeconds} s";
 
+        if (problem.Unknown)
+        {
+            // Nobody knows how the containers are: an open incident stays as it is.
+            SetStatus(st, previous ?? "failing", failure);
+            if (previous is null)
+            {
+                AddEvent(def.Key, "down", failure);
+                await MailAsync(s, def, "nicht prüfbar", $"Docker antwortet nicht, der Zustand von {def.Key} ist unbekannt ({attempts} versucht): {failure}\nDie Unit wird deshalb nicht neu gestartet.", ct);
+            }
+            return;
+        }
         if (!check.AutoRestart)
         {
             SetStatus(st, "failing", failure);
@@ -310,7 +344,8 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
             }
             return;
         }
-        if (restartsInWindow >= s.MaxRestarts)
+        // Once suspended until it is healthy again, also when the restarts are older than the window by then.
+        if (previous == "suspended" || restartsInWindow >= s.MaxRestarts)
         {
             SetStatus(st, "suspended", failure);
             if (previous != "suspended")
@@ -331,8 +366,8 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         }
         lock (st)
         {
-            st.Restarts.Add(DateTimeOffset.UtcNow);
-            st.LastRestartAt = DateTimeOffset.UtcNow;
+            st.Restarts.Add(options.Now());
+            st.LastRestartAt = options.Now();
         }
         log.LogWarning("monitor {Unit}: down ({Failure}) - restarting", def.Key, failure);
         var done = await WaitForJobAsync(job.Id, ct);
@@ -347,7 +382,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         }
 
         // Give it time to come up, then say in one mail whether the restart helped.
-        string? after = failure;
+        var after = problem;
         for (var i = 0; i < 4 && after is not null; i++)
         {
             await Task.Delay(Scaled(TimeSpan.FromSeconds(s.RetryDelaySeconds)), ct);
@@ -364,10 +399,10 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         }
         else
         {
-            SetStatus(st, "restarted", after);
-            AddEvent(def.Key, "restarted", $"{failure} – neu gestartet, weiterhin gestört: {after}");
+            SetStatus(st, "restarted", after.Text);
+            AddEvent(def.Key, "restarted", $"{failure} – neu gestartet, weiterhin gestört: {after.Text}");
             await MailAsync(s, def, "neu gestartet – weiterhin gestört",
-                $"Die Prüfung von {def.Key} ist {attempts} fehlgeschlagen: {failure}\nDie Unit wurde neu gestartet, ist aber noch nicht gesund: {after}\n" +
+                $"Die Prüfung von {def.Key} ist {attempts} fehlgeschlagen: {failure}\nDie Unit wurde neu gestartet, ist aber noch nicht gesund: {after.Text}\n" +
                 $"Automatischer Neustart {n} von höchstens {s.MaxRestarts} in {s.RestartWindowMinutes} Minuten; die nächste Runde prüft erneut.", ct);
         }
     }
@@ -388,6 +423,12 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
     {
         lock (st)
         {
+            st.Incident = status switch
+            {
+                "failing" or "restarted" or "suspended" => status,
+                "busy" => st.Incident,
+                _ => null,
+            };
             if (st.Status != status) st.Since = DateTimeOffset.UtcNow;
             st.Status = status;
             st.Detail = detail;
@@ -406,7 +447,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
     // --- probes -------------------------------------------------------------------------------------------------
 
     /// <summary>Null when healthy, else what is wrong.</summary>
-    private async Task<string?> ProbeAsync(UnitDef def, MonitorCheck check, IReadOnlyList<HostInventory.DockerContainer>? containers, CancellationToken ct)
+    private async Task<Failure?> ProbeAsync(UnitDef def, MonitorCheck check, IReadOnlyList<HostInventory.DockerContainer>? containers, CancellationToken ct)
     {
         var urls = MonitorCheck.AllUrls(check);
         if (urls.Count > 0)
@@ -414,7 +455,7 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
             // All of them must answer; the first problem is enough (and names the URL when there are several).
             foreach (var url in urls)
             {
-                if (await ProbeUrlAsync(url, ct) is { } problem) return urls.Count == 1 ? problem : $"{url}: {problem}";
+                if (await ProbeUrlAsync(url, ct) is { } problem) return new Failure(urls.Count == 1 ? problem : $"{url}: {problem}");
             }
             return null;
         }
@@ -424,9 +465,9 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         }
         catch (InvalidOperationException ex)
         {
-            return ex.Message;
+            return new Failure(ex.Message, Unknown: true);
         }
-        return ContainerProblem(def, containers);
+        return ContainerProblem(def, containers) is { } text ? new Failure(text) : null;
     }
 
     /// <summary>What is wrong with the containers of the unit, or null when they all run (or finished their one-shot job) and none is unhealthy.</summary>

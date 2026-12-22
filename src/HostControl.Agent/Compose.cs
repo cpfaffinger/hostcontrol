@@ -289,21 +289,36 @@ public sealed class ComposeOperations(HostInventory inventory, ImageOperations i
     }
 
     /// <summary>Services with a build: section in the output of "docker compose config --format json".</summary>
-    public static IReadOnlyList<string> BuildServices(string configJson)
+    public static IReadOnlyList<string> BuildServices(string configJson) =>
+        ConfigServices(configJson).Where(s => s.Value.TryGetProperty("build", out _)).Select(s => s.Key).Order(StringComparer.Ordinal).ToList();
+
+    /// <summary>The image of one service in the output of "docker compose config --format json"; null when it names none.</summary>
+    public static string? ServiceImage(string configJson, string service) =>
+        ConfigServices(configJson).GetValueOrDefault(service) is { ValueKind: JsonValueKind.Object } s
+        && s.TryGetProperty("image", out var image) && image.ValueKind == JsonValueKind.String ? image.GetString() : null;
+
+    /// <summary>
+    /// The services of the document by name. docker's warnings (stderr, merged into the output) are left out: they
+    /// can stand before, behind or between the lines of the document.
+    /// </summary>
+    private static Dictionary<string, JsonElement> ConfigServices(string configJson)
     {
-        var start = configJson.IndexOf('{');
-        if (start < 0) return [];
+        var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var json = string.Join('\n', configJson.Split('\n').Where(l => !l.StartsWith("time=", StringComparison.Ordinal) && !l.StartsWith("WARN", StringComparison.Ordinal)));
+        json = json[Math.Max(0, json.IndexOf('{'))..];
         try
         {
-            using var doc = JsonDocument.Parse(configJson[start..]);
-            if (!doc.RootElement.TryGetProperty("services", out var services) || services.ValueKind != JsonValueKind.Object) return [];
-            return services.EnumerateObject().Where(s => s.Value.ValueKind == JsonValueKind.Object && s.Value.TryGetProperty("build", out _))
-                .Select(s => s.Name).Order(StringComparer.Ordinal).ToList();
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("services", out var services)
+                || services.ValueKind != JsonValueKind.Object) return result;
+            foreach (var s in services.EnumerateObject())
+                if (s.Value.ValueKind == JsonValueKind.Object) result[s.Name] = s.Value.Clone();
         }
         catch (JsonException)
         {
-            return [];
+            // not the document we asked for
         }
+        return result;
     }
 
     private static string Tail(string output, int lines) =>

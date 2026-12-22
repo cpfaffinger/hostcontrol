@@ -36,9 +36,9 @@ public sealed record SettingDef(string Key, string Section, string Label, string
                 var bad = list.FirstOrDefault(a => !MailboxAddress.TryParse(a, out var m) || !m.Address.Contains('@'));
                 return bad is null ? (string.Join(", ", list), null) : (null, $"keine gültige Adresse: {bad}");
             case SettingType.Window:
-                return Regex.IsMatch(v, @"^([01]\d|2[0-3]):[0-5]\d\s*[-–]\s*([01]\d|2[0-3]):[0-5]\d$")
-                    ? (Regex.Replace(v, @"\s*[-–]\s*", "-"), null)
-                    : (null, "Zeitspanne wie 03:00-05:00");
+                if (!Regex.IsMatch(v, @"^([01]\d|2[0-3]):[0-5]\d\s*[-–]\s*([01]\d|2[0-3]):[0-5]\d$")) return (null, "Zeitspanne wie 03:00-05:00");
+                // Without length it would never be open.
+                return v[..5] == v[^5..] ? (null, "Beginn und Ende müssen verschieden sein") : (Regex.Replace(v, @"\s*[-–]\s*", "-"), null);
             case SettingType.TimeZone:
                 return TimeZoneInfo.TryFindSystemTimeZoneById(v, out _) ? (v, null) : (null, "unbekannte Zeitzone (IANA-Name wie Europe/Vienna)");
             default:

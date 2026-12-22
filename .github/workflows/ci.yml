@@ -25,6 +25,8 @@ jobs:
         run: shellcheck install/agent.sh docker/hostcontrol
       - name: Log classifier of the unit page
         run: node tests/js/logview.test.cjs
+      - name: Submit buttons of the pages
+        run: node tests/js/app.test.cjs
 
   image:
     needs: test

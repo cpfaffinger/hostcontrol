@@ -131,7 +131,9 @@ public sealed class ImageTests : IDisposable
                 ["inspect", "-f", var f, "web_stage01"] when f.StartsWith("{{.Image}}", StringComparison.Ordinal) =>
                     (0, $"{OldId}|{State}|web|{Ref}\n"),
                 ["inspect", "-f", _, "web_stage01"] => (0, (_tagged || _pulled && PulledId == OldId ? "healthy" : Health) + "\n"),
-                ["compose", "config", "--images", "web"] => (0, Ref + "\n"),
+                // As docker compose does: the images of the service and of what it depends on, in random order.
+                ["compose", "config", "--images", "web"] => (0, "mariadb:11\n" + Ref + "\n"),
+                ["compose", "config", "--format", "json"] => (0, """{"services":{"db":{"image":"mariadb:11"},"web":{"depends_on":{"db":{}},"image":"REF"}}}""".Replace("REF", Ref) + "\n"),
                 ["image", "inspect", "--format", _, var what] => (0, Image(what == OldId || what == Ref && (!_pulled || _tagged) ? OldId : PulledId)),
                 ["pull", _] => PullFails ? (1, "error pulling\n") : Pull(),
                 ["tag", _, _] => Tag(),

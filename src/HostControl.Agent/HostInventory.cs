@@ -278,11 +278,30 @@ public static class EnvFile
             var eq = line.IndexOf('=');
             if (eq <= 0) continue;
             var key = line[..eq].Trim();
-            var value = line[(eq + 1)..].Trim();
-            if (value.Length >= 2 && (value[0] == '"' && value[^1] == '"' || value[0] == '\'' && value[^1] == '\'')) value = value[1..^1];
-            env[key] = value;
+            env[key] = Value(line[(eq + 1)..]);
         }
         return env;
+    }
+
+    /// <summary>
+    /// The value without quotes and without a comment behind it, as docker compose reads it: "#" starts a comment
+    /// after the closing quote, or after white space when the value is not quoted.
+    /// </summary>
+    private static string Value(string text)
+    {
+        var value = text.Trim();
+        if (value.Length > 0 && value[0] is '"' or '\'')
+        {
+            for (var i = 1; i < value.Length; i++)
+            {
+                if (value[0] == '"' && value[i] == '\\') i++; // an escaped character does not close the value
+                else if (value[i] == value[0]) return value[1..i];
+            }
+            return value;
+        }
+        for (var i = 1; i < text.Length; i++)
+            if (text[i] == '#' && char.IsWhiteSpace(text[i - 1])) return text[..i].Trim();
+        return value;
     }
 }
 

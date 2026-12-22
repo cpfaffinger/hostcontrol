@@ -17,6 +17,7 @@ public sealed class MonitorTests : IDisposable
     private readonly HostRunner _runner = new();
     private readonly UnitMonitor _monitor;
     private readonly LegacyMonitor _legacy;
+    private TimeSpan _later;
 
     public MonitorTests()
     {
@@ -42,6 +43,7 @@ public sealed class MonitorTests : IDisposable
         {
             TimeScale = 0.0005,
             LegacyConfig = Path.Combine(_root, "pulseservice.conf"),
+            Now = () => DateTimeOffset.UtcNow + _later,
         };
         _monitor = new UnitMonitor(state, inventory, new UnitOperations(_runner, jobs), jobs, _runner, options, NullLogger<UnitMonitor>.Instance);
         _legacy = new LegacyMonitor(_runner, inventory, options);
@@ -107,6 +109,80 @@ public sealed class MonitorTests : IDisposable
         Assert.Equal("ok", Unit("compose/wiki").Status);
         Assert.Equal("recovered", _monitor.Status(null).Events[^1].Type);
         Assert.Equal(4, _runner.Mails.Count);
+    }
+
+    [Fact]
+    public async Task Suspended_unit_stays_suspended_until_healthy_also_after_the_restart_window()
+    {
+        Configure(new MonitorSettings(Enabled: true, MaxRestarts: 1, RestartWindowMinutes: 10));
+        _runner.Containers["wiki-app-1"] = _runner.Containers["wiki-app-1"] with { State = "restarting" };
+        await _monitor.RunOnceAsync(default);
+        await _monitor.RunOnceAsync(default);
+        Assert.Equal("suspended", Unit("compose/wiki").Status);
+
+        _later = TimeSpan.FromMinutes(30);
+        await _monitor.RunOnceAsync(default);
+        Assert.Single(_runner.Restarts);
+        Assert.Equal("suspended", Unit("compose/wiki").Status);
+        Assert.Equal(["restarted", "suspended"], _monitor.Status(null).Events.Select(e => e.Type));
+
+        // Healthy once: the next failure is restarted again.
+        _runner.Containers["wiki-app-1"] = _runner.Containers["wiki-app-1"] with { State = "running" };
+        await _monitor.RunOnceAsync(default);
+        _runner.Containers["wiki-app-1"] = _runner.Containers["wiki-app-1"] with { State = "exited" };
+        await _monitor.RunOnceAsync(default);
+        Assert.Equal(2, _runner.Restarts.Count);
+    }
+
+    [Theory]
+    [InlineData("activating")]
+    [InlineData("deactivating")]
+    public async Task Incident_stays_open_while_the_unit_is_being_started_or_stopped(string systemd)
+    {
+        Configure(new MonitorSettings(Enabled: true, Checks: [new MonitorCheck("dockerweb/shop", AutoRestart: false)]));
+        _runner.Containers["web_shop"] = _runner.Containers["web_shop"] with { State = "exited" };
+        await _monitor.RunOnceAsync(default);
+        Assert.Equal("failing", Unit("dockerweb/shop").Status);
+
+        _runner.Active["dockerweb@shop.service"] = systemd;
+        await _monitor.RunOnceAsync(default);
+        Assert.Equal("busy", Unit("dockerweb/shop").Status);
+        _runner.Active.Clear();
+        await _monitor.RunOnceAsync(default);
+        Assert.Equal(["down"], _monitor.Status(null).Events.Select(e => e.Type)); // still the same incident
+
+        _runner.Active["dockerweb@shop.service"] = systemd;
+        await _monitor.RunOnceAsync(default);
+        _runner.Active.Clear();
+        _runner.Containers["web_shop"] = _runner.Containers["web_shop"] with { State = "running" };
+        await _monitor.RunOnceAsync(default);
+        Assert.Equal(["down", "recovered"], _monitor.Status(null).Events.Select(e => e.Type));
+    }
+
+    [Fact]
+    public async Task Docker_that_does_not_answer_is_reported_without_restarts_and_urls_are_still_checked()
+    {
+        await using var app = WebApplication.CreateSlimBuilder().Build();
+        var url = $"http://127.0.0.1:{AgentRoundTripTests.FreePort()}";
+        app.Urls.Add(url);
+        app.MapGet("/health", () => Results.Ok());
+        await app.StartAsync();
+        Configure(new MonitorSettings(Enabled: true, MailTo: ["ops@example.com"], Checks: [new MonitorCheck("dockerweb/shop", url + "/health")]));
+        _runner.DockerDown = true;
+
+        await _monitor.RunOnceAsync(default);
+        await _monitor.RunOnceAsync(default);
+
+        Assert.Empty(_runner.Restarts);
+        Assert.Equal("ok", Unit("dockerweb/shop").Status);
+        Assert.Equal("failing", Unit("dockerweb/blog").Status);
+        Assert.Contains("docker ps failed", Unit("compose/wiki").Detail);
+        Assert.Equal(["compose/wiki down", "dockerweb/blog down"], _monitor.Status(null).Events.Select(e => $"{e.Unit} {e.Type}").Order());
+        Assert.Equal(2, _runner.Mails.Count);
+
+        _runner.DockerDown = false;
+        await _monitor.RunOnceAsync(default);
+        Assert.Equal(["compose/wiki", "dockerweb/blog"], _monitor.Status(null).Events.Where(e => e.Type == "recovered").Select(e => e.Unit).Order());
     }
 
     [Fact]
@@ -315,6 +391,9 @@ public sealed class MonitorTests : IDisposable
     {
         public readonly Dictionary<string, (string State, string? Health, string Dir)> Containers = new(StringComparer.Ordinal);
         public readonly HashSet<string> Inactive = [];
+        /// <summary>Units whose ActiveState is neither active nor inactive.</summary>
+        public readonly Dictionary<string, string> Active = [];
+        public bool DockerDown;
         public readonly List<string> Restarts = [];
         public readonly List<string> Mails = [];
         public Action<string>? OnRestart;
@@ -326,6 +405,7 @@ public sealed class MonitorTests : IDisposable
             string output = "";
             lock (this)
             {
+                if (file == "docker" && DockerDown) return Task.FromResult(new ProcResult(1, "Cannot connect to the Docker daemon\n", false));
                 var names = Containers.Keys.ToList();
                 switch (file, args.FirstOrDefault())
                 {
@@ -343,7 +423,7 @@ public sealed class MonitorTests : IDisposable
                         break;
                     case ("systemctl", "show"):
                         output = string.Join("\n\n", args.Where(a => a.EndsWith(".service", StringComparison.Ordinal))
-                            .Select(u => $"Id={u}\nActiveState={(Inactive.Contains(u) ? "inactive" : "active")}\nUnitFileState=enabled")) + "\n";
+                            .Select(u => $"Id={u}\nActiveState={Active.GetValueOrDefault(u, Inactive.Contains(u) ? "inactive" : "active")}\nUnitFileState=enabled")) + "\n";
                         break;
                     case ("systemctl", "is-active"):
                         output = Inactive.Contains(args[^1]) ? "inactive\n" : "active\n";

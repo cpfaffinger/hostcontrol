@@ -234,6 +234,10 @@ public sealed class ComposeTests : IDisposable
                               """{"name":"x","services":{"app":{"build":{"context":"."},"image":"x-app"},"db":{"image":"postgres:18"}}}""";
         Assert.Equal(["app"], ComposeOperations.BuildServices(config));
         Assert.Empty(ComposeOperations.BuildServices("not json"));
+        // stderr is read from another pipe: its warnings can end up behind the document or between its lines.
+        const string mixed = "WARNING: Error loading config file: /root/.docker/config.json: permission denied\n{\n\"services\": {\ntime=\"...\" level=warning msg=\"version is obsolete\"\n\"app\": {\"build\": {}}\n}\n}\n" +
+                             "WARN[0000] The \"X\" variable is not set. Defaulting to a blank string.\n";
+        Assert.Equal(["app"], ComposeOperations.BuildServices(mixed));
     }
 
     [Fact]

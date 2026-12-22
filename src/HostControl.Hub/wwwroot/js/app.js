@@ -16,12 +16,17 @@ window.addEventListener("error", e => {
     });
 
     // Every submit shows a spinner in the pressed button until the next page arrives.
+    const undoBusy = [];
     document.querySelectorAll("form").forEach(form => {
         form.addEventListener("submit", e => {
             if (e.defaultPrevented) return;
             const pressed = e.submitter ?? form.querySelector("button[type=submit]");
             setTimeout(() => {
-                form.querySelectorAll("button[type=submit]").forEach(b => b.disabled = true);
+                form.querySelectorAll("button[type=submit]").forEach(b => {
+                    if (b.disabled) return;
+                    b.disabled = true;
+                    undoBusy.push(() => { b.disabled = false; });
+                });
                 if (pressed && !pressed.querySelector(".spinner")) {
                     pressed.setAttribute("aria-busy", "true");
                     const s = document.createElement("span");
@@ -29,6 +34,10 @@ window.addEventListener("error", e => {
                     s.setAttribute("aria-hidden", "true");
                     const icon = pressed.querySelector(":scope > svg");
                     if (icon) icon.replaceWith(s); else pressed.prepend(s);
+                    undoBusy.push(() => {
+                        pressed.removeAttribute("aria-busy");
+                        if (icon) s.replaceWith(icon); else s.remove();
+                    });
                 }
             }, 0);
         });
@@ -36,7 +45,7 @@ window.addEventListener("error", e => {
     // Pages restored from the back/forward cache must not keep busy buttons.
     window.addEventListener("pageshow", e => {
         if (!e.persisted) return;
-        document.querySelectorAll("button[aria-busy]").forEach(b => { b.disabled = false; b.removeAttribute("aria-busy"); b.querySelector(".spinner")?.remove(); });
+        undoBusy.splice(0).forEach(undo => undo());
     });
 
     document.querySelectorAll("select[data-autosubmit]").forEach(select => {

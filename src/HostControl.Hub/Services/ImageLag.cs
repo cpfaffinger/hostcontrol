@@ -64,22 +64,29 @@ public sealed class ImageLagAlerts(ImageService images, MailService mail, IServi
             .ThenBy(l => l.State.Stage.Name, StringComparer.Ordinal).ToList();
     }
 
-    /// <summary>Whether to mail now: a stage starts lagging, the reminder is due, or stages are current again.</summary>
-    public static LagDecision Decide(IReadOnlyDictionary<string, LagNotice> notices, IReadOnlyList<ImageLag> lags, DateTimeOffset now, TimeSpan remind)
+    /// <summary>
+    /// Whether to mail now: a stage starts lagging, the reminder is due, or stages are current again. Nothing is said
+    /// about the notices in <paramref name="unknown"/>, whose stage nobody could look at.
+    /// </summary>
+    public static LagDecision Decide(IReadOnlyDictionary<string, LagNotice> notices, IReadOnlyList<ImageLag> lags, DateTimeOffset now, TimeSpan remind,
+        IReadOnlySet<string>? unknown = null)
     {
         var current = lags.Select(l => l.Key).ToHashSet(StringComparer.Ordinal);
         var added = current.Where(k => !notices.ContainsKey(k)).ToHashSet(StringComparer.Ordinal);
-        var resolved = notices.Where(n => !current.Contains(n.Key)).Select(n => n.Value).OrderBy(n => n.Server).ThenBy(n => n.Stage).ToList();
+        var resolved = notices.Where(n => !current.Contains(n.Key) && unknown?.Contains(n.Key) != true).Select(n => n.Value).OrderBy(n => n.Server).ThenBy(n => n.Stage).ToList();
         var reminder = added.Count == 0 && lags.Count > 0 && remind > TimeSpan.Zero
                        && notices.Where(n => current.Contains(n.Key)).Max(n => n.Value.LastMail) + remind <= now;
-        return new LagDecision(added.Count > 0 || reminder || resolved.Count > 0, reminder, added, resolved);
+        // The mail without any lag says that all stages are current: not while the state of one is unknown.
+        var clear = resolved.Count > 0 && (lags.Count > 0 || unknown is not { Count: > 0 });
+        return new LagDecision(added.Count > 0 || reminder || clear, reminder, added, resolved);
     }
 
     /// <summary>Looks at the cached image states of all servers and mails if <see cref="Decide"/> says so.</summary>
     public Task CheckAsync(IReadOnlyList<Server> servers, DateTimeOffset now, CancellationToken ct) =>
-        CheckAsync(servers.Select(s => (s, images.Cached(s.Id)?.Stages ?? [])).ToList(), now, ct);
+        CheckAsync(servers.Select(s => (s, images.Cached(s.Id)?.Stages)).ToList(), now, ct);
 
-    internal async Task CheckAsync(IReadOnlyList<(Server Server, IReadOnlyList<StageImageState> Stages)> states, DateTimeOffset now, CancellationToken ct)
+    /// <summary>Stages null: the hub does not know them (the agent has not answered since the hub started).</summary>
+    internal async Task CheckAsync(IReadOnlyList<(Server Server, IReadOnlyList<StageImageState>? Stages)> states, DateTimeOffset now, CancellationToken ct)
     {
         var o = options.Value;
         if (o.ImageLagWarnHours <= 0) return;
@@ -87,8 +94,9 @@ public sealed class ImageLagAlerts(ImageService images, MailService mail, IServi
         try
         {
             _notices ??= Load();
-            var lags = Find(images, states, now, TimeSpan.FromHours(o.ImageLagWarnHours));
-            var decision = Decide(_notices, lags, now, TimeSpan.FromHours(Math.Max(0, o.ImageLagRemindHours)));
+            var lags = Find(images, states.Select(s => (s.Server, s.Stages ?? [])), now, TimeSpan.FromHours(o.ImageLagWarnHours));
+            var unknown = _notices.Keys.Where(k => IsUnknown(k, states)).ToHashSet(StringComparer.Ordinal);
+            var decision = Decide(_notices, lags, now, TimeSpan.FromHours(Math.Max(0, o.ImageLagRemindHours)), unknown);
             if (!decision.Mail) return;
             if (mail.Problem is { } problem || mail.Recipients.Count == 0)
             {
@@ -126,6 +134,7 @@ public sealed class ImageLagAlerts(ImageService images, MailService mail, IServi
                 var first = _notices.TryGetValue(l.Key, out var known) ? known.FirstMail : now;
                 next[l.Key] = new LagNotice(l.Server.Name, l.State.Stage.Name, l.State.Latest?.Version, first, now);
             }
+            foreach (var key in unknown) next.TryAdd(key, _notices[key]);
             _notices = next;
             Save(next);
         }
@@ -133,6 +142,17 @@ public sealed class ImageLagAlerts(ImageService images, MailService mail, IServi
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>True when the agent or the registry did not tell how the stage of this notice is.</summary>
+    private static bool IsUnknown(string key, IReadOnlyList<(Server Server, IReadOnlyList<StageImageState>? Stages)> states)
+    {
+        foreach (var (server, stages) in states)
+        {
+            if (!key.StartsWith($"{server.Id}/", StringComparison.Ordinal)) continue;
+            return stages is null || stages.Any(s => s.State == "unknown" && key == $"{server.Id}/{s.Stage.Name}");
+        }
+        return false;
     }
 
     private async Task<IReadOnlyDictionary<string, LastImageUpdate>> LastUpdatesAsync(IReadOnlyList<ImageLag> lags, CancellationToken ct)

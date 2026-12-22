@@ -36,6 +36,32 @@ public sealed class AgentParsingTests
     }
 
     [Fact]
+    public void Env_file_comments_after_a_value_are_dropped_as_docker_compose_does()
+    {
+        var path = Path.GetTempFileName();
+        File.WriteAllText(path, """
+            DOCKERWEB_AUTOUPDATE=0 # pinned until the shop update
+            STAGENAME="shop"  # the name
+            TITLE='a # b' # c
+            QUOTED="say \"hi\" # now"
+            EMPTY=   # nothing
+            DB_PASSWORD=ab#c
+            COLOR=#fff
+            BROKEN="open
+            """);
+        var env = EnvFile.Read(path);
+        File.Delete(path);
+        Assert.Equal("0", env["DOCKERWEB_AUTOUPDATE"]);
+        Assert.Equal("shop", env["STAGENAME"]);
+        Assert.Equal("a # b", env["TITLE"]);
+        Assert.Equal("say \\\"hi\\\" # now", env["QUOTED"]);
+        Assert.Equal("", env["EMPTY"]);
+        Assert.Equal("ab#c", env["DB_PASSWORD"]);
+        Assert.Equal("#fff", env["COLOR"]);
+        Assert.Equal("\"open", env["BROKEN"]);
+    }
+
+    [Fact]
     public void Extreme_timestamps_are_not_fresh_and_do_not_throw()
     {
         Assert.True(Signing.IsFresh(Signing.Now()));
