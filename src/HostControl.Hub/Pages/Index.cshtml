@@ -2,18 +2,13 @@
 @model IndexModel
 @{
     ViewData["Title"] = "Übersicht";
-    // Initial numbers from the hub's lists; the page script recounts whenever a server card is reloaded.
-    var allUnits = Model.Rows.Where(r => r.Units is not null).SelectMany(r => r.Units!).ToList();
     var connected = Model.Rows.Count(r => r.Connected);
-    var running = allUnits.Count(u => u.State == "running");
-    var dormant = allUnits.Count(Display.IsDormant);
-    var problems = allUnits.Count(Display.IsProblem);
-    var stopped = allUnits.Count(u => u.State is "stopped" or "missing");
+    var n = Model.Count();
 }
 <div class="page-head">
     <div>
         <h1>Übersicht</h1>
-        <p class="sub">@Model.Rows.Count Server · <span id="units-total">@allUnits.Count</span> Units</p>
+        <p class="sub">@Model.Rows.Count Server · <span id="units-total">@n.Total</span> Units</p>
     </div>
     <div class="toolbar">
         <label class="search">
@@ -21,9 +16,9 @@
             <input type="search" id="unit-filter" placeholder="Unit, Server oder Adresse suchen" aria-label="Suchen" />
         </label>
         <div class="segmented" role="group" aria-label="Filter" id="unit-scope">
-            <button type="button" data-scope="all" aria-pressed="true">Alle<span class="count" id="count-all">@allUnits.Count</span></button>
-            <button type="button" data-scope="problem" aria-pressed="false">Auffällig<span class="count" id="count-problem">@problems</span></button>
-            <button type="button" data-scope="stopped" aria-pressed="false">Gestoppt<span class="count" id="count-stopped">@stopped</span></button>
+            <button type="button" data-scope="all" aria-pressed="true">Alle<span class="count" id="count-all">@n.Total</span></button>
+            <button type="button" data-scope="problem" aria-pressed="false">Auffällig<span class="count" id="count-problem">@n.Problems</span></button>
+            <button type="button" data-scope="stopped" aria-pressed="false">Gestoppt<span class="count" id="count-stopped">@n.Stopped</span></button>
         </div>
         <button type="button" class="btn" id="toggle-all" data-open="0">
             <span class="when-closed">@Icon.Svg("unfold")Alle aufklappen</span><span class="when-open">@Icon.Svg("fold")Alle einklappen</span>
@@ -33,9 +28,9 @@
 
 <section class="kpis" aria-label="Kennzahlen">
     <div class="kpi"><div class="kpi-label">Server verbunden</div><div class="kpi-value"><span id="kpi-connected">@connected</span><span class="of"> / @Model.Rows.Count</span></div></div>
-    <div class="kpi"><div class="kpi-label">Units laufen</div><div class="kpi-value ok" id="kpi-running">@running</div></div>
-    <div class="kpi"><div class="kpi-label">Ohne Container</div><div class="kpi-value off" id="kpi-dormant">@dormant</div></div>
-    <div class="kpi"><div class="kpi-label">Auffällig</div><div class="kpi-value @(problems > 0 ? "bad" : "")" id="kpi-problems">@problems</div></div>
+    <div class="kpi"><div class="kpi-label">Units laufen</div><div class="kpi-value ok"><span id="kpi-running">@n.Running</span><span class="of" id="kpi-unknown-part" title="Units auf Servern, die nicht antworten" hidden="@(n.Unknown == 0)"> · <span id="kpi-unknown">@n.Unknown</span> unbekannt</span></div></div>
+    <div class="kpi"><div class="kpi-label">Ohne Container</div><div class="kpi-value off" id="kpi-dormant">@n.Dormant</div></div>
+    <div class="kpi" title="Units mit Störung und Server, die nicht antworten"><div class="kpi-label">Auffällig</div><div class="kpi-value @(n.Problems > 0 ? "bad" : "")" id="kpi-problems">@n.Problems</div></div>
 </section>
 
 @if (Model.Rows.Count == 0)

@@ -18,6 +18,12 @@ public sealed record UnitDef(
     public bool IsProduction => Profile == "prd";
     public string Key => $"{Kind}/{Name}";
     public string BackupDir => System.IO.Path.Combine(Path, "backups");
+
+    /// <summary>
+    /// Directories of other stages with the same STAGENAME (a stage directory was copied): they all claim one container,
+    /// which belongs to the stage it was started from (see <see cref="HostInventory.Owns"/>).
+    /// </summary>
+    public IReadOnlyList<string> Twins { get; init; } = [];
 }
 
 public static partial class UnitNames
@@ -32,7 +38,10 @@ public static partial class UnitNames
 public sealed class HostInventory(AgentState state, IProcessRunner runner)
 {
     private static readonly string[] ComposeFiles = ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"];
+    // Per command. An answer to the hub has a budget for all of them together (AgentState.QueryBudget).
     private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(30);
+    // systemd answers at once or not at all; then the containers are still worth showing.
+    private static readonly TimeSpan SystemdTimeout = TimeSpan.FromSeconds(10);
 
     private AgentConfig Config => state.Config;
 
@@ -51,6 +60,8 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
                     "web_" + (string.IsNullOrWhiteSpace(stageName) ? name : stageName),
                     env, Profile(env), env.GetValueOrDefault("STAGE_HOSTNAME")));
             }
+            var byContainer = list.ToLookup(d => d.ContainerName, d => d.Path, StringComparer.Ordinal);
+            list = list.Select(d => byContainer[d.ContainerName].Count() == 1 ? d : d with { Twins = byContainer[d.ContainerName].Where(p => p != d.Path).ToList() }).ToList();
         }
         if (Directory.Exists(Config.ComposeRoot))
         {
@@ -73,8 +84,8 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         var defs = Discover();
         if (defs.Count == 0) return [];
         var containers = await ContainersAsync(ct);
-        var units = await SystemdAsync(defs.Select(d => d.SystemdUnit).ToList(), ct);
-        return defs.Select(d => Summarize(d, containers, units)).ToList();
+        var (units, error) = await SystemdAsync(defs.Select(d => d.SystemdUnit).ToList(), ct);
+        return defs.Select(d => Summarize(d, containers, units, error)).ToList();
     }
 
     public async Task<UnitDetail?> DetailAsync(string kind, string name, CancellationToken ct)
@@ -82,8 +93,8 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         var def = Find(kind, name);
         if (def is null) return null;
         var containers = await ContainersAsync(ct);
-        var units = await SystemdAsync([def.SystemdUnit], ct);
-        var summary = Summarize(def, containers, units);
+        var (units, error) = await SystemdAsync([def.SystemdUnit], ct);
+        var summary = Summarize(def, containers, units, error);
         var env = def.Env.OrderBy(e => e.Key, StringComparer.Ordinal)
             .Select(e => EnvFile.IsSecret(e.Key, e.Value) ? new EnvEntry(e.Key, "••••••", true) : new EnvEntry(e.Key, e.Value, false))
             .ToList();
@@ -105,13 +116,10 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         return list;
     }
 
-    private static UnitSummary Summarize(UnitDef def, IReadOnlyList<DockerContainer> all, IReadOnlyDictionary<string, (string Active, string Enabled)> units)
+    private static UnitSummary Summarize(UnitDef def, IReadOnlyList<DockerContainer> all, IReadOnlyDictionary<string, (string Active, string Enabled)> units,
+        string? systemdError)
     {
-        var mine = all.Where(c => def.Kind == UnitKinds.Dockerweb
-                ? c.Name == def.ContainerName || PathEquals(c.WorkingDir, def.Path)
-                : PathEquals(c.WorkingDir, def.Path))
-            .OrderBy(c => c.Name, StringComparer.Ordinal)
-            .ToList();
+        var mine = all.Where(c => Owns(def, c)).OrderBy(c => c.Name, StringComparer.Ordinal).ToList();
 
         // One-shot containers that finished fine (init, migrations) are shown but do not make a unit "partial".
         var services = mine.Where(c => !c.Completed).ToList();
@@ -123,13 +131,30 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         else if (mine.Any(c => c.Health == "starting")) health = "starting";
         else if (mine.Any(c => c.Health == "healthy")) health = "healthy";
 
-        var (active, enabled) = units.GetValueOrDefault(def.SystemdUnit, ("unknown", ""));
+        var (active, enabled) = units.GetValueOrDefault(def.SystemdUnit, ("unknown", "unknown"));
         var lastBackup = Backups(def).Select(b => b.CreatedAt).Max();
         var containers = mine.Select(c => new ContainerInfo(c.Name, c.Completed ? "completed" : c.State, c.Health, c.Image, c.StartedAt,
             string.IsNullOrEmpty(c.ImageVersion) ? null : c.ImageVersion)).ToList();
         return new UnitSummary(def.Kind, def.Name, def.Hostname, def.Profile, def.SystemdUnit,
-            string.IsNullOrEmpty(enabled) ? "not-found" : enabled, active, stateText, health, containers, lastBackup, null);
+            string.IsNullOrEmpty(enabled) ? "not-found" : enabled, active, stateText, health, containers, lastBackup, TwinNote(def, all) ?? systemdError);
     }
+
+    /// <summary>
+    /// Whether the container belongs to the unit: it was started from the unit's directory, or it is the stage's container
+    /// by its name - unless it was started from the directory of another stage with the same STAGENAME.
+    /// </summary>
+    public static bool Owns(UnitDef def, DockerContainer c) =>
+        PathEquals(c.WorkingDir, def.Path)
+        || def.Kind == UnitKinds.Dockerweb && c.Name == def.ContainerName && !def.Twins.Any(t => PathEquals(c.WorkingDir, t));
+
+    /// <summary>Why nothing may be done with this stage: its container is that of another stage with the same STAGENAME. Null: all fine.</summary>
+    public static string? TakenByTwin(UnitDef def, IReadOnlyList<DockerContainer> all) =>
+        def.Twins.FirstOrDefault(t => all.Any(c => c.Name == def.ContainerName && PathEquals(c.WorkingDir, t))) is { } owner
+            ? $"container {def.ContainerName} belongs to the stage in {owner}: both have the same STAGENAME in their .env - give one of them its own"
+            : null;
+
+    private static string? TwinNote(UnitDef def, IReadOnlyList<DockerContainer> all) =>
+        def.Twins.Count == 0 ? null : TakenByTwin(def, all) ?? $"same STAGENAME in the .env as {string.Join(", ", def.Twins)}: only one of these stages can run";
 
     private static bool PathEquals(string? a, string b) =>
         a is not null && string.Equals(a.TrimEnd('/'), b.TrimEnd('/'), StringComparison.Ordinal);
@@ -169,10 +194,12 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
         "\"Health\":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}," +
         "\"Image\":{{json .Config.Image}},\"StartedAt\":{{json .State.StartedAt}}," +
         "\"WorkingDir\":{{json (index .Config.Labels \"com.docker.compose.project.working_dir\")}}," +
+        "\"OneOff\":{{json (index .Config.Labels \"com.docker.compose.oneoff\")}}," +
         "\"ExitCode\":{{json .State.ExitCode}},\"Restart\":{{json .HostConfig.RestartPolicy.Name}}," +
         // The container's labels include those of its image.
         "\"ImageId\":{{json .Image}},\"ImageVersion\":{{json (index .Config.Labels \"org.opencontainers.image.version\")}}}";
 
+    /// <summary>All containers of the host except those of "docker compose run"; throws when docker does not (completely) answer.</summary>
     public async Task<IReadOnlyList<DockerContainer>> ContainersAsync(CancellationToken ct)
     {
         var ids = await runner.RunAsync("docker", ["ps", "-aq", "--no-trunc"], QueryTimeout, ct: ct);
@@ -184,13 +211,28 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
             .Where(id => id.Length is >= 12 and <= 64 && id.All(char.IsAsciiHexDigitLower)).ToArray();
         if (idList.Length == 0) return [];
         var inspect = await runner.RunAsync("docker", ["inspect", "--format", InspectFormat, .. idList], QueryTimeout, ct: ct);
-        // A container removed between ps and inspect makes inspect exit 1 but still print the others.
-        var list = ParseContainers(inspect.Output);
-        if (list.Count == 0 && !inspect.Ok) throw new InvalidOperationException("docker inspect failed: " + inspect.Output.Trim());
-        return list;
+        // A container removed between ps and inspect makes inspect exit 1 but still print the others. With any other error
+        // containers may be missing in the answer that do run: they would count as down.
+        if (!inspect.Ok && (inspect.TimedOut || !OnlyGoneContainers(inspect.Output, idList.Length)))
+            throw new InvalidOperationException("docker inspect failed: " +
+                string.Join(" | ", Lines(inspect.Output).Where(l => l[0] != '{').DefaultIfEmpty("incomplete answer").TakeLast(3)));
+        return ParseContainers(inspect.Output);
     }
 
-    /// <summary>Parses the lines written with <see cref="InspectFormat"/>; other lines (stderr) are skipped.</summary>
+    private static string[] Lines(string output) => output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    private static bool OnlyGoneContainers(string output, int asked)
+    {
+        var lines = Lines(output).Where(l => !l.StartsWith("WARNING", StringComparison.OrdinalIgnoreCase)).ToList();
+        var gone = lines.Count(l => l.Contains("no such object", StringComparison.OrdinalIgnoreCase) || l.Contains("no such container", StringComparison.OrdinalIgnoreCase));
+        var printed = lines.Count(l => l[0] == '{');
+        return gone + printed == lines.Count && gone + printed >= asked;
+    }
+
+    /// <summary>
+    /// Parses the lines written with <see cref="InspectFormat"/>; other lines (stderr) are skipped, and so are the containers
+    /// of "docker compose run": they are no part of the unit, and one that ended with an error does not make it down.
+    /// </summary>
     public static IReadOnlyList<DockerContainer> ParseContainers(string output)
     {
         var list = new List<DockerContainer>();
@@ -202,7 +244,7 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
                 using var doc = JsonDocument.Parse(line);
                 var c = doc.RootElement;
                 var name = Text(c, "Name")?.TrimStart('/');
-                if (string.IsNullOrEmpty(name)) continue;
+                if (string.IsNullOrEmpty(name) || string.Equals(Text(c, "OneOff"), "true", StringComparison.OrdinalIgnoreCase)) continue;
                 DateTimeOffset? started = DateTimeOffset.TryParse(Text(c, "StartedAt"), System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.AssumeUniversal, out var sa) && sa.Year > 2000 ? sa : null;
                 var workingDir = Text(c, "WorkingDir");
@@ -221,12 +263,25 @@ public sealed class HostInventory(AgentState state, IProcessRunner runner)
             e.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     }
 
-    public async Task<IReadOnlyDictionary<string, (string Active, string Enabled)>> SystemdAsync(IReadOnlyList<string> unitNames, CancellationToken ct)
+    /// <summary>
+    /// The state of the units in systemd. With an <c>Error</c> systemctl failed or did not answer. The state of a unit that is
+    /// missing here is unknown, which must not be taken for "not active".
+    /// </summary>
+    public async Task<(IReadOnlyDictionary<string, (string Active, string Enabled)> Units, string? Error)> SystemdAsync(IReadOnlyList<string> unitNames, CancellationToken ct)
     {
-        var result = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
-        if (unitNames.Count == 0) return result;
-        var r = await runner.RunAsync("systemctl", ["show", "--property=Id,ActiveState,UnitFileState", "--", .. unitNames.Select(u => u + ".service")], QueryTimeout, ct: ct);
-        return ParseSystemdShow(r.Output);
+        if (unitNames.Count == 0) return (new Dictionary<string, (string, string)>(), null);
+        var r = await runner.RunAsync("systemctl", ["show", "--property=Id,ActiveState,UnitFileState", "--", .. unitNames.Select(u => u + ".service")], SystemdTimeout, ct: ct);
+        if (!r.Ok) return (new Dictionary<string, (string, string)>(), "systemctl show failed: " + Lines(r.Output).LastOrDefault($"exit {r.ExitCode}"));
+        return (ParseSystemdShow(r.Output), null);
+    }
+
+    /// <summary>The state of one unit in systemd right now (active, inactive, failed, activating, ...); null when systemd does not say.</summary>
+    public async Task<string?> ActiveStateAsync(UnitDef def, CancellationToken ct)
+    {
+        // Exits with 3 for everything that is not active: only the word counts.
+        var r = await runner.RunAsync("systemctl", ["is-active", def.SystemdUnit + ".service"], SystemdTimeout, ct: ct);
+        var state = r.Output.Trim();
+        return !r.TimedOut && state is "active" or "reloading" or "refreshing" or "inactive" or "failed" or "activating" or "deactivating" or "maintenance" ? state : null;
     }
 
     public static Dictionary<string, (string Active, string Enabled)> ParseSystemdShow(string output)

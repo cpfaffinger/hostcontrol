@@ -120,8 +120,9 @@ public sealed class ImageUpdate
     public string? ToVersion { get; set; }
     public string? ToDigest { get; set; }
     /// <summary>
-    /// updated, current, rolled-back, failed or skipped (see ImageUpdateOutcome); compose also pending, held, partial
-    /// (see ComposeUpdateOutcome) and running while the hub follows the job.
+    /// running while the hub follows the job, then updated, current, rolled-back, rollback-failed, failed or skipped (see
+    /// ImageUpdateOutcome; skipped also when an update of "Alle aktualisieren" could not be started); compose also
+    /// pending, held and partial (see ComposeUpdateOutcome).
     /// </summary>
     public string Result { get; set; } = "";
     /// <summary>auto (nightly by the hub) or manual.</summary>
@@ -132,6 +133,7 @@ public sealed class ImageUpdate
     public DateTimeOffset? FinishedAt { get; set; }
     public string? Detail { get; set; }
 
+    /// <summary>Nothing to explain: the pages show <see cref="Detail"/> for the other results.</summary>
     public bool Success => Result is "updated" or "current" or "pending" or "running";
 }
 

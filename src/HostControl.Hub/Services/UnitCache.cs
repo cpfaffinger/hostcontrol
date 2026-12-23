@@ -40,7 +40,7 @@ public static class HubStartup
 public sealed class UnitCache(IServiceScopeFactory scopes, IHostApplicationLifetime lifetime, ILogger<UnitCache> log)
 {
     /// <summary>How long one fetch waits for an agent. A dead agent behind Cloudflare can take far longer to fail.</summary>
-    public static readonly TimeSpan AgentWait = TimeSpan.FromSeconds(8);
+    public TimeSpan AgentWait { get; internal set; } = TimeSpan.FromSeconds(8);
     // A failed fetch waits up to twice AgentWait (one retry after a timeout).
 
     private readonly ConcurrentDictionary<Guid, UnitSnapshot> _snapshots = new();
@@ -115,7 +115,14 @@ public sealed class UnitCache(IServiceScopeFactory scopes, IHostApplicationLifet
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
                 timeout.CancelAfter(AgentWait);
-                r = await agents.GetAsync(server, "v1/units", ProtocolJson.Default.ListUnitSummary, timeout.Token);
+                try
+                {
+                    r = await agents.GetAsync(server, "v1/units", ProtocolJson.Default.ListUnitSummary, timeout.Token);
+                }
+                catch (OperationCanceledException) when (!lifetime.ApplicationStopping.IsCancellationRequested)
+                {
+                    r = AgentResult<List<UnitSummary>>.Fail(0, "agent did not answer in time");
+                }
                 lifetime.ApplicationStopping.ThrowIfCancellationRequested();
                 if (r.Ok || !timeout.IsCancellationRequested) break;
                 if (attempt == 1) log.LogInformation("unit list of {Server}: no answer within {Seconds} s, trying once more", server.Name, AgentWait.TotalSeconds);

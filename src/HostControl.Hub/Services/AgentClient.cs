@@ -6,8 +6,14 @@ using HostControl.Protocol;
 
 namespace HostControl.Hub.Services;
 
+/// <param name="Status">
+/// The agent's own HTTP status, proven by its signature; <see cref="NotFromAgent"/> for an answer that is not the
+/// agent's (a proxy, a rejected request), 0 when nothing answered.
+/// </param>
 public sealed record AgentResult<T>(bool Ok, int Status, T? Value, string? Error)
 {
+    public const int NotFromAgent = StatusCodes.Status502BadGateway;
+
     public static AgentResult<T> Fail(int status, string error) => new(false, status, default, error);
 }
 
@@ -50,6 +56,9 @@ public sealed class AgentClient(IHttpClientFactory httpFactory, IHubSigningKey k
     private async Task<AgentResult<T>> SendAsync<T>(Server server, HttpMethod method, string path, byte[]? body, JsonTypeInfo<T> type, CancellationToken ct)
     {
         if (server.AgentPublicKeyPem is null) return AgentResult<T>.Fail(0, "server is not enrolled yet");
+        // An order is not cut short because the browser that gave it leaves: the agent may already carry it out, and
+        // its answer belongs into the audit log. The client's timeout still ends it.
+        if (method != HttpMethod.Get) ct = CancellationToken.None;
 
         var (hubKey, keyId) = await keys.ActiveAsync(ct);
         var uri = new Uri(new Uri(server.AgentUrl.TrimEnd('/') + "/"), path.TrimStart('/'));
@@ -79,6 +88,9 @@ public sealed class AgentClient(IHttpClientFactory httpFactory, IHubSigningKey k
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
+            // The caller gave up (a closed browser tab): that says nothing about the agent, and callers keep a result
+            // for everybody.
+            ct.ThrowIfCancellationRequested();
             log.LogWarning("agent {Server}: {Method} {Path} failed: {Message}", server.Name, method, path, ex.Message);
             return AgentResult<T>.Fail(0, ex is TaskCanceledException ? "agent did not answer in time" : $"agent unreachable: {ex.Message}");
         }
@@ -87,9 +99,10 @@ public sealed class AgentClient(IHttpClientFactory httpFactory, IHubSigningKey k
         if (!VerifyResponse(server, response, nonce, payload, out var why))
         {
             // Unsigned answers come from the proxy or from a rejected request; show their text, never trust their data.
-            var text = TryError(payload) ?? $"HTTP {status}";
+            // Nor their status: a proxy's 404 would read as "the agent does not know this job".
+            var text = TryError(payload) is { } error ? $"{error} (HTTP {status})" : $"HTTP {status}, not from the agent";
             log.LogWarning("agent {Server}: {Method} {Path} unsigned/invalid response ({Why}): {Text}", server.Name, method, path, why, text);
-            return AgentResult<T>.Fail(status, status is >= 200 and < 300 ? $"response signature invalid ({why})" : text);
+            return AgentResult<T>.Fail(AgentResult<T>.NotFromAgent, status is >= 200 and < 300 ? $"response signature invalid ({why})" : text);
         }
 
         if (status is < 200 or >= 300) return AgentResult<T>.Fail(status, TryError(payload) ?? $"HTTP {status}");

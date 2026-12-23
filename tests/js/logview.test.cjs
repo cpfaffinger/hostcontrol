@@ -49,5 +49,17 @@ expect('segments access', L.segments(lines[0].msg, 200).map(p => p[0]), [null, '
 expect('segments req', L.segments(lines[0].msg, 200)[1][1], 'GET /');
 expect('segments joined', L.segments(lines[1].msg, 404).map(p => p[1]).join(''), lines[1].msg);
 expect('segments plain', L.segments('hello', null), [[null, 'hello']]);
+// Long lines (a payload in one line) must not freeze the page: each of these took seconds with a quadratic pattern.
+expect('level in a long line', L.classify('Warning: ' + 'x'.repeat(100000)).level, 'warn');
+expect('deprecation inside a word', L.classify('(node:1) FastifyDeprecationWarning x').level, 'warn');
+expect('level of a long access line', L.classify(`1.2.3.4 - - [04/Dec/2026:21:17:44 +0100] "GET /?${'x'.repeat(50000)} HTTP/1.1" 502 1 "-" "M"`), { level: 'error', status: 502 });
+expect('level of a long JSON line', L.classify(`{"level":50,"msg":"${'x'.repeat(50000)}"}`).level, 'error');
+const long = { word: 'a'.repeat(64000), words: 'abc '.repeat(16000), quotes: '"A '.repeat(20000), request: '"GET ' + 'a '.repeat(30000), path: '"GET /' + 'a-'.repeat(32000), slashes: '/a'.repeat(32000), brackets: 'a a a ['.repeat(9000), spaces: ' '.repeat(64000) + 'a' };
+for (const [name, msg] of Object.entries(long)) {
+  const start = process.hrtime.bigint();
+  L.parse(msg); L.segments(msg, 200);
+  const ms = Number(process.hrtime.bigint() - start) / 1e6;
+  if (ms > 200) { bad++; console.log('FAIL', `long line of ${name}: ${ms.toFixed(0)} ms`); }
+}
 console.log(`${cases.length - bad}/${cases.length} ok; container of #7: ${lines[6].container}; time: ${L.formatTime(lines[0].time)}`);
 process.exit(bad ? 1 : 0);

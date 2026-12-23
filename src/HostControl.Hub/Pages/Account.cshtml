@@ -29,7 +29,7 @@
                         </div>
                         @if (Model.Passkeys.Count > 1)
                         {
-                            <form method="post" asp-page-handler="Delete" class="inline confirm-form" data-confirm="Passkey @p.Name entfernen?">
+                            <form method="post" asp-page-handler="Delete" class="inline confirm-form" data-confirm="Passkey @p.Name entfernen? Alle anderen Sitzungen deines Kontos werden beendet.">
                                 <input type="hidden" name="id" value="@Convert.ToBase64String(p.CredentialId)" />
                                 <button type="submit" class="btn sm icon ghost" aria-label="Passkey @p.Name entfernen">
                                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
@@ -39,7 +39,7 @@
                     </div>
                 }
             </div>
-            <div class="card-foot">Der letzte Passkey lässt sich nicht entfernen. Bei Verlust aller Geräte erzeugt ein Admin einen Einmal-Code.</div>
+            <div class="card-foot">Einen Passkey entfernen meldet das Konto auf allen anderen Geräten ab; Abmelden beendet alle Sitzungen, auch die auf diesem Gerät. Der letzte Passkey lässt sich nicht entfernen. Bei Verlust aller Geräte erzeugt ein Admin einen Einmal-Code.</div>
         </section>
 
         <section class="card pad">

@@ -23,6 +23,10 @@ public sealed record MonitorSnapshot(MonitorStatus? Status, string? Error, DateT
 public sealed class MonitorCache
 {
     private readonly ConcurrentDictionary<Guid, MonitorSnapshot> _items = new();
+    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _gates = new();
+
+    /// <summary>Held while the settings of a server are read, changed and saved (see <see cref="MonitorService.ChangeAsync"/>).</summary>
+    internal SemaphoreSlim Gate(Guid server) => _gates.GetOrAdd(server, _ => new SemaphoreSlim(1, 1));
 
     public MonitorSnapshot? Get(Guid server) => _items.TryGetValue(server, out var s) ? s : null;
 
@@ -37,6 +41,22 @@ public sealed class MonitorCache
 /// <summary>Reads and changes the monitors of the agents; shared by the server page, the API and the CLI.</summary>
 public sealed class MonitorService(AgentClient agents, MonitorCache cache, AuditService audit, IOptions<HubOptions> options)
 {
+    /// <summary>
+    /// What became of a change: the agent's new status, or an error. <c>Refused</c>: the settings themselves are not
+    /// acceptable (sending them again is pointless), as opposed to an agent that could not be reached.
+    /// </summary>
+    public readonly record struct SaveResult(MonitorStatus? Status, string? Error, bool Refused = false)
+    {
+        /// <summary>For pages that only show the text.</summary>
+        public void Deconstruct(out MonitorStatus? status, out string? error) => (status, error) = (Status, Error);
+    }
+
+    /// <summary>What became of a test mail; <c>Refused</c> as in <see cref="SaveResult"/> (e.g. no recipient).</summary>
+    public readonly record struct MailResult(bool Ok, string Text, bool Refused = false)
+    {
+        public void Deconstruct(out bool ok, out string text) => (ok, text) = (Ok, Text);
+    }
+
     /// <summary>The agent's monitor status; null with an error text when the agent cannot tell (also for agents older than API 3).</summary>
     public async Task<(MonitorStatus? Status, string? Error)> GetAsync(Server server, CancellationToken ct)
     {
@@ -51,12 +71,50 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
         return (null, error);
     }
 
+    /// <summary>Replaces all settings on the agent. To change a part of them, use <see cref="ChangeAsync"/>.</summary>
+    public async Task<SaveResult> SaveAsync(Server server, MonitorSettings settings, string auditDetail, CancellationToken ct, string? user = null)
+    {
+        var gate = cache.Gate(server.Id);
+        await gate.WaitAsync(ct);
+        try
+        {
+            return await StoreAsync(server, settings, auditDetail, ct, user);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
     /// <summary>
-    /// Saves new settings on the agent. Fills in the default recipients and sender when the monitor is on without any.
-    /// <c>Refused</c>: the agent rejected the settings themselves (as opposed to not being reachable).
+    /// Reads the settings, changes them and saves them, one change per server at a time: the agent only takes complete
+    /// settings, so of two changes that started from the same ones the second would undo the first.
+    /// <paramref name="change"/> returns the new settings, or null with the reason why not.
     /// </summary>
-    public async Task<(MonitorStatus? Status, string? Error, bool Refused)> SaveAsync(Server server, MonitorSettings settings, string auditDetail, CancellationToken ct,
-        string? user = null)
+    public async Task<SaveResult> ChangeAsync(Server server, Func<MonitorSettings, (MonitorSettings? Settings, string? Error)> change,
+        Func<MonitorSettings, string> auditDetail, CancellationToken ct, string? user = null)
+    {
+        var gate = cache.Gate(server.Id);
+        await gate.WaitAsync(ct);
+        try
+        {
+            var (status, error) = await GetAsync(server, ct);
+            if (status is null) return new SaveResult(null, error);
+            var (settings, refusal) = change(status.Settings);
+            return settings is null ? new SaveResult(null, refusal, Refused: true) : await StoreAsync(server, settings, auditDetail(settings), ct, user);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>Changes what applies to all units of the server (the form on its page); the checks of the units stay.</summary>
+    public Task<SaveResult> SaveServerAsync(Server server, ServerValues values, CancellationToken ct) =>
+        ChangeAsync(server, s => (WithServerValues(s, values), null), s => $"{(s.Enabled ? "an" : "aus")}, alle {s.IntervalSeconds / 60} min", ct);
+
+    /// <summary>Fills in the default recipients and sender when the monitor is on without any, and sends the settings.</summary>
+    private async Task<SaveResult> StoreAsync(Server server, MonitorSettings settings, string auditDetail, CancellationToken ct, string? user)
     {
         var o = options.Value;
         if (settings.Enabled && settings.MailTo is not { Count: > 0 } && o.MonitorMailToList.Count > 0) settings = settings with { MailTo = o.MonitorMailToList };
@@ -65,9 +123,9 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
         // What the agent stored (it normalizes the list), else what was sent.
         var mail = (r.Value?.Settings.MailTo ?? settings.MailTo) is { Count: > 0 } to ? string.Join(", ", to) : "–";
         await audit.WriteAsync("monitor-settings", r.Ok, server: server.Name, detail: r.Ok ? $"{auditDetail}; Mail an {mail}" : r.Error, user: user);
-        if (!r.Ok || r.Value is null) return (null, r.Error ?? "Agent nicht erreichbar", r.Status == 400);
+        if (!r.Ok || r.Value is null) return new SaveResult(null, r.Error ?? "Agent nicht erreichbar", r.Status == 400);
         cache.Set(server.Id, r.Value);
-        return (r.Value, null, false);
+        return new SaveResult(r.Value, null);
     }
 
     /// <summary>Takes the checks of the old cron script into the settings (an existing check of the same unit is replaced) and switches the monitor on.</summary>
@@ -97,8 +155,7 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
             return (TakeOver.Unmapped, text);
         }
         var checks = $"{legacy.Checks.Count} {(legacy.Checks.Count == 1 ? "Prüfung" : "Prüfungen")}";
-        var merged = MergeLegacy(status.Settings, legacy);
-        var (_, error, _) = await SaveAsync(server, merged, $"aus dem alten Skript übernommen: {checks}", ct, user);
+        var (_, error) = await ChangeAsync(server, s => (MergeLegacy(s, legacy), null), _ => $"aus dem alten Skript übernommen: {checks}", ct, user);
         if (error is not null)
         {
             await audit.WriteAsync("monitor-takeover", false, server: server.Name, detail: "Einstellungen nicht gespeichert: " + error, user: user);
@@ -125,15 +182,14 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
     /// Saves the monitoring of one unit: its check replaces the old one, everything else stays. A unit that only
     /// does what the server's default says gets no entry of its own.
     /// </summary>
-    public async Task<(MonitorStatus? Status, string? Error)> SaveUnitAsync(Server server, string unit, UnitCheck check, CancellationToken ct, string? user = null)
-    {
-        var (status, error) = await GetAsync(server, ct);
-        if (status is null) return (null, error);
-        var (settings, buildError) = WithUnit(status.Settings, unit, check);
-        if (settings is null) return (null, buildError);
-        var (saved, saveError, _) = await SaveAsync(server, settings, $"{unit}: {Describe(check)}", ct, user);
-        return (saved, saveError);
-    }
+    public Task<SaveResult> SaveUnitAsync(Server server, string unit, UnitCheck check, CancellationToken ct, string? user = null) =>
+        ChangeAsync(server, s => WithUnit(s, unit, check), _ => $"{unit}: {Describe(check)}", ct, user);
+
+    /// <summary>Removes the check of a unit that the server no longer has; refused when there is none.</summary>
+    public Task<SaveResult> RemoveCheckAsync(Server server, string unit, CancellationToken ct) =>
+        ChangeAsync(server, s => s.Checks?.Any(c => c.Unit == unit) == true
+            ? (s with { Checks = s.Checks.Where(c => c.Unit != unit).ToList() }, null)
+            : (null, $"unit {unit} not found"), _ => $"{unit}: Prüfung entfernt (Unit gibt es nicht mehr)", ct);
 
     /// <summary>How one unit is checked: by its containers, by URLs (all must answer 2xx), or not at all.</summary>
     public sealed record UnitCheck(string Mode, IReadOnlyList<string> Urls, bool AutoRestart);
@@ -218,12 +274,12 @@ public sealed class MonitorService(AgentClient agents, MonitorCache cache, Audit
 
     public void Forget(Guid server) => cache.Forget(server);
 
-    public async Task<(bool Ok, string Text)> TestMailAsync(Server server, string? to, CancellationToken ct)
+    public async Task<MailResult> TestMailAsync(Server server, string? to, CancellationToken ct)
     {
         var r = await agents.TestMailAsync(server, to, ct);
         var text = r.Ok ? r.Value?.Error ?? "" : r.Error ?? "Agent nicht erreichbar";
         await audit.WriteAsync("monitor-test-mail", r.Ok, server: server.Name, detail: text);
-        return (r.Ok, text);
+        return new MailResult(r.Ok, text, r.Status == 400);
     }
 }
 
@@ -280,7 +336,7 @@ public sealed class MonitorRefreshService(IServiceScopeFactory scopes, IOptions<
             var monitors = scope.ServiceProvider.GetRequiredService<MonitorService>();
             var (status, _) = await monitors.GetAsync(server, token);
             if (status is null) return;
-            if (status.Events.Count > 0) await ImportEventsAsync(db, scope.ServiceProvider.GetRequiredService<AuditService>(), server, status.Events);
+            await ImportEventsAsync(db, scope.ServiceProvider.GetRequiredService<AuditService>(), server, status.Events);
             if (options.Value.MonitorTakeOverLegacy && status.Legacy is { CronActive: true }
                 && (!_takeOverTried.TryGetValue(server.Id, out var tried) || DateTimeOffset.UtcNow - tried > TakeOverRetry))
             {
@@ -294,18 +350,38 @@ public sealed class MonitorRefreshService(IServiceScopeFactory scopes, IOptions<
 
     internal static async Task ImportEventsAsync(HubDbContext db, AuditService audit, Server server, IReadOnlyList<MonitorEvent> events)
     {
+        if (events.Count == 0)
+        {
+            // The agent has no event file (any more): its next event is number 1.
+            if (server.MonitorEventId is null) return;
+            server.MonitorEventId = null;
+            await db.SaveChangesAsync();
+            return;
+        }
+        // The database keeps microseconds, the agent's times are finer.
+        var tolerance = TimeSpan.FromMilliseconds(1);
+        async Task<List<AuditEntry>> LoggedAsync(DateTimeOffset from, DateTimeOffset to)
+        {
+            var (min, max) = (from - tolerance, to + tolerance);
+            return await db.Audit.AsNoTracking().Where(a => a.User == "monitor" && a.Server == server.Name && a.At >= min && a.At <= max).ToListAsync();
+        }
+        bool IsLogged(List<AuditEntry> logged, MonitorEvent e) =>
+            logged.Any(a => a.Action == "monitor-" + e.Type && (a.At - e.At).Duration() <= tolerance && a.Unit == UnitOf(e));
+
         var last = server.MonitorEventId ?? 0;
-        // The agent lost its event file (new installation): start over with what it has now.
-        if (events[^1].Id < last) last = 0;
+        // The agent lost its event file and counts from 1 again: the newest number is smaller than the last one seen, or
+        // the counter has caught up and the event with that number is another one than the one in the log.
+        if (events[^1].Id < last || events.FirstOrDefault(e => e.Id == last) is { } seen && !IsLogged(await LoggedAsync(seen.At, seen.At), seen)) last = 0;
         var fresh = events.Where(e => e.Id > last).OrderBy(e => e.Id).ToList();
         if (fresh.Count == 0) return;
-        foreach (var e in fresh)
-        {
-            var slash = e.Unit.IndexOf('/');
-            await audit.WriteAsync("monitor-" + e.Type, e.Type is "restarted" or "recovered", server: server.Name,
-                unit: slash > 0 ? e.Unit : null, detail: e.Text, user: "monitor", at: e.At);
-        }
+        // A list read from the start can hold events that are in the log already (server enrolled again, same file).
+        var known = await LoggedAsync(fresh.Min(e => e.At), fresh.Max(e => e.At));
+        foreach (var e in fresh.Where(e => !IsLogged(known, e)))
+            audit.Add("monitor-" + e.Type, e.Type is "restarted" or "recovered", server: server.Name, unit: UnitOf(e), detail: e.Text, user: "monitor", at: e.At);
         server.MonitorEventId = fresh[^1].Id;
+        // Entries and number together: a hub that stops in between must not write them again.
         await db.SaveChangesAsync();
     }
+
+    private static string? UnitOf(MonitorEvent e) => e.Unit.IndexOf('/') > 0 ? e.Unit : null;
 }

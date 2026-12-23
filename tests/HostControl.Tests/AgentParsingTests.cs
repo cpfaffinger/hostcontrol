@@ -111,7 +111,7 @@ public sealed class AgentParsingTests
     [Fact]
     public void A_one_shot_container_that_exited_with_0_is_completed_not_down()
     {
-        // chargeglobe on cweb2: data-init and db-extensions run once at start and exit 0.
+        // data-init and db-extensions run once at start and exit 0.
         var list = HostInventory.ParseContainers("""
             {"Name":"/cg-web-1","State":"running","Health":null,"Image":"web","StartedAt":"2026-12-05T03:00:00Z","WorkingDir":"/etc/docker/compose/cg","ExitCode":0,"Restart":"unless-stopped"}
             {"Name":"/cg-data-init-1","State":"exited","Health":null,"Image":"init","StartedAt":"2026-12-05T03:00:00Z","WorkingDir":"/etc/docker/compose/cg","ExitCode":0,"Restart":"no"}

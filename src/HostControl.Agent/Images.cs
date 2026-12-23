@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using HostControl.Protocol;
 
 namespace HostControl.Agent;
@@ -10,6 +12,12 @@ public sealed record ImageOptions(string Dir)
     public TimeSpan HealthTimeout { get; init; } = TimeSpan.FromSeconds(180);
 
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// How long a container without a health check must run without a restart before it counts as fine: many crash
+    /// only seconds after the start (missing setting, failed migration).
+    /// </summary>
+    public TimeSpan StablePeriod { get; init; } = TimeSpan.FromSeconds(20);
 
     public TimeSpan PullTimeout { get; init; } = TimeSpan.FromMinutes(20);
 
@@ -56,41 +64,83 @@ public static class ImageRef
         }
         return null;
     }
+
+    /// <summary>One spelling for references docker treats alike: postgres, postgres:latest and docker.io/library/postgres:latest.</summary>
+    public static string Normalize(string reference)
+    {
+        var r = reference;
+        foreach (var prefix in new[] { "docker.io/", "library/" })
+            if (r.StartsWith(prefix, StringComparison.Ordinal)) r = r[prefix.Length..];
+        return IsPinned(r) || r != Repository(r) ? r : r + ":latest";
+    }
+
+    public static bool Same(string a, string b) => string.Equals(Normalize(a), Normalize(b), StringComparison.Ordinal);
+
+    /// <summary>name@sha256:... names one image for ever; there is no tag that could move or be put back.</summary>
+    public static bool IsPinned(string reference) => reference.Contains('@');
+}
+
+/// <summary>
+/// Tells when a container without a health check has settled: running with the same start time and restart count for a
+/// whole period. A look alone says nothing, a crash often comes seconds after the start.
+/// </summary>
+internal sealed class Settling(TimeSpan period)
+{
+    private readonly Dictionary<string, (string Start, DateTimeOffset Since)> _seen = new(StringComparer.Ordinal);
+
+    public bool Done(string container, string? startedAt, int restarts)
+    {
+        var start = $"{startedAt} {restarts}";
+        var now = DateTimeOffset.UtcNow;
+        if (!_seen.TryGetValue(container, out var seen) || seen.Start != start) _seen[container] = seen = (start, now);
+        return now - seen.Since >= period;
+    }
 }
 
 /// <summary>
 /// The images of the dockerweb stages: what each one runs, and the image update (pull the stage's tag, recreate the
 /// container when the image changed, wait for healthy, otherwise put the old image back). This replaces
 /// dockerweb-update on the host, which docker-housekeeping runs every night (<see cref="LegacyImageUpdater"/>).
+/// <para>
+/// A tag is shared by all units of the host, and whatever it names is installed by the next "docker compose up" of any
+/// of them (restart, monitor, reboot). So an update that is not applied, or rolled back, never leaves its image under
+/// the tag (<see cref="PutBackAsync"/>), and jobs that move the same tag wait for each other (<see cref="LockAsync"/>).
+/// <see cref="ComposeOperations"/> follows the same rules with the methods here.
+/// </para>
 /// </summary>
-public sealed class ImageOperations(HostInventory inventory, IProcessRunner runner, JobManager jobs, ImageOptions options)
+public sealed partial class ImageOperations(HostInventory inventory, IProcessRunner runner, JobManager jobs, ImageOptions options)
 {
     private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan ComposeTimeout = TimeSpan.FromMinutes(10);
 
-    /// <summary>One small JSON object per image and line (see <see cref="HostInventory.InspectFormat"/> for why).</summary>
-    internal const string ImageFormat =
-        "{\"Id\":{{json .Id}},\"RepoDigests\":{{json .RepoDigests}}," +
-        "\"Version\":{{json (index .Config.Labels \"org.opencontainers.image.version\")}}," +
-        "\"Created\":{{json (index .Config.Labels \"org.opencontainers.image.created\")}}}";
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
 
-    public sealed record ImageInfo(string Id, IReadOnlyList<string> RepoDigests, string? Version, DateTimeOffset? Created);
+    /// <summary>An image on this host. <paramref name="Digest"/> is its registry digest where the image store itself knows it (containerd).</summary>
+    public sealed record ImageInfo(string Id, IReadOnlyList<string> RepoDigests, string? Version, DateTimeOffset? Created, string? Digest = null);
+
+    /// <summary>A container of the unit being updated, as it was before: the reference it was created from and the image it can go back to.</summary>
+    public sealed record UnitImage(string Container, string Reference, string ImageId);
 
     public async Task<IReadOnlyList<StageImage>> StagesAsync(CancellationToken ct)
     {
         var stages = inventory.Discover().Where(d => d.Kind == UnitKinds.Dockerweb).ToList();
         if (stages.Count == 0) return [];
         var containers = await inventory.ContainersAsync(ct);
-        var mine = stages.ToDictionary(s => s.Name, s => containers.FirstOrDefault(c => c.Name == s.ContainerName));
+        // The container of a copied stage directory with the same STAGENAME belongs to the stage it was started from.
+        var mine = stages.ToDictionary(s => s.Name, s => containers.FirstOrDefault(c => c.Name == s.ContainerName
+            && !stages.Any(o => o.Path != s.Path && ComposeOperations.SamePath(c.WorkingDir, o.Path))));
         var ids = mine.Values.Select(c => c?.ImageId).Where(id => !string.IsNullOrEmpty(id)).Distinct().Cast<string>().ToList();
         var images = await InspectImagesAsync(ids, ct);
-        return stages.Select(s =>
+        var result = new List<StageImage>();
+        foreach (var s in stages)
         {
             var c = mine[s.Name];
             var image = c?.ImageId is { } id ? images.GetValueOrDefault(id) : null;
-            return new StageImage(s.Name, s.ContainerName!, c?.Image, c?.ImageId, ImageRef.DigestFor(c?.Image, image?.RepoDigests),
-                image?.Version ?? c?.ImageVersion, image?.Created, AutoUpdate(s), MinAge(s), c?.State ?? "missing", s.Profile);
-        }).ToList();
+            var digest = c?.ImageId is { Length: > 0 } running ? await DigestAsync(c.Name, running, c.Image, image, ct) : null;
+            result.Add(new StageImage(s.Name, s.ContainerName!, c?.Image, c?.ImageId, digest,
+                image?.Version ?? c?.ImageVersion, image?.Created, AutoUpdate(s), MinAge(s), c?.State ?? "missing", s.Profile));
+        }
+        return result;
     }
 
     public static bool AutoUpdate(UnitDef stage) =>
@@ -99,18 +149,38 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
     public static string? MinAge(UnitDef stage) =>
         stage.Env.GetValueOrDefault("DOCKERWEB_UPDATE_MIN_AGE") is { Length: > 0 } v ? v.Trim() : null;
 
-    public async Task<Dictionary<string, ImageInfo>> InspectImagesAsync(IReadOnlyList<string> refs, CancellationToken ct)
+    // ---- images and tags ----
+
+    /// <summary>
+    /// The whole document of an image. Not a template with the single fields: docker evaluates it on its typed answer
+    /// only when every field exists there under that name (.Id is called .ID) and else on the raw JSON, where the
+    /// labels of an image without any (postgres, redis) are "no entry for key", exit 1.
+    /// </summary>
+    private const string ImageFormat = "{{json .}}";
+
+    /// <summary>The images with these ids; ids docker does not know are left out.</summary>
+    public async Task<Dictionary<string, ImageInfo>> InspectImagesAsync(IReadOnlyList<string> ids, CancellationToken ct)
     {
         var result = new Dictionary<string, ImageInfo>(StringComparer.Ordinal);
-        if (refs.Count == 0) return result;
-        var r = await runner.RunAsync("docker", ["image", "inspect", "--format", ImageFormat, .. refs], QueryTimeout, ct: ct);
-        var parsed = ParseImages(r.Output);
-        // Asked by id or by reference: map both to the answer, in the order asked.
-        for (var i = 0; i < refs.Count && i < parsed.Count; i++) result[refs[i]] = parsed[i];
-        foreach (var image in parsed) result.TryAdd(image.Id, image);
+        if (ids.Count == 0) return result;
+        var r = await runner.RunAsync("docker", ["image", "inspect", "--format", ImageFormat, .. ids], QueryTimeout, ct: ct);
+        foreach (var image in ParseImages(r.Output)) result.TryAdd(image.Id, image);
         return result;
     }
 
+    /// <summary>What a reference (or id) names on this host. Neither image nor error: nothing, it does not exist.</summary>
+    public async Task<(ImageInfo? Image, string? Error)> InspectAsync(string reference, CancellationToken ct)
+    {
+        var r = await runner.RunAsync("docker", ["image", "inspect", "--format", ImageFormat, reference], QueryTimeout, ct: ct);
+        if (ParseImages(r.Output).FirstOrDefault() is { } image) return (image, null);
+        return (null, r.Output.Contains("no such image", StringComparison.OrdinalIgnoreCase) ? null : Reason(r));
+    }
+
+    private static string Reason(ProcResult r) =>
+        r.TimedOut ? "docker does not answer"
+        : r.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? $"exit {r.ExitCode}";
+
+    /// <summary>Parses the lines written with <see cref="ImageFormat"/>; other lines (stderr) are skipped.</summary>
     public static List<ImageInfo> ParseImages(string output)
     {
         var list = new List<ImageInfo>();
@@ -126,9 +196,11 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
                 var digests = e.TryGetProperty("RepoDigests", out var d) && d.ValueKind == JsonValueKind.Array
                     ? d.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
                     : [];
-                DateTimeOffset? created = DateTimeOffset.TryParse(Text(e, "Created"), System.Globalization.CultureInfo.InvariantCulture,
+                var labels = Object(Object(e, "Config"), "Labels");
+                DateTimeOffset? created = DateTimeOffset.TryParse(Text(labels, "org.opencontainers.image.created"), System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.AssumeUniversal, out var c) ? c : null;
-                list.Add(new ImageInfo(id, digests, Text(e, "Version") is { Length: > 0 } v ? v : null, created));
+                list.Add(new ImageInfo(id, digests, Text(labels, "org.opencontainers.image.version") is { Length: > 0 } v ? v : null, created,
+                    Text(Object(e, "Descriptor"), "digest")));
             }
             catch (JsonException)
             {
@@ -137,9 +209,177 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
         }
         return list;
 
+        static JsonElement Object(JsonElement e, string property) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(property, out var v) ? v : default;
+
         static string? Text(JsonElement e, string property) =>
-            e.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     }
+
+    /// <summary>
+    /// The registry digest of the image a container runs. On hosts with the containerd image store docker forgets the
+    /// repo digest once the tag has moved on, but the image id is that digest there. (The ids of the old store are
+    /// digests of the image config, which no registry knows; it keeps the repo digest.)
+    /// </summary>
+    private async Task<string?> DigestAsync(string container, string imageId, string? reference, ImageInfo? image, CancellationToken ct) =>
+        ImageRef.DigestFor(reference, image?.RepoDigests) ?? image?.Digest
+        ?? (image is null && await ManifestAsync(container, ct) is not null ? imageId : null);
+
+    /// <summary>The platform manifest a container runs; only the containerd image store knows it.</summary>
+    private async Task<string?> ManifestAsync(string container, CancellationToken ct)
+    {
+        var r = await runner.RunAsync("docker", ["inspect", "-f", "{{with .ImageManifestDescriptor}}{{index . \"digest\"}}{{end}}", container], QueryTimeout, ct: ct);
+        return r.Ok && r.Output.Trim() is { } digest && digest.StartsWith("sha256:", StringComparison.Ordinal) ? digest : null;
+    }
+
+    private string? _platform;
+
+    /// <summary>
+    /// Whether a container really runs other content than the image its reference names, when the ids differ. With the
+    /// containerd image store an id is the digest of the manifest or of the index around it, so the same build can have
+    /// two ids (one with provenance attestations, one without). Then the platform manifests are the same, or at least
+    /// layers and config: that is not an update and must not recreate the container every night.
+    /// </summary>
+    public async Task<bool> DiffersAsync(string container, string imageId, string reference, string tagId, CancellationToken ct)
+    {
+        if (await ManifestAsync(container, ct) is { } manifest)
+        {
+            _platform ??= (await runner.RunAsync("docker", ["version", "-f", "{{.Server.Os}}/{{.Server.Arch}}"], QueryTimeout, ct: ct)) is { Ok: true } v ? v.Output.Trim() : "";
+            if (_platform.Length > 0)
+            {
+                var tag = await runner.RunAsync("docker", ["image", "inspect", "--platform", _platform, "-f", "{{.Id}}", reference], QueryTimeout, ct: ct);
+                if (tag.Ok && tag.Output.Trim() == manifest) return false;
+            }
+        }
+        const string fingerprint = "{{.RootFS.Layers}}|{{.Config.Entrypoint}}|{{.Config.Cmd}}|{{.Config.Env}}|{{.Config.WorkingDir}}|{{.Config.User}}|" +
+                                   "{{.Config.ExposedPorts}}|{{.Config.Volumes}}|{{.Config.Healthcheck}}|{{.Config.Labels}}";
+        var a = await runner.RunAsync("docker", ["image", "inspect", "-f", fingerprint, imageId], QueryTimeout, ct: ct);
+        var b = await runner.RunAsync("docker", ["image", "inspect", "-f", fingerprint, tagId], QueryTimeout, ct: ct);
+        return !(a.Ok && b.Ok && a.Output.Trim().Length > 0 && a.Output.Trim() == b.Output.Trim());
+    }
+
+    /// <summary>
+    /// Takes the references for one job, from before its pull to its end: another job that moves the same tag would
+    /// remember, test or put back the wrong image. Always in the same order, so two jobs cannot block each other.
+    /// </summary>
+    public async Task<IDisposable> LockAsync(IEnumerable<string> references, Action<string> append, CancellationToken ct)
+    {
+        var held = new Held();
+        try
+        {
+            foreach (var reference in references.Select(ImageRef.Normalize).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+            {
+                var gate = _locks.GetOrAdd(reference, _ => new SemaphoreSlim(1, 1));
+                if (!gate.Wait(0, CancellationToken.None))
+                {
+                    append($"[hostcontrol] waiting for another update that uses {reference}");
+                    await gate.WaitAsync(ct);
+                }
+                held.Gates.Add(gate);
+            }
+            return held;
+        }
+        catch
+        {
+            held.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class Held : IDisposable
+    {
+        public readonly List<SemaphoreSlim> Gates = [];
+
+        public void Dispose()
+        {
+            foreach (var gate in Gates) gate.Release();
+            Gates.Clear();
+        }
+    }
+
+    /// <summary>docker tag; null when it worked, else what is wrong. A failure must never pass for a rollback.</summary>
+    public async Task<string?> TagAsync(string source, string target, Action<string>? append, CancellationToken ct)
+    {
+        append?.Invoke($"$ docker tag {source} {target}");
+        var r = await runner.RunAsync("docker", ["tag", source, target], QueryTimeout, onLine: append, ct: ct);
+        return r.Ok ? null : $"docker tag {source} {target}: {Reason(r)}";
+    }
+
+    [GeneratedRegex("[^a-z0-9]+")]
+    private static partial Regex NotInName();
+
+    /// <summary>The own tag an image is kept under during the update of a service.</summary>
+    public static string KeepName(UnitDef unit, string service) =>
+        "hostcontrol-rollback/" + NotInName().Replace($"{unit.Kind}-{unit.Name}-{service}".ToLowerInvariant(), "-").Trim('-');
+
+    /// <summary>
+    /// The image a container can go back to, kept as <paramref name="keepAs"/>: a rebuild that takes its tag away can
+    /// make docker (containerd image store) forget the image even though the container runs it. When that has happened
+    /// already, the image its tag names now is as good if it has the same content. Null: there is no way back.
+    /// </summary>
+    public async Task<string?> RollbackImageAsync(string container, string imageId, string reference, string keepAs, CancellationToken ct)
+    {
+        var id = (await InspectAsync(imageId, ct)).Image?.Id;
+        if (id is null && (await InspectAsync(reference, ct)).Image is { } tag && !await DiffersAsync(container, imageId, reference, tag.Id, ct)) id = tag.Id;
+        return id is not null && await TagAsync(id, keepAs, null, ct) is null ? id : null;
+    }
+
+    /// <summary>Removes the tags images were kept under. By force: docker otherwise refuses the last tag of an image in use; that one stays.</summary>
+    public async Task ForgetAsync(IReadOnlyCollection<string> kept, CancellationToken ct)
+    {
+        if (kept.Count > 0) await runner.RunAsync("docker", ["image", "rm", "-f", .. kept], QueryTimeout, ct: ct);
+    }
+
+    /// <summary>
+    /// Points a tag whose new image was not applied at what the next "compose up" may start: the image all containers
+    /// of the host with this reference run, or, when they run different ones, what it named <paramref name="before"/>
+    /// the job, or, when it named nothing, the image of the unit's own containers. Null when that worked, or when there
+    /// is nothing to put back.
+    /// </summary>
+    public async Task<string?> PutBackAsync(string reference, string? before, IReadOnlyList<UnitImage> own, Action<string> append, CancellationToken ct)
+    {
+        var others = await OthersAsync(reference, own.Select(o => o.Container).ToList(), append, ct);
+        var inUse = others is null ? null : own.Where(o => ImageRef.Same(o.Reference, reference)).Select(o => o.ImageId).Concat(others).Distinct().ToList();
+        // A new reference whose pull failed names nothing, and the old image must not get its name: the next unit of the
+        // host that asks for it would start that image instead of pulling.
+        if (before is null && inUse is [] && (await InspectAsync(reference, ct)).Image is null) return null;
+        // Services that ran different images under other names have no common image one reference could name.
+        var mine = own.Select(o => o.ImageId).Distinct().ToList() is [var only] ? only : null;
+        return await PointAsync(reference, [inUse is [var one] ? one : null, before, .. inUse ?? [], mine], append, ct);
+    }
+
+    /// <summary>Images of the host's other containers created from this reference, the most used first; null when docker does not tell.</summary>
+    private async Task<List<string>?> OthersAsync(string reference, IReadOnlyList<string> own, Action<string> append, CancellationToken ct)
+    {
+        try
+        {
+            return (await inventory.ContainersAsync(ct)).Where(c => c.ImageId is { Length: > 0 } && c.Image.Length > 0 && !own.Contains(c.Name) && ImageRef.Same(c.Image, reference))
+                .GroupBy(c => c.ImageId!).OrderByDescending(g => g.Count()).Select(g => g.Key).ToList();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The containers of the unit are done already: this must not turn into the outcome of the job.
+            append("[hostcontrol] " + ex.Message);
+            return null;
+        }
+    }
+
+    /// <summary>Points a tag at the first of these images that still exists; null when it names it now (or there is none to choose).</summary>
+    public async Task<string?> PointAsync(string reference, IEnumerable<string?> images, Action<string> append, CancellationToken ct)
+    {
+        if (ImageRef.IsPinned(reference)) return null;
+        var now = (await InspectAsync(reference, ct)).Image?.Id;
+        string? error = null;
+        foreach (var id in images.Where(i => !string.IsNullOrEmpty(i)).Distinct())
+        {
+            if (id == now) return null;
+            error = await TagAsync(id!, reference, append, ct);
+            if (error is null) return null;
+        }
+        return error is null ? null : $"{reference} could not be put back ({error})";
+    }
+
+    // ---- the update of a stage ----
 
     /// <summary>Starts the image update of a stage as a job; null when a job of the stage is running.</summary>
     public JobInfo? Update(UnitDef stage, ImageUpdateRequest? order = null) =>
@@ -148,7 +388,7 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
             ImageUpdateOutcome outcome;
             try
             {
-                outcome = await RunUpdateAsync(stage, append, ct);
+                outcome = await RunUpdateAsync(stage, order ?? new ImageUpdateRequest(), append, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -158,54 +398,106 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
             return outcome.Result is "updated" or "current" ? 0 : 1;
         });
 
-    private async Task<ImageUpdateOutcome> RunUpdateAsync(UnitDef stage, Action<string> append, CancellationToken ct)
+    private sealed record StageContainer(string ImageId, string State, string Service, string Reference, string? Version, string Created, string StartedAt,
+        int RestartCount, string? Health)
+    {
+        public bool Healthy => State == "running" && Health != "unhealthy";
+    }
+
+    private async Task<StageContainer?> ContainerAsync(string name, CancellationToken ct)
+    {
+        var r = await runner.RunAsync("docker", ["inspect", "-f",
+            "{{.Image}}|{{.State.Status}}|{{index .Config.Labels \"com.docker.compose.service\"}}|{{.Config.Image}}|" +
+            "{{index .Config.Labels \"org.opencontainers.image.version\"}}|{{.Created}}|{{.State.StartedAt}}|{{.RestartCount}}|" +
+            "{{if .State.Health}}{{.State.Health.Status}}{{end}}", name], QueryTimeout, ct: ct);
+        var p = r.Output.Trim().Split('|');
+        if (!r.Ok || p.Length < 9) return null;
+        return new StageContainer(p[0], p[1], p[2].Length > 0 ? p[2] : "web", p[3], p[4].Length > 0 ? p[4] : null, p[5], p[6],
+            int.TryParse(p[7], out var n) ? n : 0, p[8].Length > 0 ? p[8] : null);
+    }
+
+    private async Task<ImageUpdateOutcome> RunUpdateAsync(UnitDef stage, ImageUpdateRequest order, Action<string> append, CancellationToken ct)
     {
         var container = stage.ContainerName!;
-        var inspect = await runner.RunAsync("docker", ["inspect", "-f",
-            "{{.Image}}|{{.State.Status}}|{{index .Config.Labels \"com.docker.compose.service\"}}|{{.Config.Image}}", container], QueryTimeout, ct: ct);
-        var parts = inspect.Output.Trim().Split('|');
-        if (!inspect.Ok || parts.Length < 4)
-            return Skipped(null, $"container {container} does not exist - start the stage first");
-        var (oldId, state, service, created) = (parts[0], parts[1], parts[2].Length > 0 ? parts[2] : "web", parts[3]);
-        if (state != "running") return Skipped(created, $"container {container} is {state} - start the stage first");
+        if (await ContainerAsync(container, ct) is not { } c) return Skipped(null, $"container {container} does not exist - start the stage first");
+        // One in a restart loop is not stopped: the new image may be what repairs it.
+        if (c.State is not ("running" or "restarting")) return Skipped(c.Reference, $"container {container} is {c.State} - start the stage first");
 
         // The tag the stage asks for now (DOCKERWEB_TAG in its .env may have changed since the container was created).
         // Not "config --images <service>": that also lists the images of the services it depends on, in random order.
         var config = await runner.RunAsync("docker", ["compose", "config", "--format", "json"], QueryTimeout, workDir: stage.Path, ct: ct);
-        var reference = (config.Ok ? ComposeOperations.ServiceImage(config.Output, service) : null) ?? created;
+        var reference = (config.Ok ? ComposeOperations.ServiceImage(config.Output, c.Service) : null) ?? c.Reference;
+        if (order.Reference is { Length: > 0 } ordered && !ImageRef.Same(ordered, reference))
+            return Skipped(reference, $"the update was ordered for {ordered}, but the stage asks for {reference} now - restart the stage to change over");
 
-        var old = (await InspectImagesAsync([oldId], ct)).GetValueOrDefault(oldId);
-        var (fromVersion, fromDigest) = (old?.Version, ImageRef.DigestFor(reference, old?.RepoDigests));
-        append($"[hostcontrol] {stage.Key} runs {fromVersion ?? oldId[..Math.Min(19, oldId.Length)]}");
+        using var exclusive = await LockAsync([reference], append, ct);
+        var before = (await InspectAsync(reference, ct)).Image?.Id;
+        var old = (await InspectAsync(c.ImageId, ct)).Image;
+        var (fromVersion, fromDigest) = (old?.Version ?? c.Version, await DigestAsync(container, c.ImageId, reference, old, ct));
+        append($"[hostcontrol] {stage.Key} runs {fromVersion ?? c.ImageId[..Math.Min(19, c.ImageId.Length)]}");
 
-        append($"$ docker pull {reference}");
-        var pull = await runner.RunAsync("docker", ["pull", reference], options.PullTimeout, onLine: append, ct: ct);
-        if (!pull.Ok) return Outcome("failed", null, null, pull.TimedOut ? "docker pull timed out" : "docker pull failed");
-
-        var fresh = (await InspectImagesAsync([reference], ct)).GetValueOrDefault(reference);
-        if (fresh is null) return Outcome("failed", null, null, $"image {reference} not found after the pull");
-        var (toVersion, toDigest) = (fresh.Version, ImageRef.DigestFor(reference, fresh.RepoDigests));
-        if (fresh.Id == oldId)
+        string[] kept = [KeepName(stage, c.Service) + ":latest", KeepName(stage, c.Service) + ":before"];
+        var rollback = await RollbackImageAsync(container, c.ImageId, c.Reference, kept[0], ct);
+        if (before is not null && before != rollback) await TagAsync(before, kept[1], null, ct);
+        UnitImage[] own = [new(container, c.Reference, rollback ?? c.ImageId)];
+        try
         {
-            append($"[hostcontrol] {reference} is unchanged - nothing to do");
-            return Outcome("current", toVersion, toDigest, null);
-        }
+            var source = order.Digest is { Length: > 0 } digest ? $"{ImageRef.Repository(reference)}@{digest}" : reference;
+            append($"$ docker pull {source}");
+            var pull = await runner.RunAsync("docker", ["pull", source], options.PullTimeout, onLine: append, ct: ct);
+            if (!pull.Ok) return await NotAppliedAsync(pull.TimedOut ? "docker pull timed out" : "docker pull failed: " + Reason(pull));
 
-        append($"[hostcontrol] {fromVersion ?? "?"} → {toVersion ?? "?"}: recreating {container}");
-        var problem = await RecreateAsync(stage, service, container, append, ct);
-        if (problem is null)
+            var (fresh, error) = await InspectAsync(source, ct);
+            if (fresh is null) return await NotAppliedAsync(error is null ? $"image {source} not found after the pull" : $"image {source} cannot be read: {error}");
+            var (toVersion, toDigest) = (fresh.Version, order.Digest is { Length: > 0 } exact ? exact : ImageRef.DigestFor(reference, fresh.RepoDigests) ?? fresh.Digest);
+            if (fresh.Id == c.ImageId)
+            {
+                append($"[hostcontrol] {source} is what {container} runs - nothing to do");
+                return Outcome("current", toVersion, toDigest, order.KeepTag ? await KeepTagAsync(fresh.Id) : await PutBackAsync(reference, before, own, append, ct));
+            }
+            if (rollback is null && c.Healthy)
+                return await NotAppliedAsync($"no rollback image for {container}: docker does not have the image it runs any more - restart the stage to get the one {c.Reference} names");
+            if (source != reference && await TagAsync(source, reference, append, ct) is { } failed) return await NotAppliedAsync(failed);
+
+            append($"[hostcontrol] {fromVersion ?? "?"} → {toVersion ?? "?"}: recreating {container}");
+            var problem = await RecreateAsync(stage, c, container, append, ct);
+            if (problem is null)
+            {
+                append($"[hostcontrol] {container} is healthy with {toVersion ?? reference}");
+                return Outcome("updated", toVersion, toDigest, order.KeepTag ? await KeepTagAsync(fresh.Id) : null);
+            }
+
+            // Back to the image that ran before; the tag has to name it while compose recreates the container.
+            append($"[hostcontrol] {problem} - rolling back to {fromVersion ?? c.ImageId}");
+            var after = rollback is null ? "docker does not have the old image any more" : await TagAsync(rollback, reference, append, ct);
+            after ??= await RecreateAsync(stage, c, container, append, ct);
+            append(after is null ? $"[hostcontrol] {container} runs the old image again" : $"[hostcontrol] after the rollback: {after}");
+            var tag = await PutBackAsync(reference, before, own, append, ct);
+            return Outcome(after is null ? "rolled-back" : "rollback-failed", toVersion, toDigest,
+                problem + (after is null ? "" : $"; after the rollback: {after}") + (tag is null ? "" : "; " + tag));
+
+            // The digest stays out of a "failed": nothing is known about the image itself.
+            async Task<ImageUpdateOutcome> NotAppliedAsync(string why) =>
+                Outcome("failed", null, null, await PutBackAsync(reference, before, own, append, ct) is { } left ? $"{why}; {left}" : why);
+
+            // The other stages still wait for this image: their tag must not name it yet, also when it did so before the
+            // job (after an update by an older agent or a pull by hand). What they all run is right for them in any case,
+            // also when that is the new image: with several updates ordered at the same time nobody waits after the last one.
+            async Task<string?> KeepTagAsync(string id)
+            {
+                var others = await OthersAsync(reference, [container], append, ct) ?? [];
+                List<string?> waiting = others is [var one] ? one == id ? [] : [one, before] : [before, .. others];
+                waiting.RemoveAll(w => w is null || w == id);
+                if (await PointAsync(reference, [.. waiting, id], append, ct) is { } left) return left;
+                return waiting.Count > 0
+                    ? $"{reference} names the image of the other stages of this host, as they still wait for the new one; until they get it, a restart of this stage starts that one, too"
+                    : null;
+            }
+        }
+        finally
         {
-            append($"[hostcontrol] {container} is healthy with {toVersion ?? reference}");
-            return Outcome("updated", toVersion, toDigest, null);
+            await ForgetAsync(kept, ct);
         }
-
-        // Back to the image that ran before: the tag points at it again, so a later restart keeps it as well.
-        append($"[hostcontrol] {problem} - rolling back to {fromVersion ?? oldId}");
-        append($"$ docker tag {oldId} {reference}");
-        await runner.RunAsync("docker", ["tag", oldId, reference], QueryTimeout, onLine: append, ct: ct);
-        var after = await RecreateAsync(stage, service, container, append, ct);
-        append(after is null ? $"[hostcontrol] {container} runs the old image again" : $"[hostcontrol] after the rollback: {after}");
-        return Outcome("rolled-back", toVersion, toDigest, problem + (after is null ? "" : $"; after the rollback: {after}"));
 
         ImageUpdateOutcome Outcome(string result, string? version, string? digest, string? detail) =>
             new(result, reference, fromVersion, fromDigest, version, digest, detail);
@@ -214,21 +506,21 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
     private static ImageUpdateOutcome Skipped(string? reference, string why) => new("skipped", reference, null, null, null, null, why);
 
     /// <summary>Recreates the stage's container with the image its tag points at; null when it got healthy, else what is wrong.</summary>
-    private async Task<string?> RecreateAsync(UnitDef stage, string service, string container, Action<string> append, CancellationToken ct)
+    private async Task<string?> RecreateAsync(UnitDef stage, StageContainer before, string container, Action<string> append, CancellationToken ct)
     {
-        append($"$ docker compose up -d --no-deps {service}  (in {stage.Path})");
-        var up = await runner.RunAsync("docker", ["compose", "up", "-d", "--no-deps", service], ComposeTimeout, workDir: stage.Path, onLine: append, ct: ct);
+        append($"$ docker compose up -d --no-deps {before.Service}  (in {stage.Path})");
+        var up = await runner.RunAsync("docker", ["compose", "up", "-d", "--no-deps", before.Service], ComposeTimeout, workDir: stage.Path, onLine: append, ct: ct);
         if (!up.Ok) return $"docker compose up failed (exit {up.ExitCode})";
         var deadline = DateTimeOffset.UtcNow + options.HealthTimeout;
-        var last = "missing";
+        var settling = new Settling(options.StablePeriod);
         while (true)
         {
-            var r = await runner.RunAsync("docker", ["inspect", "-f", "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}", container],
-                QueryTimeout, ct: ct);
-            last = r.Ok && r.Output.Trim() is { Length: > 0 } s ? s : "missing";
-            if (last is "healthy" or "running") return null;
-            if (last is "exited" or "dead") return $"container {container} {last}";
-            if (DateTimeOffset.UtcNow >= deadline) return $"container {container} not healthy after {options.HealthTimeout.TotalSeconds:0} s ({last})";
+            var c = await ContainerAsync(container, ct);
+            if (c is { State: "exited" or "dead" or "restarting" }) return $"container {container} {c.State}";
+            if (c is not null && c.RestartCount > (c.Created == before.Created ? before.RestartCount : 0)) return $"container {container} crashed and was restarted by docker";
+            if (c is { State: "running" } && (c.Health == "healthy" || c.Health is null && settling.Done(container, c.StartedAt, c.RestartCount))) return null;
+            if (DateTimeOffset.UtcNow >= deadline)
+                return $"container {container} not healthy after {options.HealthTimeout.TotalSeconds:0} s ({c?.Health ?? c?.State ?? "missing"})";
             await Task.Delay(options.PollInterval, ct);
         }
     }
@@ -237,9 +529,10 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
 /// <summary>
 /// Switches one phase of docker-housekeeping (/etc/docker-housekeeping.conf, run nightly by cron) off or on again
 /// by its variable (DOCKERWEB_ENABLED, COMPOSE_ENABLED). Off: the existing lines of the variable stay, commented
-/// with a marker, and a line of HostControl sets it to "false". On: exactly that is undone.
+/// with a marker, and a line of HostControl at the end sets it to "false" (bash takes the last one). On: exactly that
+/// is undone.
 /// </summary>
-public static class HousekeepingSwitch
+public static partial class HousekeepingSwitch
 {
     public const string OffMarker = "#hostcontrol-off# ";
     public const string OwnMarker = "#hostcontrol#";
@@ -250,9 +543,8 @@ public static class HousekeepingSwitch
         var value = "auto";
         foreach (var raw in conf.Replace("\r", "").Split('\n'))
         {
-            var line = raw.Trim();
-            if (!line.StartsWith(variable + "=", StringComparison.Ordinal)) continue;
-            var v = line[(variable.Length + 1)..];
+            if (!Assigns(raw, variable)) continue;
+            var v = raw[(raw.IndexOf('=') + 1)..];
             var hash = v.IndexOf(" #", StringComparison.Ordinal);
             if (hash >= 0) v = v[..hash];
             value = v.Trim().Trim('"', '\'').ToLowerInvariant();
@@ -264,22 +556,26 @@ public static class HousekeepingSwitch
     public static bool IsOurs(string conf, string variable) =>
         conf.Replace("\r", "").Split('\n').Any(l => IsOwnLine(l, variable));
 
-    private static bool IsOwnLine(string line, string variable) =>
-        line.TrimStart().StartsWith(variable + "=", StringComparison.Ordinal) && line.Contains(OwnMarker, StringComparison.Ordinal);
+    [GeneratedRegex(@"^\s*(?:export\s+)?(\w+)=")]
+    private static partial Regex Assignment();
+
+    private static bool Assigns(string line, string variable) => Assignment().Match(line) is { Success: true } m && m.Groups[1].Value == variable;
+
+    private static bool IsOwnLine(string line, string variable) => Assigns(line, variable) && line.Contains(OwnMarker, StringComparison.Ordinal);
 
     /// <summary>The config with the phase switched off (or on again); null when nothing changes.</summary>
     public static string? Rewrite(string conf, string variable, string reason, bool enabled)
     {
-        var lines = conf.Replace("\r", "").TrimEnd('\n').Split('\n').ToList();
+        var text = conf.Replace("\r", "").TrimEnd('\n');
+        var lines = text.Length == 0 ? [] : text.Split('\n').ToList();
         var changed = false;
         if (!enabled)
         {
-            if (lines.Any(l => IsOwnLine(l, variable))) return null;
+            // An own line alone is not enough: one that was added behind it (or an edit) switches the phase on again.
+            if (lines.FindLast(l => Assigns(l, variable)) is { } last && IsOwnLine(last, variable) && Value(conf, variable) == "false") return null;
+            lines.RemoveAll(l => IsOwnLine(l, variable));
             for (var i = 0; i < lines.Count; i++)
-            {
-                if (!lines[i].TrimStart().StartsWith(variable + "=", StringComparison.Ordinal)) continue;
-                lines[i] = OffMarker + lines[i];
-            }
+                if (Assigns(lines[i], variable)) lines[i] = OffMarker + lines[i];
             lines.Add($"{variable}=\"false\"   {OwnMarker} {reason}");
             changed = true;
         }
@@ -291,7 +587,7 @@ public static class HousekeepingSwitch
             for (var i = 0; i < lines.Count; i++)
             {
                 if (!lines[i].StartsWith(OffMarker, StringComparison.Ordinal)
-                    || !lines[i][OffMarker.Length..].TrimStart().StartsWith(variable + "=", StringComparison.Ordinal)) continue;
+                    || !Assigns(lines[i][OffMarker.Length..], variable)) continue;
                 lines[i] = lines[i][OffMarker.Length..];
                 changed = true;
             }
@@ -299,15 +595,44 @@ public static class HousekeepingSwitch
         return changed ? string.Join('\n', lines) + "\n" : null;
     }
 
-    /// <summary>Rewrites the config file in place (it keeps owner and mode; it can hold an SMTP password). Null when nothing changed.</summary>
-    public static async Task<(bool Ok, bool Changed, string? Error)> SetAsync(string path, string variable, string reason, bool enabled, CancellationToken ct)
+    /// <summary>
+    /// Rewrites the config file; Changed is false when it says so already. The new file replaces the old one in one step (a crash
+    /// or full disk leaves no half config) and has its owner and mode from the start: it can hold an SMTP password.
+    /// Without a config docker-housekeeping runs with its defaults ("auto"), so switching off creates one, if the
+    /// script is there at all.
+    /// </summary>
+    public static async Task<(bool Ok, bool Changed, string? Error)> SetAsync(ImageOptions options, IProcessRunner runner, string variable, string reason,
+        bool enabled, CancellationToken ct)
     {
-        if (!File.Exists(path)) return (true, false, null);
+        var path = options.HousekeepingConfig;
         try
         {
-            var conf = await File.ReadAllTextAsync(path, ct);
-            if (Rewrite(conf, variable, reason, enabled) is not { } updated) return (true, false, null);
-            await File.WriteAllTextAsync(path, updated, ct);
+            if (!File.Exists(path))
+            {
+                if (enabled || !File.Exists(options.HousekeepingScript)) return (true, false, null);
+                AgentConfig.WriteOwnerOnly(path, Rewrite("", variable, reason, enabled: false)!);
+                return (true, true, null);
+            }
+            path = File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
+            if (Rewrite(await File.ReadAllTextAsync(path, ct), variable, reason, enabled) is not { } updated) return (true, false, null);
+            var temp = path + ".hostcontrol-new";
+            File.Delete(temp);
+            try
+            {
+                // .NET cannot set the owner of a file.
+                var cp = await runner.RunAsync("cp", ["--attributes-only", "--preserve=mode,ownership", path, temp], TimeSpan.FromSeconds(10), ct: ct);
+                if (!cp.Ok) return (false, false, $"{path}: {cp.Output.Trim()}");
+                await using (var file = new FileStream(temp, FileMode.Open, FileAccess.Write))
+                {
+                    await file.WriteAsync(System.Text.Encoding.UTF8.GetBytes(updated), ct);
+                    file.Flush(flushToDisk: true);
+                }
+                File.Move(temp, path, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temp);
+            }
             return (true, true, null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -337,8 +662,9 @@ public sealed class LegacyImageUpdater(IProcessRunner runner, ImageOptions optio
         var updater = File.Exists(options.UpdaterScript);
         // Without the script and its timer there is nothing left to run or to switch on again (removed from the host).
         if (!updater && !timerEnabled) return null;
-        var value = conf is null ? null : Enabled(conf);
-        var active = value is "true" or "yes" or "1" || value is "auto" && updater;
+        // Without a config docker-housekeeping runs with its defaults.
+        var value = conf is not null || File.Exists(options.HousekeepingScript) ? Enabled(conf ?? "") : null;
+        var active = value is "true" or "yes" or "1" or "on" || value is "auto" && updater;
         var ours = conf is not null && HousekeepingSwitch.IsOurs(conf, Variable) || File.Exists(TimerMarker);
         return new LegacyImageUpdaterInfo(active, timerEnabled, ours);
     }
@@ -353,7 +679,7 @@ public sealed class LegacyImageUpdater(IProcessRunner runner, ImageOptions optio
     public async Task<(bool Ok, string Text)> SetAsync(bool enabled, CancellationToken ct)
     {
         var done = new List<string>();
-        var (ok, changed, error) = await HousekeepingSwitch.SetAsync(options.HousekeepingConfig, Variable, Reason, enabled, ct);
+        var (ok, changed, error) = await HousekeepingSwitch.SetAsync(options, runner, Variable, Reason, enabled, ct);
         if (!ok) return (false, error!);
         if (changed) done.Add(enabled ? "docker-housekeeping runs dockerweb-update again" : "dockerweb phase of docker-housekeeping switched off");
 

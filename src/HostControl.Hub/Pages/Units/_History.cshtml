@@ -1,0 +1,17 @@
+@model IReadOnlyList<ImageUpdate>
+@* The last updates of one unit, newest first: a stage with its versions, a compose project with the services that changed. *@
+<ul class="plain-list small">
+    @foreach (var h in Model)
+    {
+        var (tone, text) = Display.ImageResult(h.Result);
+        <li>
+            <span class="badge @tone">@text</span> <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span>
+            @if (h.Kind == UnitKinds.Dockerweb)
+            {
+                <br /><span class="mono xs">@(h.FromVersion ?? Display.ShortDigest(h.FromDigest))@if (h.Result == "updated" || h.ToVersion != null && h.ToVersion != h.FromVersion) { <text> → @(h.ToVersion ?? Display.ShortDigest(h.ToDigest))</text> }</span>
+            }
+            else if (h.Container is not null) { <br /><span class="mono xs">@h.Container</span> }
+            @if (h.Detail is not null && h.Result != "current") { <br /><span class="muted xs wrap-any pre-line">@h.Detail</span> }
+        </li>
+    }
+</ul>

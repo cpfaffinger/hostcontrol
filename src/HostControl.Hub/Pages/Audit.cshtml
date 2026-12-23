@@ -2,13 +2,28 @@
 @model AuditModel
 @{
     ViewData["Title"] = "Protokoll";
+    // Names of the query string, also without a value for an empty field.
+    string Link(long? before) => Microsoft.AspNetCore.WebUtilities.QueryHelpers.AddQueryString("/Audit", new Dictionary<string, string?>
+    {
+        ["user"] = Model.UserFilter, ["server"] = Model.ServerFilter, ["unit"] = Model.UnitFilter, ["action"] = Model.ActionFilter, ["before"] = before?.ToString(),
+    }.Where(p => !string.IsNullOrWhiteSpace(p.Value)));
 }
 <div class="page-head">
     <div>
         <h1>Protokoll</h1>
-        <p class="sub">Wer hat wann was getan · die letzten 500 Einträge</p>
+        <p class="sub">Wer hat wann was getan · neueste zuerst, @AuditModel.PageSize Einträge je Seite</p>
     </div>
 </div>
+<form method="get" action="/Audit" class="card pad" role="search">
+    <div class="fields align-end">
+        <label class="field">Benutzer<input name="user" value="@Model.UserFilter" maxlength="130" placeholder="z. B. monitor, auto" autocomplete="off" autocapitalize="none" /></label>
+        <label class="field">Server<input name="server" value="@Model.ServerFilter" maxlength="63" autocomplete="off" autocapitalize="none" /></label>
+        <label class="field">Unit<input name="unit" value="@Model.UnitFilter" maxlength="140" placeholder="Name oder dockerweb/name" autocomplete="off" autocapitalize="none" /></label>
+        <label class="field">Aktion beginnt mit<input name="action" value="@Model.ActionFilter" maxlength="64" placeholder="z. B. backup-restore" autocomplete="off" autocapitalize="none" /></label>
+        <button type="submit" class="btn primary">Filtern</button>
+        @if (Model.Filtered || Model.Before is not null) { <a class="btn" href="/Audit">Alle anzeigen</a> }
+    </div>
+</form>
 <section class="card clip">
     <div class="rows">
         @foreach (var e in Model.Entries)
@@ -22,6 +37,13 @@
                 </div>
             </div>
         }
-        @if (Model.Entries.Count == 0) { <p class="empty-state">Noch keine Einträge.</p> }
+        @if (Model.Entries.Count == 0) { <p class="empty-state">@(Model.Filtered || Model.Before is not null ? "Keine passenden Einträge." : "Noch keine Einträge.")</p> }
     </div>
+    @if (Model.Older is not null || Model.Before is not null)
+    {
+        <div class="card-foot">
+            @if (Model.Before is not null) { <a href="@Link(null)">Neueste</a> }
+            @if (Model.Older is { } older) { <a href="@Link(older)">Ältere Einträge</a> }
+        </div>
+    }
 </section>

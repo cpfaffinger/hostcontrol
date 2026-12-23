@@ -392,13 +392,16 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
         Assert.True(confirmed.Ok, confirmed.Error);
     }
 
+    /// <summary>The agent rejects with 401 and without its signature, which the hub's client may report as 502 (not from the agent).</summary>
+    private static readonly int[] Rejected = [401, 502];
+
     [Fact]
     public async Task Unknown_hub_key_is_rejected()
     {
         using var stranger = Signing.CreateKey();
         var r = await Client(stranger).GetAsync(_server, "v1/units", ProtocolJson.Default.ListUnitSummary, default);
         Assert.False(r.Ok);
-        Assert.Equal(401, r.Status);
+        Assert.Contains(r.Status, Rejected);
         Assert.Contains("unknown hub key", r.Error);
     }
 
@@ -417,7 +420,9 @@ public sealed class AgentRoundTripTests : IAsyncLifetime
     {
         var wrongAudience = new Server { Id = Guid.NewGuid(), Name = "x", AgentUrl = _server.AgentUrl, AgentPublicKeyPem = _server.AgentPublicKeyPem };
         var r = await Client().GetAsync(wrongAudience, "v1/units", ProtocolJson.Default.ListUnitSummary, default);
-        Assert.Equal(401, r.Status);
+        Assert.False(r.Ok);
+        Assert.Contains(r.Status, Rejected);
+        Assert.Contains("invalid signature", r.Error);
     }
 
     [Fact]

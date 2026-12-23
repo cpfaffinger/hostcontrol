@@ -30,7 +30,10 @@ public sealed class UsersModel(UserManager<HubUser> users, UserAdminService admi
         try
         {
             var created = await invites.CreateAsync(name, User.Identity?.Name, Roles.IsValid(role) ? role! : Roles.Viewer);
-            await audit.WriteAsync("user-invite", true, detail: $"{created.User.UserName} ({role ?? "bestehend"})");
+            await audit.WriteAsync("user-invite", true, detail: created.Describe());
+            // The form for a new user was filled in with a name that exists: the code is for that user, as they are.
+            if (created.Existing && role is not null && role != created.Role)
+                TempData["Flash"] = $"{created.User.UserName} gibt es schon und bleibt {Roles.Label(created.Role)}. Die Rolle lässt sich in der Liste ändern.";
             TempData["NewCode"] = $"{created.User.UserName}|{Secrets.FormatCode(created.Code)}|{Display.Time(created.ExpiresAt)}";
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
@@ -53,6 +56,10 @@ public sealed class UsersModel(UserManager<HubUser> users, UserAdminService admi
             case UserAdminService.Refusal.LastAdmin:
                 TempData["FlashError"] = "Es muss mindestens einen Admin geben.";
                 return RedirectToPage();
+            case UserAdminService.Refusal.Changed:
+                await audit.WriteAsync("user-role", false, detail: $"{user.UserName} → {role}: {Api.HubApi.ChangedMeanwhile}");
+                TempData["FlashError"] = $"Rolle von {user.UserName} nicht geändert: Der Benutzer wurde gleichzeitig von jemand anderem geändert. Bitte prüfen und erneut versuchen.";
+                return RedirectToPage();
         }
         await audit.WriteAsync("user-role", true, detail: $"{user.UserName} → {role}");
         TempData["Flash"] = $"{user.UserName} ist jetzt {Roles.Label(role)} (gilt ab der nächsten Anmeldung).";
@@ -70,6 +77,10 @@ public sealed class UsersModel(UserManager<HubUser> users, UserAdminService admi
                 return RedirectToPage();
             case UserAdminService.Refusal.LastAdmin:
                 TempData["FlashError"] = "Der letzte Admin kann nicht gelöscht werden.";
+                return RedirectToPage();
+            case UserAdminService.Refusal.Changed:
+                await audit.WriteAsync("user-delete", false, detail: $"{user.UserName}: {Api.HubApi.ChangedMeanwhile}");
+                TempData["FlashError"] = $"{user.UserName} nicht gelöscht: Der Benutzer wurde gleichzeitig von jemand anderem geändert. Bitte prüfen und erneut versuchen.";
                 return RedirectToPage();
         }
         await audit.WriteAsync("user-delete", true, detail: user.UserName);

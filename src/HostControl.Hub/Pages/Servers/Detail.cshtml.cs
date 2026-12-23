@@ -15,15 +15,18 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
     public ServerCompose? Compose { get; private set; }
     public List<ImageUpdate> ComposeHistory { get; private set; } = [];
     public bool ComposeAutoUpdate => options.Value.ComposeAutoUpdate;
+    public bool ComposeDatabaseAutoUpdate => options.Value.ComposeDatabaseAutoUpdate;
     public bool ComposeTakeOverLegacy => options.Value.ComposeTakeOverLegacy;
     public bool ComposeUpdating(string project) => Server is not null && compose.IsRunning(Server.Id, project);
+    /// <summary>Waits for its turn in an "Alle aktualisieren" that is under way.</summary>
+    public bool ComposeQueued(string project) => Server is not null && compose.IsQueued(Server.Id, project);
 
     /// <summary>Last finished run per project (for the list).</summary>
     public Dictionary<string, ImageUpdate> ComposeLast { get; private set; } = new(StringComparer.Ordinal);
 
-    /// <summary>Projects "Alle aktualisieren" would update: running (or partly), no update running.</summary>
+    /// <summary>Projects "Alle aktualisieren" would update: running (or partly), no update running or waiting.</summary>
     public List<ComposeProjectImages> ComposeCandidates =>
-        Compose?.Projects?.Where(p => p.State is "running" or "partial" && !ComposeUpdating(p.Name)).ToList() ?? [];
+        Compose?.Projects?.Where(p => p.State is "running" or "partial" && !ComposeUpdating(p.Name) && !ComposeQueued(p.Name)).ToList() ?? [];
 
     /// <summary>Images of the dockerweb stages (null for a server without agent answer yet).</summary>
     public ServerImages? Images { get; private set; }
@@ -35,9 +38,11 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
 
     public string? ImageHold(StageImageState s) => Server is null ? null : images.AutoHold(Server, s, DateTimeOffset.UtcNow);
     public bool ImageUpdating(string stage) => Server is not null && images.IsRunning(Server.Id, stage);
+    public bool ImageQueued(string stage) => Server is not null && images.IsQueued(Server.Id, stage);
 
-    /// <summary>Stages "Alle aktualisieren" would update: a newer image exists, the container runs, no update is running.</summary>
-    public List<StageImageState> ImageCandidates => Images?.Stages?.Where(s => s.State == "update" && s.Stage.State == "running" && !ImageUpdating(s.Stage.Name)).ToList() ?? [];
+    /// <summary>Stages "Alle aktualisieren" would update: a newer image exists, the container runs (or tries to), no update is running or waiting.</summary>
+    public List<StageImageState> ImageCandidates => Images?.Stages?.Where(s =>
+        s.State == "update" && ImageService.IsUp(s.Stage) && !ImageUpdating(s.Stage.Name) && !ImageQueued(s.Stage.Name)).ToList() ?? [];
 
     public bool CandidatesNeedConfirm => Server is not null && ImageCandidates.Any(s => ProductionRules.IsProduction(Server, s.Stage.Profile));
 
@@ -47,8 +52,14 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
     public int UpdateIntervalMinutes => Math.Max(1, options.Value.AgentUpdateIntervalMinutes);
     public int ProductionUpdateDelayMinutes => Math.Max(0, options.Value.AgentProductionUpdateDelayMinutes);
 
+    /// <summary>What was typed into the monitor form when saving failed; null: show the saved settings.</summary>
+    public MonitorService.ServerValues? MonitorInput { get; private set; }
+
+    /// <summary>Checks of units the server no longer has. They stay in the settings for ever, and no unit page shows them.</summary>
+    public static IReadOnlyList<MonitorCheck> OrphanChecks(MonitorSettings settings, IReadOnlyList<UnitSummary>? unitList) =>
+        unitList is null ? [] : (settings.Checks ?? []).Where(c => unitList.All(u => $"{u.Kind}/{u.Name}" != c.Unit)).ToList();
+
     public Server? Server { get; private set; }
-    public AgentInfo? Info { get; private set; }
     public bool DnsResolves { get; private set; }
     public bool DnsAutomatic => dns.CanCreate;
     public string AgentHost => Server is null ? "" : DnsService.HostOf(Server.AgentUrl);
@@ -86,7 +97,8 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         var todo = ComposeCandidates;
         if (todo.Count == 0)
         {
-            TempData["Flash"] = "Kein laufendes Compose-Projekt zum Aktualisieren.";
+            var busy = Compose.Projects?.Count(p => ComposeUpdating(p.Name) || ComposeQueued(p.Name)) ?? 0;
+            TempData["Flash"] = busy > 0 ? $"Die Updates laufen schon ({busy} {(busy == 1 ? "Projekt" : "Projekte")}); Ergebnis im Verlauf." : "Kein laufendes Compose-Projekt zum Aktualisieren.";
             return Redirect($"/Servers/{id}#compose");
         }
         if (Server.Production && confirm?.Trim() != Server.Name)
@@ -120,7 +132,8 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         var todo = ImageCandidates;
         if (todo.Count == 0)
         {
-            TempData["Flash"] = "Alle Stages haben das neueste Image.";
+            var busy = Images.Stages?.Count(s => ImageUpdating(s.Stage.Name) || ImageQueued(s.Stage.Name)) ?? 0;
+            TempData["Flash"] = busy > 0 ? $"Die Updates laufen schon ({busy} {(busy == 1 ? "Stage" : "Stages")}); Ergebnis im Verlauf." : "Alle Stages haben das neueste Image.";
             return Redirect($"/Servers/{id}#images");
         }
         if (CandidatesNeedConfirm && confirm?.Trim() != Server.Name)
@@ -158,14 +171,14 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         var result = await agents.GetAsync(Server, "v1/info", ProtocolJson.Default.AgentInfo, HttpContext.RequestAborted);
         if (result.Ok && result.Value is { } info)
         {
-            Info = info;
             Server.LastSeenAt = DateTimeOffset.UtcNow;
             Server.LastError = null;
             Server.AgentVersion = info.Version;
             Server.Arch = info.Arch;
             Server.Hostname = info.Hostname;
             updater.Observe(Server, info);
-            TempData["Flash"] = $"Agent antwortet: {info.Hostname}, Version {info.Version}, Uhrzeitabweichung {(info.Now - DateTimeOffset.UtcNow).TotalSeconds:0} s.";
+            TempData["Flash"] = $"Agent antwortet: {info.Hostname}, Version {info.Version}, Uhrzeitabweichung {(info.Now - DateTimeOffset.UtcNow).TotalSeconds:0} s, " +
+                                $"Docker {info.DockerVersion ?? "–"}, Platte {Display.Bytes(info.DiskFreeBytes)} frei von {Display.Bytes(info.DiskTotalBytes)}.";
         }
         else
         {
@@ -174,7 +187,7 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         }
         await db.SaveChangesAsync();
         await audit.WriteAsync("server-check", result.Ok, server: Server.Name, detail: result.Error);
-        return Page();
+        return RedirectToPage(new { id });
     }
 
     /// <summary>Orders the agent to update itself now. The update goes on if it takes longer than this request.</summary>
@@ -271,19 +284,47 @@ public sealed class DetailModel(HubDbContext db, ServerService servers, AgentCli
         if (!Roles.IsAdmin(User)) return Forbid();
         Server = await db.Servers.FindAsync(id);
         if (Server is null) return NotFound();
-        var (status, error) = await monitors.GetAsync(Server, HttpContext.RequestAborted);
-        if (status is null)
-        {
-            TempData["FlashError"] = $"Überwachung nicht geändert: {error}";
-            return RedirectToPage(new { id });
-        }
-        var settings = MonitorService.WithServerValues(status.Settings, values);
-        var (_, saveError, _) = await monitors.SaveAsync(Server, settings,
-            $"{(settings.Enabled ? "an" : "aus")}, alle {settings.IntervalSeconds / 60} min", HttpContext.RequestAborted);
-        TempData[saveError is null ? "Flash" : "FlashError"] = saveError is null
-            ? settings.Enabled ? "Überwachung gespeichert. Der Agent prüft jetzt nach diesen Einstellungen." : "Überwachung ist aus."
-            : $"Überwachung nicht gespeichert: {saveError}";
+        // An emptied number leaves the property at its default, which nobody has asked for.
+        if (!ModelState.IsValid) return await FormAgainAsync("alle Zahlen ausfüllen.");
+        var saved = await monitors.SaveServerAsync(Server, values, HttpContext.RequestAborted);
+        if (saved.Error is not null || saved.Status is null) return await FormAgainAsync(saved.Error);
+        TempData["Flash"] = saved.Status.Settings.Enabled ? "Überwachung gespeichert. Der Agent prüft jetzt nach diesen Einstellungen." : "Überwachung ist aus.";
         return RedirectToPage(new { id });
+
+        // Not a redirect: everything typed would be lost.
+        async Task<IActionResult> FormAgainAsync(string? why)
+        {
+            TempData["FlashError"] = $"Überwachung nicht gespeichert: {why}";
+            MonitorInput = values;
+            await LoadImagesAsync();
+            return Page();
+        }
+    }
+
+    /// <summary>Removes the check of a unit that no longer exists on the server.</summary>
+    public async Task<IActionResult> OnPostRemoveCheckAsync(Guid id, string? unit)
+    {
+        if (!Roles.IsAdmin(User)) return Forbid();
+        Server = await db.Servers.FindAsync(id);
+        if (Server is null) return NotFound();
+        var unitList = await units.GetAsync(id, TimeSpan.FromMinutes(1), HttpContext.RequestAborted);
+        var (status, error) = await monitors.GetAsync(Server, HttpContext.RequestAborted);
+        if (status is null || unitList.Units is null)
+        {
+            TempData["FlashError"] = $"Prüfung nicht entfernt: {error ?? unitList.Error}";
+        }
+        else if (OrphanChecks(status.Settings, unitList.Units).All(c => c.Unit != unit))
+        {
+            // The page was old: the unit is back, or its check is gone already.
+            TempData["FlashError"] = $"Nichts geändert: {unit} gibt es auf {Server.Name}, oder die Prüfung ist schon entfernt.";
+        }
+        else
+        {
+            var settings = status.Settings with { Checks = status.Settings.Checks!.Where(c => c.Unit != unit).ToList() };
+            var (_, saveError, _) = await monitors.SaveAsync(Server, settings, $"{unit}: Prüfung entfernt, Unit gibt es nicht mehr", HttpContext.RequestAborted);
+            TempData[saveError is null ? "Flash" : "FlashError"] = saveError is null ? $"Prüfung für {unit} entfernt." : $"Prüfung nicht entfernt: {saveError}";
+        }
+        return Redirect($"/Servers/{id}#monitor");
     }
 
     /// <summary>Takes the checks of an old monitoring cron script over and switches it off, also when some entries are no unit.</summary>

@@ -6,6 +6,19 @@ window.addEventListener("error", e => {
     window.hcErrors.push(`${e.message} (${String(e.filename || "").split("/").pop().split("?")[0]}:${e.lineno}:${e.colno})`);
 });
 
+// Every background request of the page scripts. After the session has ended fetch follows the redirect to the login page
+// and reports success: go there, instead of showing that page as a log or an old card as current. type: the content type
+// a good answer has. Throws when there is no usable answer; error answers of the hub (r.ok false) are left to the caller.
+window.hcFetch = async (url, type, options) => {
+    const r = await fetch(url, { credentials: "same-origin", ...options });
+    if (r.redirected && new URL(r.url).pathname.toLowerCase() === "/login") {
+        location.assign("/Login?ReturnUrl=" + encodeURIComponent(location.pathname + location.search));
+        throw new Error("Sitzung abgelaufen");
+    }
+    if (r.ok && !(r.headers.get("content-type") ?? "").startsWith(type)) throw new Error("unerwartete Antwort");
+    return r;
+};
+
 (() => {
     "use strict";
 
@@ -124,14 +137,19 @@ window.addEventListener("error", e => {
         });
         const open = remembered();
         serverCards().forEach(card => {
-            const hits = [...card.querySelectorAll(".unit-row")].filter(r => !r.hidden).length;
+            const rows = [...card.querySelectorAll(".unit-row")];
+            const hits = rows.filter(r => !r.hidden).length;
             const chip = card.querySelector(".chip.hits");
             if (isNarrowed) {
+                const named = (card.querySelector("h2")?.textContent ?? "").toLowerCase().includes(q);
                 // A search for the server's own name opens it as well.
-                const nameHit = q !== "" && (card.querySelector("h2")?.textContent ?? "").toLowerCase().includes(q) && current === "all";
+                const nameHit = q !== "" && named && current === "all";
+                // A server that does not answer is a problem itself, whatever its units do.
+                const down = current === "problem" && card.dataset.unreachable === "1" && (named || rows.some(r => r.dataset.search.includes(q)));
+                if (down) visible++;
                 setOpen(card, hits > 0 || nameHit);
-                card.classList.toggle("no-hits", hits === 0 && !nameHit);
-                if (chip) { chip.hidden = false; chip.textContent = hits === 1 ? "1 Treffer" : `${hits} Treffer`; }
+                card.classList.toggle("no-hits", hits === 0 && !nameHit && !down);
+                if (chip) { chip.hidden = down; chip.textContent = hits === 1 ? "1 Treffer" : `${hits} Treffer`; }
             } else {
                 setOpen(card, open.has(card.dataset.server));
                 card.classList.remove("no-hits");
@@ -184,17 +202,22 @@ window.addEventListener("error", e => {
     if (cardsBox) {
         const cards = () => [...cardsBox.querySelectorAll(".server-card[data-server]")];
         const set = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = String(value); };
+        // Same rules as Index.cshtml.cs, Count(), for the first view.
         const recount = () => {
             const rows = [...cardsBox.querySelectorAll(".unit-row")];
             const count = key => rows.filter(r => r.dataset[key] === "1").length;
+            const problems = count("problem") + cards().filter(c => c.dataset.unreachable === "1").length;
             set("units-total", rows.length);
             set("count-all", rows.length);
-            set("count-problem", count("problem"));
+            set("count-problem", problems);
             set("count-stopped", count("stopped"));
             set("kpi-running", count("running"));
+            set("kpi-unknown", count("unknown"));
+            const unknownPart = document.getElementById("kpi-unknown-part");
+            if (unknownPart) unknownPart.hidden = count("unknown") === 0;
             set("kpi-dormant", count("dormant"));
-            set("kpi-problems", count("problem"));
-            document.getElementById("kpi-problems")?.classList.toggle("bad", count("problem") > 0);
+            set("kpi-problems", problems);
+            document.getElementById("kpi-problems")?.classList.toggle("bad", problems > 0);
             set("kpi-connected", cards().filter(c => c.dataset.connected === "1").length);
         };
         const reload = async card => {
@@ -202,12 +225,12 @@ window.addEventListener("error", e => {
             card.dataset.loading = "1";
             card.classList.add("refreshing");
             try {
-                const r = await fetch(cardsBox.dataset.live + encodeURIComponent(card.dataset.server), { credentials: "same-origin" });
-                if (!r.ok) return;
+                const r = await window.hcFetch(cardsBox.dataset.live + encodeURIComponent(card.dataset.server), "text/html");
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const template = document.createElement("template");
                 template.innerHTML = (await r.text()).trim();
                 const fresh = template.content.querySelector(".server-card");
-                if (!fresh) return;
+                if (!fresh) throw new Error("keine Server-Karte");
                 // Keep a group the user opened open.
                 const opened = card.querySelector(".group-toggle[aria-expanded=true]");
                 if (opened) {
@@ -219,7 +242,8 @@ window.addEventListener("error", e => {
                 apply(); // open state and search hits for the new card
                 recount();
             } catch {
-                // offline or the hub restarts: the next round tries again
+                // Offline or the hub restarts: the next round tries again. Until then the card says that it is old.
+                card.classList.add("reload-failed");
             } finally {
                 card.classList.remove("refreshing");
                 card.dataset.loading = "0";
@@ -247,7 +271,7 @@ window.addEventListener("error", e => {
     if (waiting) {
         const check = async () => {
             try {
-                const r = await fetch(waiting.dataset.enrollStatus, { credentials: "same-origin" });
+                const r = await window.hcFetch(waiting.dataset.enrollStatus, "application/json");
                 const data = await r.json();
                 if (data.enrolled) { location.reload(); return; }
             } catch { /* retry */ }

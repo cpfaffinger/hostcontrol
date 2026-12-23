@@ -79,7 +79,7 @@ builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     o.AddPolicy("auth", ctx => RateLimitPartition.GetFixedWindowLimiter(
-        ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        ClientNetwork.Of(ctx.Connection.RemoteIpAddress),
         // One sign-in or device enrollment takes about five requests; several people behind one office address
         // must still get through. Codes and tokens are far too long to guess at this rate.
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 60, Window = TimeSpan.FromMinutes(1) }));
@@ -131,7 +131,6 @@ builder.Services.AddRazorPages(o =>
     o.Conventions.AuthorizePage("/Settings", Roles.AdminPolicy);
     o.Conventions.AllowAnonymousToPage("/Login");
     o.Conventions.AllowAnonymousToPage("/Enroll");
-    o.Conventions.AllowAnonymousToPage("/Error");
     o.Conventions.AllowAnonymousToPage("/Denied");
 });
 
@@ -161,13 +160,7 @@ await using (var scope = app.Services.CreateAsyncScope())
 if (args.FirstOrDefault() == "admin") return await Cli.AdminAsync(app.Services, args.Skip(1).ToArray());
 
 app.UseForwardedHeaders();
-if (!app.Environment.IsDevelopment()) app.UseExceptionHandler("/Error");
-// API callers get JSON, not the error page.
-app.UseWhen(c => c.Request.Path.StartsWithSegments(HubApi.Prefix), a => a.UseExceptionHandler(e => e.Run(async ctx =>
-{
-    ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
-    await ctx.Response.WriteAsJsonAsync(new ErrorResult("internal error in the hub"), ProtocolJson.Default.ErrorResult);
-})));
+HubErrors.Use(app);
 app.Use(async (ctx, next) =>
 {
     var h = ctx.Response.Headers;
@@ -194,6 +187,19 @@ app.MapGet("/healthz", async (HubDbContext db, CancellationToken ct) =>
 InstallEndpoints.Map(app);
 HubApi.Map(app);
 app.MapRazorPages();
+
+// Jobs that were running when the hub stopped: their end belongs into the audit log too.
+app.Lifetime.ApplicationStarted.Register(() => _ = Task.Run(async () =>
+{
+    try
+    {
+        await app.Services.GetRequiredService<JobFollower>().ResumeAsync(app.Lifetime.ApplicationStopping);
+    }
+    catch (Exception ex) when (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+    {
+        app.Logger.LogWarning(ex, "jobs from before the restart are not followed");
+    }
+}));
 
 await app.RunAsync();
 return 0;

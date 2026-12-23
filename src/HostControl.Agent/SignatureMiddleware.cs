@@ -56,7 +56,7 @@ public sealed class StartSecondGate(NonceCache nonces) : IHostedService
 /// Verifies the hub's signature on every /v1 request and signs every /v1 response with the agent key.
 /// Requests without a valid, fresh, unused signature addressed to this server never reach an endpoint.
 /// </summary>
-public sealed class SignatureMiddleware(RequestDelegate next, AgentState state, NonceCache nonces, ILogger<SignatureMiddleware> log)
+public sealed class SignatureMiddleware(RequestDelegate next, AgentState state, NonceCache nonces, UpdateTrial trial, ILogger<SignatureMiddleware> log)
 {
     private const int MaxBodyBytes = 1024 * 1024;
 
@@ -127,24 +127,53 @@ public sealed class SignatureMiddleware(RequestDelegate next, AgentState state, 
         var original = ctx.Response.Body;
         using var buffer = new MemoryStream();
         ctx.Response.Body = buffer;
+        var aborted = ctx.RequestAborted;
+        // Whoever only reads gets an answer while the hub still waits for it: the queries end with this token.
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(aborted);
+        if (HttpMethods.IsGet(ctx.Request.Method))
+        {
+            budget.CancelAfter(state.QueryBudget);
+            ctx.RequestAborted = budget.Token;
+        }
+        string? error = null;
         try
         {
             await next(ctx);
         }
-        catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested)
+        catch (Exception ex) when (aborted.IsCancellationRequested)
+        {
+            log.LogWarning("{Method} {Path}: the caller did not wait for the answer ({Error})", ctx.Request.Method, ctx.Request.Path, ex.Message);
+            return;
+        }
+        catch (Exception ex) when (budget.IsCancellationRequested)
+        {
+            error = ex.Message;
+        }
+        catch (Exception ex)
         {
             // Without this the hub would get an unsigned, empty 500 from Kestrel and could only show "HTTP 500".
             log.LogError(ex, "{Method} {Path} failed", ctx.Request.Method, ctx.Request.Path);
-            ctx.Response.Clear();
-            buffer.SetLength(0);
-            ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
-            ctx.Response.ContentType = "application/json; charset=utf-8";
-            var message = ex.Message.Length > 500 ? ex.Message[..500] : ex.Message;
-            buffer.Write(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new ErrorResult(message), ProtocolJson.Default.ErrorResult));
+            error = ex.Message;
         }
         finally
         {
             ctx.Response.Body = original;
+            ctx.RequestAborted = aborted;
+        }
+        if (budget.IsCancellationRequested && !aborted.IsCancellationRequested)
+        {
+            // Also when the endpoint did answer: with stopped queries it may have taken running containers for missing ones.
+            error = $"docker or systemd did not answer within {state.QueryBudget.TotalSeconds:0} s" + (error is null ? "" : $" ({error})");
+            log.LogWarning("{Method} {Path}: {Error}", ctx.Request.Method, ctx.Request.Path, error);
+        }
+        if (error is not null)
+        {
+            ctx.Response.Clear();
+            buffer.SetLength(0);
+            ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+            ctx.Response.ContentType = "application/json; charset=utf-8";
+            var message = error.Length > 500 ? error[..500] : error;
+            buffer.Write(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new ErrorResult(message), ProtocolJson.Default.ErrorResult));
         }
 
         var bytes = buffer.ToArray();
@@ -155,6 +184,7 @@ public sealed class SignatureMiddleware(RequestDelegate next, AgentState state, 
         ctx.Response.Headers[Signing.HeaderSignature] = rsig;
         ctx.Response.ContentLength = bytes.Length;
         await original.WriteAsync(bytes, ctx.RequestAborted);
+        trial.Confirm(); // the hub reaches this program, so it can also replace it
     }
 
     private async Task Reject(HttpContext ctx, string reason, int status = StatusCodes.Status401Unauthorized)

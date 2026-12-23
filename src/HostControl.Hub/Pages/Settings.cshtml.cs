@@ -9,6 +9,7 @@ namespace HostControl.Hub.Pages;
 public sealed class SettingsModel(SettingsStore store, MailService mail, AuditService audit, IOptions<HubOptions> options) : PageModel
 {
     public IReadOnlyDictionary<string, string> Errors { get; private set; } = new Dictionary<string, string>();
+    // The values the user changed in a form that was not saved; the other fields show what is stored now.
     private Dictionary<string, string?>? _posted;
 
     public string PublicUrl => options.Value.PublicBase;
@@ -16,9 +17,16 @@ public sealed class SettingsModel(SettingsStore store, MailService mail, AuditSe
     public string MailRelay => mail.Describe();
     public IReadOnlyList<string> MailRecipients => mail.Recipients;
 
+    /// <summary>Why nobody is told when a nightly update fails, while automatic updates are on; else null.</summary>
+    public string? WarningsLost => options.Value is { ImageAutoUpdate: false, ComposeAutoUpdate: false } ? null
+        : mail.Problem ?? (mail.Recipients.Count == 0 ? "keine Empfänger eingestellt" : null);
+
     public IEnumerable<SettingDef> In(string section) => SettingsStore.All.Where(d => d.Section == section);
 
-    public string Value(SettingDef d) => _posted is not null && d.Type != SettingType.Secret ? _posted.GetValueOrDefault(d.Key) ?? "" : store.Value(d);
+    public string Value(SettingDef d) => _posted is not null && _posted.TryGetValue(d.Key, out var posted) ? posted ?? "" : store.Value(d);
+
+    /// <summary>Posted along with the form, so saving can tell what the user changed.</summary>
+    public string Original(SettingDef d) => store.Value(d);
 
     public bool Checked(SettingDef d) => Value(d) == "true";
 
@@ -38,12 +46,15 @@ public sealed class SettingsModel(SettingsStore store, MailService mail, AuditSe
             if (def.Type == SettingType.Bool) input[def.Key] = Request.Form.ContainsKey(def.Key) ? "true" : "false";
             else if (Request.Form.TryGetValue(def.Key, out var v)) input[def.Key] = v.ToString();
         }
+        var original = SettingsStore.All.Where(d => Request.Form.ContainsKey("was." + d.Key))
+            .ToDictionary(d => d.Key, d => (string?)Request.Form["was." + d.Key].ToString(), StringComparer.Ordinal);
         var clear = Request.Form["clear"].OfType<string>().ToHashSet(StringComparer.Ordinal);
-        var (changed, errors) = await store.SaveAsync(input, clear, User.Identity?.Name, HttpContext.RequestAborted);
+        var (changed, errors) = await store.SaveAsync(input, clear, User.Identity?.Name, HttpContext.RequestAborted, original);
         if (errors.Count > 0)
         {
             Errors = errors;
-            _posted = input;
+            _posted = SettingsStore.All.Where(d => d.Type != SettingType.Secret && SettingsStore.IsChanged(d, input, original))
+                .ToDictionary(d => d.Key, d => input.GetValueOrDefault(d.Key), StringComparer.Ordinal);
             TempData["FlashError"] = errors.Count == 1 ? "Eine Angabe ist ungültig – nichts gespeichert." : $"{errors.Count} Angaben sind ungültig – nichts gespeichert.";
             return Page();
         }

@@ -31,13 +31,119 @@ public sealed class SelfUpdateOptions
 
     /// <summary>Time between "installed" and the restart, so the hub can still read the finished job.</summary>
     public TimeSpan RestartDelay { get; init; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>Longest download of the program as a whole.</summary>
+    public TimeSpan DownloadTimeout { get; init; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>Longest pause without any data in it: the connection is dead then, although nobody closed it.</summary>
+    public TimeSpan DownloadIdleTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>A new program that has served this long is there to stay (see <see cref="UpdateTrial"/>).</summary>
+    public TimeSpan TrialTime { get; init; } = TimeSpan.FromMinutes(1);
+}
+
+/// <summary>
+/// The first minutes of a program the agent installed itself. "version" has shown that it runs here, but not that it can
+/// serve; if it cannot, systemd would start it for ever and the hub could not reach the host any more. So the previous
+/// program stays next to it (<c>.previous</c>), and a small file (<c>.trial</c>: hash of the new program, number of its
+/// starts) exists until the new one has served for a minute or answered the hub. When it has been started
+/// <see cref="MaxStarts"/> times without getting there, the previous one is put back.
+/// </summary>
+/// <remarks>The file belongs to one program: a restart without an update, or a program installed by hand, is never on trial.</remarks>
+public sealed class UpdateTrial(string program)
+{
+    public const int MaxStarts = 3;
+
+    // Decided when this process starts: the old program still answers requests after it has installed the new one.
+    private volatile bool _running = program.Length > 0 && File.Exists(StatePath(program));
+
+    public static string PreviousPath(string program) => program + ".previous";
+    public static string StatePath(string program) => program + ".trial";
+
+    /// <summary>Keeps the current program and opens the trial of the one that is about to replace it.</summary>
+    internal static void Prepare(string program, string newSha256)
+    {
+        File.Copy(program, PreviousPath(program), overwrite: true); // with its mode
+        Save(program, newSha256, 0);
+    }
+
+    /// <summary>Ends the trial. A file that cannot be deleted does no harm: the next start counts or removes it.</summary>
+    internal static void Cancel(string program)
+    {
+        try { File.Delete(StatePath(program)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* see above */ }
+    }
+
+    private static void Save(string program, string sha256, int starts) =>
+        AgentConfig.WriteOwnerOnly(StatePath(program), string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{sha256}\n{starts}\n"));
+
+    /// <summary>
+    /// Counts a start, before anything of the new program can fail. False: the previous program is back in place and this
+    /// process has to end, so that the service manager starts that one.
+    /// </summary>
+    public bool Begin(Action<string> say)
+    {
+        if (!_running) return true;
+        try
+        {
+            var state = File.ReadAllText(StatePath(program)).Split('\n');
+            if (state.Length < 2 || !int.TryParse(state[1], out var starts) || state[0] != Sha256Of(program))
+            {
+                Confirm(); // somebody has installed another program since
+                return true;
+            }
+            if (starts < MaxStarts)
+            {
+                Save(program, state[0], starts + 1);
+                return true;
+            }
+            if (!File.Exists(PreviousPath(program)))
+            {
+                say($"the updated agent did not get to work in {starts} starts, and there is no previous program to go back to");
+                Confirm();
+                return true;
+            }
+            // In this order: without its program the trial is over, whatever happens in between.
+            File.Move(PreviousPath(program), program, overwrite: true);
+            Confirm();
+            say($"the updated agent did not get to work in {starts} starts - the previous program is back in place");
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            say("trial of the updated agent: " + ex.Message);
+            return true;
+        }
+    }
+
+    /// <summary>The program works: no way back from here.</summary>
+    public void Confirm()
+    {
+        if (!_running) return;
+        _running = false;
+        Cancel(program);
+    }
+
+    internal static string? Sha256Of(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            using var stream = File.OpenRead(path);
+            return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 }
 
 /// <summary>
 /// Replaces the agent program on the hub's order. The order is a signed request that names the SHA-256 of the
 /// new program; the agent downloads it from its hub, installs it only if the hash matches, and exits so that
-/// systemd (Restart=always) starts the new one. Nothing is replaced while unit jobs are running, because the
-/// restart would kill their processes.
+/// systemd (Restart=always) starts the new one (on trial: see <see cref="UpdateTrial"/>). Nothing is replaced while
+/// unit jobs are running, because the restart would kill their processes.
 /// </summary>
 public sealed class SelfUpdater(
     AgentState state,
@@ -52,19 +158,7 @@ public sealed class SelfUpdater(
     /// <summary>The agent itself as the owner of the update job (one update at a time).</summary>
     public static readonly UnitDef Self = new("agent", "self", "/", "hostcontrol-agent", null, new Dictionary<string, string>(), null, null);
 
-    private readonly Lazy<string?> _currentSha256 = new(() =>
-    {
-        try
-        {
-            if (!File.Exists(options.BinaryPath)) return null;
-            using var stream = File.OpenRead(options.BinaryPath);
-            return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-    });
+    private readonly Lazy<string?> _currentSha256 = new(() => UpdateTrial.Sha256Of(options.BinaryPath));
 
     /// <summary>SHA-256 (hex) of the program this process was started from.</summary>
     public string? CurrentSha256 => _currentSha256.Value;
@@ -119,14 +213,16 @@ public sealed class SelfUpdater(
             if (!jobs.TryClose(Self))
             {
                 append("[hostcontrol] a job has started in the meantime - nothing installed, the hub will try again");
-                return 1;
+                return JobExitCodes.Postponed; // nothing is wrong with the build
             }
             try
             {
+                UpdateTrial.Prepare(options.BinaryPath, expected);
                 File.Move(temp, options.BinaryPath, overwrite: true);
             }
             catch
             {
+                UpdateTrial.Cancel(options.BinaryPath);
                 // No restart is coming: without this every later start, stop or backup would be refused as busy.
                 jobs.Reopen();
                 throw;
@@ -148,31 +244,46 @@ public sealed class SelfUpdater(
     private async Task<string> DownloadAsync(string url, string path, CancellationToken ct)
     {
         using var http = options.HttpHandler is { } handler ? new HttpClient(handler()) : new HttpClient();
-        http.Timeout = TimeSpan.FromMinutes(10);
-        http.DefaultRequestHeaders.UserAgent.ParseAdd($"hostcontrol-agent/{ProtocolInfo.ProductVersion}");
-        using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-        if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"the hub answers {(int)response.StatusCode} for {url}");
-
-        File.Delete(path);
-        var fileOptions = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
-        if (!OperatingSystem.IsWindows())
-            fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-                                         | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        await using (var file = new FileStream(path, fileOptions))
-        await using (var body = await response.Content.ReadAsStreamAsync(ct))
+        // HttpClient.Timeout ends with the headers: a body that stalls would keep the job, and every later update, waiting for ever.
+        http.Timeout = Timeout.InfiniteTimeSpan;
+        using var total = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        total.CancelAfter(options.DownloadTimeout);
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(total.Token);
+        try
         {
-            var buffer = new byte[128 * 1024];
-            long total = 0;
-            int read;
-            while ((read = await body.ReadAsync(buffer, ct)) > 0)
+            idle.CancelAfter(options.DownloadIdleTimeout);
+            http.DefaultRequestHeaders.UserAgent.ParseAdd($"hostcontrol-agent/{ProtocolInfo.ProductVersion}");
+            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, idle.Token);
+            if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"the hub answers {(int)response.StatusCode} for {url}");
+
+            File.Delete(path);
+            var fileOptions = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows())
+                fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                                             | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using (var file = new FileStream(path, fileOptions))
+            await using (var body = await response.Content.ReadAsStreamAsync(idle.Token))
             {
-                total += read;
-                if (total > MaxBinaryBytes) throw new InvalidOperationException("the download is larger than an agent program can be");
-                hash.AppendData(buffer, 0, read);
-                await file.WriteAsync(buffer.AsMemory(0, read), ct);
+                var buffer = new byte[128 * 1024];
+                long size = 0;
+                int read;
+                while ((read = await body.ReadAsync(buffer, idle.Token)) > 0)
+                {
+                    idle.CancelAfter(options.DownloadIdleTimeout);
+                    size += read;
+                    if (size > MaxBinaryBytes) throw new InvalidOperationException("the download is larger than an agent program can be");
+                    hash.AppendData(buffer, 0, read);
+                    await file.WriteAsync(buffer.AsMemory(0, read), idle.Token);
+                }
             }
+            return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
         }
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(total.IsCancellationRequested
+                ? $"the download took longer than {options.DownloadTimeout.TotalSeconds:0} s - nothing installed"
+                : $"the download stalled: no data for {options.DownloadIdleTimeout.TotalSeconds:0} s - nothing installed");
+        }
     }
 }

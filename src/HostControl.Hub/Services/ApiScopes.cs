@@ -32,31 +32,30 @@ public static class ApiScopes
         new(UnitsControl, Roles.Operator, true, "Units starten, stoppen, neu starten", "Start, stop and restart units."),
         new(BackupsWrite, Roles.Operator, true, "Backups speichern und löschen", "Save backups into a slot and delete backups."),
         new(BackupsRestore, Roles.Operator, true, "Backups wiederherstellen (überschreibt Daten)", "Restore a backup slot (overwrites the unit's database and files)."),
-        new(ProductionControl, Roles.Operator, true, "Aktionen auch auf Produktions-Units (zusätzlich zur jeweiligen Berechtigung)",
-            "Additionally needed for any action on a production unit: a unit on a server marked as production, or a dockerweb stage with profile prd. Also needed to unmark a production server."),
+        new(ProductionControl, Roles.Operator, true, "Aktionen auch auf Produktions-Units (zusätzlich zur jeweiligen Berechtigung); mit users:write auch Operatoren und Admins",
+            "Additionally needed for any action on a production unit (a unit on a server marked as production, or a dockerweb stage with profile prd) and for changing how it is monitored. " +
+            "Also needed to unmark or remove a production server, and to create, promote or issue a one-time code to an operator or admin."),
         new(ServersWrite, Roles.Admin, true, "Server anlegen und entfernen, Install-Befehl, DNS, Agent-Update", "Add and remove servers, create install commands, DNS records, order agent updates."),
         new(UsersRead, Roles.Admin, false, "Benutzer und Rollen lesen", "List users and their roles."),
-        new(UsersWrite, Roles.Admin, true, "Benutzer einladen, Rollen ändern, löschen", "Invite users (one-time codes), change roles, delete users."),
+        new(UsersWrite, Roles.Admin, true, "Benutzer einladen, Rollen ändern, löschen. Vorsicht: Wer den Token hat, kann sich damit selbst ein Konto anlegen. Operatoren und Admins nur zusammen mit production:control",
+            "Invite users (one-time codes), change roles, delete users. For operators and admins also production:control. Not part of a preset."),
     ];
 
     public static readonly IReadOnlyList<string> Names = All.Select(s => s.Name).ToArray();
 
     public static Scope? Find(string name) => All.FirstOrDefault(s => s.Name == name);
 
-    private static int Rank(string role) => role switch
-    {
-        Roles.Admin => 2,
-        Roles.Operator => 1,
-        _ => 0,
-    };
-
-    public static bool Allows(string role, string scope) => Find(scope) is { } s && Rank(role) >= Rank(s.Role);
+    public static bool Allows(string role, string scope) => Find(scope) is { } s && Roles.Rank(role) >= Roles.Rank(s.Role);
 
     /// <summary>Scopes of the "read" preset that this role may hold.</summary>
     public static IReadOnlyList<string> ReadPreset(string role) => All.Where(s => !s.Write && Allows(role, s.Name)).Select(s => s.Name).ToArray();
 
-    /// <summary>The "read/write" preset: every scope this role may hold except production:control, which is only given on purpose.</summary>
-    public static IReadOnlyList<string> WritePreset(string role) => All.Where(s => s.Name != ProductionControl && Allows(role, s.Name)).Select(s => s.Name).ToArray();
+    /// <summary>
+    /// The "read/write" preset: every scope this role may hold except those only given on purpose - production:control,
+    /// and users:write, with which a token could make its holder an admin.
+    /// </summary>
+    public static IReadOnlyList<string> WritePreset(string role) =>
+        All.Where(s => s.Name is not (ProductionControl or UsersWrite) && Allows(role, s.Name)).Select(s => s.Name).ToArray();
 
     /// <summary>Every scope this role may hold.</summary>
     public static IReadOnlyList<string> AllowedFor(string role) => All.Where(s => Allows(role, s.Name)).Select(s => s.Name).ToArray();

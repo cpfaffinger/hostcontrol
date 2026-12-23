@@ -164,7 +164,7 @@ public sealed class ImageLagAlerts(ImageService images, MailService mail, IServi
         foreach (var l in lags)
         {
             var row = await db.ImageUpdates.AsNoTracking()
-                .Where(h => h.ServerId == l.Server.Id && h.Unit == l.State.Stage.Name && h.Kind == UnitKinds.Dockerweb)
+                .Where(h => h.ServerId == l.Server.Id && h.Unit == l.State.Stage.Name && h.Kind == UnitKinds.Dockerweb && h.Result != "running")
                 .OrderByDescending(h => h.StartedAt).FirstOrDefaultAsync(ct);
             if (row is not null) result[l.Key] = new LastImageUpdate(row.Result, row.FinishedAt ?? row.StartedAt, row.ToVersion, row.Detail);
         }
@@ -342,7 +342,7 @@ public sealed class ImageLagAlerts(ImageService images, MailService mail, IServi
     internal static string Reason(ImageLag l, LastImageUpdate? last, Func<DateTimeOffset?, string> local)
     {
         var parts = new List<string>();
-        if (l.Failed) parts.Add("Das Update auf dieses Image ist fehlgeschlagen oder wurde zurückgerollt; automatisch wird es nicht erneut versucht.");
+        if (l.Failed) parts.Add("Das Update auf dieses Image wurde zurückgerollt, der Container wurde damit nicht gesund; automatisch wird es nicht erneut versucht.");
         else if (l.Hold is { } hold) parts.Add($"Automatik: {hold}.");
         else parts.Add("Die Automatik würde jetzt aktualisieren, hat es im letzten Fenster aber nicht getan (Agent erreichbar? Hub lief?).");
         if (last is not null)

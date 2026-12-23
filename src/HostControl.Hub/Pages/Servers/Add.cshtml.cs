@@ -15,6 +15,7 @@ public sealed class AddModel(ServerService servers, DnsService dns, AuditService
     public bool DnsAutomatic => dns.CanCreate;
     public string Name { get; private set; } = "";
     public string AgentUrl { get; private set; } = "";
+    public bool Production { get; private set; }
 
     public void OnGet() { }
 
@@ -22,6 +23,7 @@ public sealed class AddModel(ServerService servers, DnsService dns, AuditService
     {
         Name = ServerService.NormalizeName(name);
         AgentUrl = ServerService.NormalizeAgentUrl(agentUrl);
+        Production = production;
         var (server, refusal) = await servers.AddAsync(Name, AgentUrl, production);
         if (server is null)
         {

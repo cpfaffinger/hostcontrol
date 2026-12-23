@@ -12,7 +12,7 @@ namespace HostControl.Hub.Pages;
 /// Lists older than <see cref="MaxAge"/> are reloaded by the browser, every server on its own (handler "Server"),
 /// so a slow or dead agent delays only its own card.
 /// </summary>
-public sealed class IndexModel(HubDbContext db, UnitCache cache) : PageModel
+public sealed class IndexModel(HubDbContext db, UnitCache cache, MonitorCache monitors) : PageModel
 {
     public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(20);
 
@@ -26,6 +26,11 @@ public sealed class IndexModel(HubDbContext db, UnitCache cache) : PageModel
         public bool Loading => Server.IsEnrolled && Snapshot is null;
         public bool Stale => Server.IsEnrolled && (Snapshot is null || Snapshot.Age > MaxAge);
         public bool Connected => Server.IsEnrolled && Snapshot is { Error: null };
+        /// <summary>
+        /// Onboarded, but the agent does not answer. What its units do now is unknown: the last list is shown, but not
+        /// counted as running or stopped, and the server itself is what needs a look.
+        /// </summary>
+        public bool Unreachable => Error is not null;
     }
 
     public List<Row> Rows { get; private set; } = [];
@@ -35,6 +40,21 @@ public sealed class IndexModel(HubDbContext db, UnitCache cache) : PageModel
         var servers = await db.Servers.AsNoTracking().OrderBy(s => s.Name).ToListAsync();
         Rows = servers.Select(s => new Row(s, cache.Get(s.Id))).ToList();
     }
+
+    /// <summary>
+    /// The numbers above the cards for the first view. The page script counts the same way from the data attributes
+    /// (app.js, recount) whenever a card is reloaded.
+    /// </summary>
+    public (int Total, int Running, int Dormant, int Stopped, int Unknown, int Problems) Count()
+    {
+        var all = Rows.Where(r => !r.Unreachable).SelectMany(r => (r.Units ?? []).Select(u => (r.Server, Unit: u))).ToList();
+        var unknown = Rows.Where(r => r.Unreachable).Sum(r => r.Units?.Count ?? 0);
+        return (all.Count + unknown, all.Count(x => x.Unit.State == "running"), all.Count(x => Display.IsDormant(x.Unit)),
+            all.Count(x => x.Unit.State is "stopped" or "missing"), unknown,
+            all.Count(x => Display.IsProblem(x.Unit, MonitorStatus(x.Server.Id, x.Unit))) + Rows.Count(r => r.Unreachable));
+    }
+
+    private string? MonitorStatus(Guid server, UnitSummary u) => monitors.Get(server) is { Enabled: true } m ? m.Unit(u.Kind, u.Name)?.Status : null;
 
     /// <summary>One server's card, with a list at most <see cref="MaxAge"/> old (fetched now if needed).</summary>
     public async Task<IActionResult> OnGetServerAsync(Guid id)

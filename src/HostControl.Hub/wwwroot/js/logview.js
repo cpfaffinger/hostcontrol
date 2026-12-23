@@ -29,7 +29,7 @@
 
     // Words that mark a line on their own (whole words, upper case or well-known phrases, so "0 errors" stays plain).
     const WORD_ERROR = /\b(?:ERROR|ERR|FATAL|PANIC|CRITICAL|CRIT|EXCEPTION)\b|PHP (?:Fatal|Parse) error|Uncaught |Traceback \(most recent call last\)|Unhandled exception|\bfail(?:ed|ure)\b|\b\w*Exception\b|\bSegmentation fault\b|\bOOM\b|out of memory/;
-    const WORD_WARN = /\b(?:WARN|WARNING|DEPRECATED|DEPRECATION)\b|PHP (?:Warning|Deprecated|Notice)|\w*Deprecation(?:Warning)?\b|\bdeprecated\b|\btimed? ?out\b|\bretry(?:ing)?\b/i;
+    const WORD_WARN = /\b(?:WARN|WARNING|DEPRECATED|DEPRECATION)\b|PHP (?:Warning|Deprecated|Notice)|\b\w*Deprecation(?:Warning)?\b|\bdeprecated\b|\btimed? ?out\b|\bretry(?:ing)?\b/i;
     const WORD_INFO = /\b(?:INFO|NOTICE|DEBUG|TRACE|VERBOSE)\b/;
 
     // ANSI escape sequences (colours, bold, cursor moves) as terminal loggers write them.
@@ -66,11 +66,16 @@
         return { level: "info", status: null };
     }
 
+    // The level stands at the start of a line. A payload logged in one line (64 KB and more) is not searched for words
+    // to its end, for every line and every 5 s while following.
+    const MAX_SEARCH = 2000;
+
     /** Level of one message (without timestamp and container prefix). */
     function classify(msg) {
-        const text = msg ?? "";
-        const json = fromJson(text.trim());
+        const full = msg ?? "";
+        const json = fromJson(full.trim());
         if (json) return json;
+        const text = full.slice(0, MAX_SEARCH);
 
         // Bots probing for /.env, wp-login.php, ...: Apache and nginx log each refused or missing file as an error,
         // although the same request also has its 403/404 access line. Counting them as errors would bury real ones.
@@ -78,7 +83,7 @@
         if (/script '[^']*' not found or unable to stat|AH00128: File does not exist|open\(\) "[^"]*" failed \(2: No such file or directory\)/.test(text))
             return { level: "access", status: 404 };
 
-        const access = ACCESS.exec(text);
+        const access = ACCESS.exec(full); // the status comes after the address, which may be long
         if (access) {
             const status = Number(access[1]);
             return { level: status >= 500 ? "error" : "access", status };
@@ -137,7 +142,7 @@
     function segments(msg, status) {
         if (status) {
             const s = String(status);
-            const m = /"([A-Z]+) (\S+)[^"]*" (\d{3}) /.exec(msg);
+            const m = /"([A-Z]+) ([^\s"]+)(?:\s[^"]*)?" (\d{3}) /.exec(msg);
             if (m && m[3] === s) {
                 const reqStart = m.index + 1;
                 const reqEnd = reqStart + m[1].length + 1 + m[2].length;

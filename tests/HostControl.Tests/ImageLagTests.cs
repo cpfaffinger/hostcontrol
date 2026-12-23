@@ -294,7 +294,7 @@ public sealed class ImageLagTests : IDisposable
         new(Options.Create(new HubOptions { PublicUrl = "https://hc.example.com", MonitorMailTo = "mon@example.com", Mail = mail }), NullLogger<MailService>.Instance);
 
     /// <summary>A minimal SMTP relay on loopback: AUTH PLAIN, LOGIN and CRAM-MD5, records what it got.</summary>
-    private sealed class FakeSmtp : IDisposable
+    internal sealed class FakeSmtp : IDisposable
     {
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stop = new();

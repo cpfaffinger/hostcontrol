@@ -10,6 +10,11 @@
     </div>
 </div>
 
+@if (Model.WarningsLost is { } lost)
+{
+    <div class="flash warn">Automatische Updates sind eingeschaltet, aber der Hub kann nicht warnen, wenn eines fehlschlägt: @lost. Relay und Empfänger stehen unter <a href="#mail">E-Mail-Versand</a>.</div>
+}
+
 <div class="layout">
     <div class="main">
         <form method="post" id="settings">
@@ -23,11 +28,16 @@
                         {
                             var error = Model.Error(d);
                             var help = d.FieldId + "-help";
+                            if (d.Type != SettingType.Secret)
+                            {
+                                <input type="hidden" name="was.@d.Key" value="@Model.Original(d)" />
+                            }
                             if (d.Type == SettingType.Bool)
                             {
                                 <label class="check wide">
                                     <input type="checkbox" name="@d.Key" value="true" checked="@Model.Checked(d)" aria-describedby="@help" />
                                     <span><span class="setting-label">@d.Label</span>
+                                        @if (error is not null) { <span class="error-text xs block">@error</span> }
                                         @if (d.Help.Length > 0) { <span class="muted xs block" id="@help">@d.Help</span> }</span>
                                 </label>
                                 continue;

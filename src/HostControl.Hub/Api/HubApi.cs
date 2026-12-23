@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using System.Threading.RateLimiting;
 using HostControl.Hub.Data;
 using HostControl.Hub.Services;
@@ -49,6 +50,9 @@ public static class HubApi
 
     private static ApiCaller Caller(HttpContext ctx) =>
         ApiTokenAuthenticationHandler.CallerOf(ctx) ?? throw new InvalidOperationException("API call without token");
+
+    /// <summary>The caller as the audit log names them: "alice [deploy-bot]".</summary>
+    private static string UserAndToken(HttpContext ctx) => $"{ctx.User.Identity?.Name} [{Caller(ctx).TokenName}]";
 
     private static RouteHandlerBuilder Scope(this RouteHandlerBuilder b, string scope, bool unrestricted = false, bool production = false) =>
         b.WithMetadata(new RequiredScope(scope, unrestricted, production)).AddEndpointFilter(async (ctx, next) =>
@@ -108,6 +112,21 @@ public static class HubApi
         };
     }
 
+    /// <summary>
+    /// The server-wide monitor settings apply to every unit: with a production unit among them, changing them needs
+    /// production:control - else a token without it could switch its monitoring off.
+    /// </summary>
+    private static async Task<IResult?> MonitorGuardAsync(HttpContext ctx, UnitCache cache, Server s)
+    {
+        if (Caller(ctx).Scopes.Contains(ApiScopes.ProductionControl)) return null;
+        if (s.Production) return Error(403, $"server {s.Name} is marked as production; changing its monitoring needs scope {ApiScopes.ProductionControl} as well");
+        var snapshot = await cache.GetAsync(s.Id, TimeSpan.FromMinutes(1), ctx.RequestAborted);
+        if (snapshot.Units is not { } units) return Error(AgentUnavailable, "agent: " + snapshot.Error);
+        return units.FirstOrDefault(u => ProductionRules.IsProduction(s, u.Profile)) is { } unit
+            ? Error(403, $"the settings also apply to production unit {unit.Kind}/{unit.Name}; changing them needs scope {ApiScopes.ProductionControl} as well")
+            : null;
+    }
+
     private static ApiImageUpdate ToApi(ImageUpdate h) =>
         new(h.Id, h.Server, h.Unit, h.Container, h.Reference, h.FromVersion, h.FromDigest, h.ToVersion, h.ToDigest,
             h.Result, h.Trigger, h.User, h.JobId, h.StartedAt, h.FinishedAt, h.Detail, h.Kind);
@@ -118,7 +137,7 @@ public static class HubApi
 
     /// <summary>
     /// Errors the agent itself answered with (400, 403, 404, 409, 428) keep their status; transport and signature
-    /// problems become 503. Not 502:
+    /// problems (0 and 502, see <see cref="AgentResult{T}"/>) become 503. Not 502:
     /// Cloudflare replaces a 502 from the origin with its own plain-text page, and the caller loses the JSON error.
     /// </summary>
     private static IResult AgentError<T>(AgentResult<T> r) => r.Status is 400 or 403 or 404 or 409 or 428
@@ -163,7 +182,7 @@ public static class HubApi
             // Per client address, not per token: the limiter runs before the token is checked, and random tokens
             // must not open a partition each.
             o.AddPolicy(RateLimit, ctx => RateLimitPartition.GetFixedWindowLimiter(
-                ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                ClientNetwork.Of(ctx.Connection.RemoteIpAddress),
                 _ => new FixedWindowRateLimiterOptions { PermitLimit = 600, Window = TimeSpan.FromMinutes(1) }));
             o.OnRejected = async (ctx, ct) =>
             {
@@ -176,7 +195,12 @@ public static class HubApi
             o.SerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
             // Numbers are numbers: the web default also accepts "5", which makes every integer "integer or string" in the schema.
             o.SerializerOptions.NumberHandling = JsonNumberHandling.Strict;
+            // A field without a default must be there ({} would otherwise mean production: false), and none may be unknown.
+            o.SerializerOptions.RespectRequiredConstructorParameters = true;
+            o.SerializerOptions.TypeInfoResolver = (o.SerializerOptions.TypeInfoResolver ?? new DefaultJsonTypeInfoResolver()).WithAddedModifier(HubErrors.StrictRequests);
         });
+        // Input that cannot be read ends in HubErrors, which tells the caller what is wrong; the default is a 400 without a body.
+        services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
         services.AddOpenApi(ApiOpenApi.DocumentName, o => ApiOpenApi.Configure(o, hub));
         return services;
     }
@@ -243,7 +267,7 @@ public static class HubApi
                     return refusal switch
                     {
                         ServerService.AddRefusal.InvalidName => Error(400, "name: lower-case letters, digits and '-', at most 63 characters"),
-                        ServerService.AddRefusal.InvalidUrl => Error(400, "agentUrl must be an http(s) URL without path"),
+                        ServerService.AddRefusal.InvalidUrl => Error(400, "agentUrl must be an http(s) URL without path, at most 255 characters"),
                         _ => Error(409, $"server {ServerService.NormalizeName(body.Name)} already exists"),
                     };
                 await audit.WriteAsync("server-add", true, server: server.Name, detail: server.AgentUrl + (server.Production ? ", production" : ""));
@@ -277,6 +301,8 @@ public static class HubApi
                 [Description("Must be the server's name, as confirmation.")] string? confirm, HttpContext ctx, HubDbContext db, AuditService audit, UnitCache cache) =>
             {
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
+                if (s.Production && !Caller(ctx).Scopes.Contains(ApiScopes.ProductionControl))
+                    return Error(403, $"removing production server {s.Name} needs scope {ApiScopes.ProductionControl} as well");
                 if (confirm?.Trim() != s.Name) return Error(428, $"removing a server needs ?confirm={s.Name}");
                 db.Servers.Remove(s);
                 await db.SaveChangesAsync();
@@ -289,8 +315,9 @@ public static class HubApi
             })
             .Scope(ApiScopes.ServersWrite)
             .Doc("deleteServer", TagServers, "Remove a server",
-                "Removes the server from the hub. The agent on the host is not uninstalled and no longer accepted. Needs ?confirm=<server name>.")
-            .Produces<ApiMessage>().Errors(404, 428);
+                "Removes the server from the hub. The agent on the host is not uninstalled and no longer accepted. Needs ?confirm=<server name>, " +
+                "and for a production server also scope production:control.")
+            .Produces<ApiMessage>().Errors(403, 404, 428);
 
         api.MapPut("/servers/{server}/production", async ([Description("Server name or id.")] string server, ApiProductionRequest body, HttpContext ctx,
                 HubDbContext db, AuditService audit, AgentUpdater updater) =>
@@ -327,31 +354,35 @@ public static class HubApi
                 "How a single unit is checked is easier to read and change with getUnitMonitor and setUnitMonitor.")
             .Produces<MonitorStatus>().Errors(404, 409, 503);
 
-        api.MapPut("/servers/{server}/monitor", async ([Description("Server name or id.")] string server, MonitorSettings body, HttpContext ctx, HubDbContext db, MonitorService monitors) =>
+        api.MapPut("/servers/{server}/monitor", async ([Description("Server name or id.")] string server, MonitorSettings body, HttpContext ctx, HubDbContext db,
+                MonitorService monitors, UnitCache cache) =>
             {
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
+                if (await MonitorGuardAsync(ctx, cache, s) is { } forbidden) return forbidden;
+                if (body.Checks?.Any(c => c is null) == true) return Error(400, "checks must not contain null");
                 var (status, error, refused) = await monitors.SaveAsync(s, body, $"{(body.Enabled ? "on" : "off")}, {body.Checks?.Count ?? 0} checks", ctx.RequestAborted);
                 return status is not null ? Results.Ok(status) : Error(refused ? 400 : 503, error!);
             })
             .Scope(ApiScopes.ServersWrite)
             .Doc("setMonitor", TagServers, "Change the monitor settings",
                 "Replaces all settings (read them with getMonitor first and send them back changed). A unit without its own entry in checks is watched " +
-                "by its containers when watchAll is true. When enabled without mailTo, the hub's default recipients are filled in.")
-            .Produces<MonitorStatus>().Errors(400, 404, 409, 503);
+                "by its containers when watchAll is true. When enabled without mailTo, the hub's default recipients are filled in. " +
+                "On a server with production units (marked as production, or a stage with profile prd) it also needs scope production:control.")
+            .Produces<MonitorStatus>().Errors(400, 403, 404, 409, 503);
 
         api.MapPost("/servers/{server}/monitor/test-mail", async ([Description("Server name or id.")] string server,
                 [Description("Recipient; default: the monitor's mailTo.")] string? to, HttpContext ctx, HubDbContext db, MonitorService monitors) =>
             {
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
-                var (ok, text) = await monitors.TestMailAsync(s, to, ctx.RequestAborted);
-                return ok ? Results.Ok(new ApiMessage(text)) : Error(503, text);
+                var mail = await monitors.TestMailAsync(s, to, ctx.RequestAborted);
+                return mail.Ok ? Results.Ok(new ApiMessage(mail.Text)) : Error(mail.Refused ? 400 : AgentUnavailable, mail.Text);
             })
             .Scope(ApiScopes.ServersWrite)
             .Doc("testMonitorMail", TagServers, "Send a test mail from the agent",
                 "The agent sends it through the host's sendmail, the same way as its alert mails.")
-            .Produces<ApiMessage>().Errors(404, 409, 503);
+            .Produces<ApiMessage>().Errors(400, 404, 409, 503);
 
         api.MapPut("/servers/{server}/agent-url", async ([Description("Server name or id.")] string server, ApiAgentUrlRequest body, HttpContext ctx,
                 HubDbContext db, ServerService servers, AuditService audit, UnitCache cache, AgentUpdater updater) =>
@@ -359,7 +390,7 @@ public static class HubApi
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 var old = s.AgentUrl;
                 if (!await servers.SetAgentUrlAsync(s, body.AgentUrl))
-                    return Error(400, "agentUrl must be an http(s) URL without path, e.g. https://web1-agent.example.com");
+                    return Error(400, "agentUrl must be an http(s) URL without path, at most 255 characters, e.g. https://web1-agent.example.com");
                 if (s.AgentUrl != old)
                 {
                     cache.Invalidate(s.Id);
@@ -400,12 +431,13 @@ public static class HubApi
             .Produces<ApiAgentStatus>().Errors(404, 409, 503);
 
         api.MapPost("/servers/{server}/agent/update", async ([Description("Server name or id.")] string server,
-                [Description("Seconds to wait for the update to finish (0-120, default 0)."), Range(0, 120)] int? wait, HttpContext ctx, HubDbContext db, AgentUpdater updater) =>
+                [Description("Seconds to wait for the update to finish (0-60, default 0)."), Range(0, 60)] int? wait, HttpContext ctx, HubDbContext db, AgentUpdater updater) =>
             {
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
-                var run = updater.StartUpdate(s.Id, $"{ctx.User.Identity?.Name} [{Caller(ctx).TokenName}]");
-                var seconds = Math.Clamp(wait ?? 0, 0, 120);
+                var run = updater.StartUpdate(s.Id, UserAndToken(ctx));
+                // Below the 90 s after which the proxy in front of the hub gives up (like getJob).
+                var seconds = Math.Clamp(wait ?? 0, 0, 60);
                 if (await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(seconds), ctx.RequestAborted)) == run)
                     return Results.Ok(Build(await run));
                 return Results.Json(Build(updater.StatusOf(s.Id)), statusCode: 202);
@@ -511,13 +543,18 @@ public static class HubApi
             .Produces<LogResult>().Errors(404, 409, 503);
 
         api.MapGet("/servers/{server}/units/{kind}/{name}/monitor", async ([Description("Server name or id.")] string server,
-                [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, HttpContext ctx, HubDbContext db, MonitorService monitors) =>
+                [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, HttpContext ctx, HubDbContext db, MonitorService monitors,
+                AgentClient agents) =>
             {
                 if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
                 var (status, error) = await monitors.GetAsync(s, ctx.RequestAborted);
-                return status is not null ? Results.Ok(ToApiUnitMonitor(status, $"{kind}/{name}")) : Error(503, error!);
+                if (status is null) return Error(503, error!);
+                // A unit the monitor has not seen yet, or a typo: only the agent knows.
+                if (status.Units.All(u => u.Unit != $"{kind}/{name}")
+                    && await agents.GetAsync(s, UnitPath(kind, name), ProtocolJson.Default.UnitDetail, ctx.RequestAborted) is { Ok: false } unknown) return AgentError(unknown);
+                return Results.Ok(ToApiUnitMonitor(status, $"{kind}/{name}"));
             })
             .Scope(ApiScopes.UnitsRead)
             .Doc("getUnitMonitor", TagUnits, "How a unit is watched",
@@ -527,27 +564,36 @@ public static class HubApi
 
         api.MapPut("/servers/{server}/units/{kind}/{name}/monitor", async ([Description("Server name or id.")] string server,
                 [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, ApiUnitMonitorRequest body,
-                HttpContext ctx, HubDbContext db, MonitorService monitors) =>
+                HttpContext ctx, HubDbContext db, MonitorService monitors, AgentClient agents) =>
             {
                 if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
                 if (body.Mode is not ("containers" or "url" or "off")) return Error(400, "mode must be containers, url or off");
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
                 var unit = $"{kind}/{name}";
-                var (status, error) = await monitors.SaveUnitAsync(s, unit, new MonitorService.UnitCheck(body.Mode, body.Urls ?? [], body.AutoRestart), ctx.RequestAborted);
-                if (status is not null) return Results.Ok(ToApiUnitMonitor(status, unit));
-                return Error(error?.StartsWith("Für die URL-Prüfung", StringComparison.Ordinal) == true ? 400 : 503, error ?? "agent not reachable");
+                // The agent would store a check for any name, and a misspelled unit would look watched.
+                var found = await agents.GetAsync(s, UnitPath(kind, name), ProtocolJson.Default.UnitDetail, ctx.RequestAborted);
+                var gone = found.Status == StatusCodes.Status404NotFound;
+                if (!found.Ok && !(gone && body.Mode == "off")) return AgentError(found);
+                if (ProductionRules.IsProduction(s, found.Value?.Summary.Profile) && !Caller(ctx).Scopes.Contains(ApiScopes.ProductionControl))
+                    return Error(403, $"{unit} is a production unit; changing its monitoring needs scope {ApiScopes.ProductionControl} as well");
+                var saved = gone
+                    ? await monitors.RemoveCheckAsync(s, unit, ctx.RequestAborted)
+                    : await monitors.SaveUnitAsync(s, unit, new MonitorService.UnitCheck(body.Mode, body.Urls ?? [], body.AutoRestart), ctx.RequestAborted);
+                if (saved.Status is { } status) return Results.Ok(ToApiUnitMonitor(status, unit));
+                return Error(!saved.Refused ? AgentUnavailable : gone ? 404 : 400, saved.Error ?? "agent not reachable");
             })
-            .Scope(ApiScopes.ServersWrite)
+            .Scope(ApiScopes.ServersWrite, production: true)
             .Doc("setUnitMonitor", TagUnits, "Change how a unit is watched",
-                "Sets the unit's check; the other units and the server-wide values stay. Mode url needs at least one URL.")
-            .Produces<ApiUnitMonitor>().Errors(400, 404, 409, 503);
+                "Sets the unit's check; the other units and the server-wide values stay. Mode url needs at least one URL. " +
+                "404 for a unit the server does not have; mode off still removes the check that such a unit left behind.")
+            .Produces<ApiUnitMonitor>().Errors(400, 403, 404, 409, 503);
 
         foreach (var action in new[] { "start", "stop", "restart" })
         {
             api.MapPost($"/servers/{{server}}/units/{{kind}}/{{name}}/{action}", async ([Description("Server name or id.")] string server,
                     [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [FromBody] ActionRequest? body,
-                    HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, UnitCache cache) =>
+                    HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, UnitCache cache, JobFollower jobs) =>
                 {
                     if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
                     if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
@@ -555,7 +601,7 @@ public static class HubApi
                     if (await ProductionGuardAsync(ctx, agents, s, kind, name, action, body?.Confirm) is { } refused) return refused;
                     var r = await agents.SendAsync(s, HttpMethod.Post, $"{UnitPath(kind, name)}/{action}", new ActionRequest(body?.Confirm?.Trim()),
                         ProtocolJson.Default.JobInfo, ctx.RequestAborted);
-                    return await JobStartedAsync(audit, cache, s, kind, name, action, r);
+                    return await JobStartedAsync(ctx, audit, cache, jobs, s, kind, name, action, r);
                 })
                 .Scope(ApiScopes.UnitsControl, production: true)
                 .Doc(action + "Unit", TagUnits, $"{char.ToUpperInvariant(action[0])}{action[1..]} a unit",
@@ -571,23 +617,32 @@ public static class HubApi
     {
         foreach (var (op, scope, doc) in new[]
                  {
-                     ("save", ApiScopes.BackupsWrite, "Saves the unit's database and webroot into the slot (overwrites what is in it)."),
+                     ("save", ApiScopes.BackupsWrite,
+                         "Saves the unit's database and webroot into the slot. A backup in it is replaced, unless the body has {\"overwrite\": false}: then 409."),
                      ("restore", ApiScopes.BackupsRestore,
                          "Restores the slot into the unit: overwrites its database and files. Always needs {\"confirm\": \"<unit name>\"} in the body, otherwise 428."),
                  })
         {
             api.MapPost($"/servers/{{server}}/units/{{kind}}/{{name}}/backups/{{slot:int}}/{op}", async ([Description("Server name or id.")] string server,
                     [Description("dockerweb or compose.")] string kind, [Description("Unit name.")] string name, [Description("Backup slot 0-9."), Range(0, 9)] int slot,
-                    [FromBody] ActionRequest? body, HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, UnitCache cache) =>
+                    [FromBody] ActionRequest? body, HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, UnitCache cache, JobFollower jobs) =>
                 {
                     if (!ValidUnit(kind, name)) return Error(404, "unknown unit kind (dockerweb or compose)");
                     if (slot is < 0 or > 9) return Error(400, "backup slot must be 0-9");
                     if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                     if (!s.IsEnrolled) return NotEnrolled(s);
                     if (await ProductionGuardAsync(ctx, agents, s, kind, name, $"backup-{op}", body?.Confirm) is { } refused) return refused;
-                    var r = await agents.SendAsync(s, HttpMethod.Post, $"{UnitPath(kind, name)}/backups/{slot}/{op}", new ActionRequest(body?.Confirm?.Trim()),
+                    var overwrite = op == "save" ? body?.Overwrite : null;
+                    if (overwrite == false)
+                    {
+                        // The agent refuses too, also when the slot is filled this very moment - but an older agent does not know the field and would overwrite.
+                        var unit = await agents.GetAsync(s, UnitPath(kind, name), ProtocolJson.Default.UnitDetail, ctx.RequestAborted);
+                        if (!unit.Ok || unit.Value is not { } detail) return AgentError(unit);
+                        if (detail.Backups.Any(b => b.Slot == slot)) return Error(409, $"slot {slot} already holds a backup (\"overwrite\": false)");
+                    }
+                    var r = await agents.SendAsync(s, HttpMethod.Post, $"{UnitPath(kind, name)}/backups/{slot}/{op}", new ActionRequest(body?.Confirm?.Trim(), overwrite),
                         ProtocolJson.Default.JobInfo, ctx.RequestAborted);
-                    return await JobStartedAsync(audit, cache, s, kind, name, $"backup-{op} {slot}", r);
+                    return await JobStartedAsync(ctx, audit, cache, jobs, s, kind, name, $"backup-{op} {slot}", r);
                 })
                 .Scope(scope, production: true)
                 .Doc(op == "save" ? "saveBackup" : "restoreBackup", TagBackups, op == "save" ? "Save a backup" : "Restore a backup",
@@ -618,7 +673,7 @@ public static class HubApi
         api.MapGet("/servers/{server}/jobs/{jobId}", async ([Description("Server name or id.")] string server,
                 [Description("Job id from the 202 answer of an action.")] string jobId,
                 [Description("Seconds to wait while the job is running (0-60, default 0): answers as soon as it has finished."), Range(0, 60)] int? wait,
-                HttpContext ctx, HubDbContext db, AgentClient agents, AuditService audit, JobAuditTracker audited, UnitCache cache) =>
+                HttpContext ctx, HubDbContext db, AgentClient agents, UnitCache cache) =>
             {
                 if (jobId is not { Length: 32 } || !jobId.All(char.IsAsciiHexDigit)) return Error(400, "job id must be 32 hex characters");
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
@@ -630,12 +685,8 @@ public static class HubApi
                     if (!r.Ok || r.Value is not { } job) return AgentError(r);
                     if (job.State != JobStates.Running)
                     {
-                        if (audited.TryMarkAudited(s.Id, jobId))
-                        {
-                            cache.Invalidate(s.Id);
-                            await audit.WriteAsync($"{job.Action}-done", job.State == JobStates.Succeeded, server: s.Name, unit: $"{job.Kind}/{job.Name}",
-                                detail: $"job {job.Id}, exit {job.ExitCode}");
-                        }
+                        // The caller looks at the units next. (The log entry is written by JobFollower, with the user who started the job.)
+                        cache.Invalidate(s.Id);
                         return Results.Ok(job);
                     }
                     if (DateTimeOffset.UtcNow >= deadline) return Results.Ok(job);
@@ -648,11 +699,13 @@ public static class HubApi
             .Produces<JobInfo>().Errors(400, 404, 409, 503);
     }
 
-    private static async Task<IResult> JobStartedAsync(AuditService audit, UnitCache cache, Server s, string kind, string name, string action, AgentResult<JobInfo> r)
+    private static async Task<IResult> JobStartedAsync(HttpContext ctx, AuditService audit, UnitCache cache, JobFollower jobs, Server s, string kind, string name,
+        string action, AgentResult<JobInfo> r)
     {
         cache.Invalidate(s.Id);
         await audit.WriteAsync(action, r.Ok, server: s.Name, unit: $"{kind}/{name}", detail: r.Ok ? $"job {r.Value!.Id}" : r.Error);
         if (!r.Ok || r.Value is not { } job) return AgentError(r);
+        jobs.Follow(s, job, UserAndToken(ctx));
         return Results.Json(job, statusCode: 202);
     }
 
@@ -687,7 +740,7 @@ public static class HubApi
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
                 if (await ProductionGuardAsync(ctx, agents, s, kind, name, "image-update", body?.Confirm) is { } refused) return refused;
-                var (started, error, status) = await images.StartAsync(s, name, "manual", $"{ctx.User.Identity?.Name} [{Caller(ctx).TokenName}]",
+                var (started, error, status) = await images.StartAsync(s, name, "manual", UserAndToken(ctx),
                     body?.Confirm, agents, ctx.RequestAborted);
                 if (started is null)
                     return status is 400 or 403 or 404 or 409 or 428 ? Error(status, error ?? "refused") : Error(AgentUnavailable, "agent: " + error);
@@ -696,7 +749,7 @@ public static class HubApi
             .Scope(ApiScopes.UnitsControl, production: true)
             .Doc("updateImage", TagImages, "Update the image of a stage",
                 "Starts an image-update job and answers 202 with it: the agent pulls the stage's tag, recreates the container if the image changed and waits " +
-                "until it is healthy; otherwise it puts the old image back (result rolled-back). The last output line of the job is " +
+                "until it is healthy; otherwise it puts the old image back (result rolled-back, or rollback-failed when that did not work either). The last output line of the job is " +
                 "\"[hostcontrol-result] {json}\" with the outcome; the hub also writes it to the history (listImageUpdates). " +
                 "Production units need {\"confirm\": \"<unit name>\"}, otherwise 428. 409: a job of the stage is running.")
             .Accepts<ActionRequest>(isOptional: true, "application/json")
@@ -733,9 +786,9 @@ public static class HubApi
                 if (kind != UnitKinds.Compose) return Error(400, "compose updates are for compose projects; dockerweb stages use image-update");
                 if (await FindServerAsync(db, ctx, server) is not { } s) return ServerNotFound(server);
                 if (!s.IsEnrolled) return NotEnrolled(s);
-                var apply = check != true;
-                if (apply && await ProductionGuardAsync(ctx, agents, s, kind, name, "compose-update", body?.Confirm) is { } refused) return refused;
-                var (started, error, status) = await compose.StartAsync(s, name, apply, "manual", $"{ctx.User.Identity?.Name} [{Caller(ctx).TokenName}]",
+                // A check too: it pulls and builds on the production host.
+                if (await ProductionGuardAsync(ctx, agents, s, kind, name, "compose-update", body?.Confirm) is { } refused) return refused;
+                var (started, error, status) = await compose.StartAsync(s, name, check != true, "manual", UserAndToken(ctx),
                     body?.Confirm, agents, ctx.RequestAborted);
                 if (started is null)
                     return status is 400 or 403 or 404 or 409 or 428 ? Error(status, error ?? "refused") : Error(AgentUnavailable, "agent: " + error);
@@ -745,9 +798,9 @@ public static class HubApi
             .Doc("updateCompose", TagImages, "Update a compose project",
                 "Starts a compose-update job and answers 202 with it: the agent pulls the project's images, builds services with a build: section " +
                 "(with fresh base images), recreates only the containers whose image changed and waits until they are healthy; otherwise it puts the old " +
-                "images back (result rolled-back). With check=true it only pulls and builds. The last output line of the job is " +
+                "images back (result rolled-back, or rollback-failed when that did not work either). With check=true it only pulls and builds. The last output line of the job is " +
                 "\"[hostcontrol-compose] {json}\" with the outcome; the hub also writes it to the history (listImageUpdates, kind compose). " +
-                "Production servers need {\"confirm\": \"<project name>\"} for an update, otherwise 428. 409: a job of the project is running.")
+                "Production servers need {\"confirm\": \"<project name>\"} for an update and for a check, otherwise 428. 409: a job of the project is running.")
             .Accepts<ActionRequest>(isOptional: true, "application/json")
             .Produces<JobInfo>(202).Errors(400, 403, 404, 409, 428, 503);
 
@@ -816,6 +869,9 @@ public static class HubApi
             .Produces<List<ApiAuditEntry>>();
     }
 
+    /// <summary>Detail in the audit log, as on the users page.</summary>
+    internal const string ChangedMeanwhile = "nicht gespeichert, gleichzeitig von jemand anderem geändert";
+
     private static void MapUsers(RouteGroupBuilder api)
     {
         api.MapGet("/users", async (UserAdminService admin) =>
@@ -824,13 +880,25 @@ public static class HubApi
             .Doc("listUsers", TagUsers, "List users", "All users with role, number of passkeys and open one-time code.")
             .Produces<List<ApiUser>>();
 
-        api.MapPost("/users", async (ApiInviteRequest body, HttpContext ctx, InviteService invites, AuditService audit, IOptions<HubOptions> options) =>
+        api.MapPost("/users", async (ApiInviteRequest body, HttpContext ctx, InviteService invites, UserAdminService admin, UserManager<HubUser> users,
+                AuditService audit, IOptions<HubOptions> options) =>
             {
                 if (body.Role is not null && !Roles.IsValid(body.Role)) return Error(400, "role must be admin, operator or viewer");
+                var name = body.Name?.Trim() ?? "";
+                var role = body.Role ?? Roles.Viewer;
+                if (await users.FindByNameAsync(name) is { } existing)
+                {
+                    role = await admin.RoleOfAsync(existing);
+                    if (body.Role is not null && body.Role != role)
+                        return Error(409, $"{existing.UserName} exists already with role {role}; leave role out for a new code, or change it with setUserRole");
+                }
+                // Whoever holds the code becomes that user. For more than a viewer that must be meant, not a side effect of users:write.
+                if (role != Roles.Viewer && !Caller(ctx).Scopes.Contains(ApiScopes.ProductionControl))
+                    return Error(403, $"a one-time code for an {role} needs scope {ApiScopes.ProductionControl} as well");
                 try
                 {
-                    var created = await invites.CreateAsync(body.Name ?? "", ctx.User.Identity?.Name, body.Role ?? Roles.Viewer);
-                    await audit.WriteAsync("user-invite", true, detail: $"{created.User.UserName} ({body.Role ?? "viewer"})");
+                    var created = await invites.CreateAsync(name, ctx.User.Identity?.Name, role);
+                    await audit.WriteAsync("user-invite", true, detail: created.Describe());
                     return Results.Created($"{Prefix}/users/{created.User.UserName}",
                         new ApiInvite(created.User.UserName!, Secrets.FormatCode(created.Code), created.ExpiresAt, options.Value.PublicBase + "/Enroll"));
                 }
@@ -842,15 +910,20 @@ public static class HubApi
             .Scope(ApiScopes.UsersWrite, unrestricted: true)
             .Doc("inviteUser", TagUsers, "Invite a user",
                 "Creates the user if needed and returns a one-time code (valid 24 h) with which they register a passkey at enrollUrl. " +
-                "For an existing user this replaces their open code (lost device).")
-            .Produces<ApiInvite>(201).Errors(400);
+                "For an existing user this replaces their open code (lost device) and changes nothing else; 409 when another role is asked for. " +
+                "For an operator or admin, new or existing, it also needs scope production:control.")
+            .Produces<ApiInvite>(201).Errors(400, 403, 409);
 
         api.MapPut("/users/{user}/role", async ([Description("User name or id.")] string user, ApiRoleRequest body, HttpContext ctx,
                 UserAdminService admin, UserManager<HubUser> users, AuditService audit) =>
             {
                 if (await admin.FindAsync(user) is not { } u) return Error(404, $"user '{user}' not found");
-                switch (await admin.SetRoleAsync(users.GetUserId(ctx.User)!, u, body.Role))
+                switch (await admin.SetRoleAsync(users.GetUserId(ctx.User)!, u, body.Role, mayRaise: Caller(ctx).Scopes.Contains(ApiScopes.ProductionControl)))
                 {
+                    case UserAdminService.Refusal.RaiseForbidden: return Error(403, $"giving {u.UserName} role {body.Role} needs scope {ApiScopes.ProductionControl} as well");
+                    case UserAdminService.Refusal.Changed:
+                        await audit.WriteAsync("user-role", false, detail: $"{u.UserName} → {body.Role}: {ChangedMeanwhile}");
+                        return Error(409, $"{u.UserName} was changed by somebody else at the same moment; look again (listUsers) and retry");
                     case UserAdminService.Refusal.InvalidRole: return Error(400, "role must be admin, operator or viewer");
                     case UserAdminService.Refusal.Self: return Error(403, "the token's owner cannot change their own role");
                     case UserAdminService.Refusal.LastAdmin: return Error(409, "there must be at least one admin");
@@ -859,7 +932,8 @@ public static class HubApi
                 return Results.Ok(new ApiMessage($"{u.UserName} is now {body.Role}; their web sessions end, their tokens follow the new role at once"));
             })
             .Scope(ApiScopes.UsersWrite, unrestricted: true)
-            .Doc("setUserRole", TagUsers, "Change a user's role", "Sets admin, operator or viewer. Not for the token's own owner; the last admin stays admin.")
+            .Doc("setUserRole", TagUsers, "Change a user's role", "Sets admin, operator or viewer. Not for the token's own owner; the last admin stays admin. " +
+                "A higher role than before also needs scope production:control.")
             .Produces<ApiMessage>().Errors(400, 403, 404, 409);
 
         api.MapDelete("/users/{user}", async ([Description("User name or id.")] string user, HttpContext ctx, UserAdminService admin,
@@ -868,6 +942,9 @@ public static class HubApi
                 if (await admin.FindAsync(user) is not { } u) return Error(404, $"user '{user}' not found");
                 switch (await admin.DeleteAsync(users.GetUserId(ctx.User)!, u))
                 {
+                    case UserAdminService.Refusal.Changed:
+                        await audit.WriteAsync("user-delete", false, detail: $"{u.UserName}: {ChangedMeanwhile}");
+                        return Error(409, $"{u.UserName} was changed by somebody else at the same moment; look again (listUsers) and retry");
                     case UserAdminService.Refusal.Self: return Error(403, "the token's owner cannot delete themselves");
                     case UserAdminService.Refusal.LastAdmin: return Error(409, "the last admin cannot be deleted");
                 }

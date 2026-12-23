@@ -40,7 +40,7 @@ public static class Cli
         {
             Console.Error.WriteLine("""
                 usage: hostcontrol admin invite <name> [--role R]      create the user (role admin|operator|viewer, default admin) and print a one-time code
-                       hostcontrol admin server-add <name> <agent-url>  register a server and print the agent install command
+                       hostcontrol admin server-add <name> <agent-url>  register a server (or take an existing one) and print the agent install command
                        hostcontrol admin server-url <name> <agent-url>  change the agent URL and print the command for the host
                        hostcontrol admin check <server>                 call the agent (signed) and list its units
                        hostcontrol admin update <server>|--all          bring the agent to the build this hub ships and wait for it
@@ -55,8 +55,9 @@ public static class Cli
         {
             var created = await invites.CreateAsync(name, "cli", role);
             var audit = scope.ServiceProvider.GetRequiredService<AuditService>();
-            await audit.WriteAsync("user-invite", true, detail: created.User.UserName, user: "cli");
-            Console.WriteLine($"user:    {created.User.UserName}");
+            await audit.WriteAsync("user-invite", true, detail: created.Describe(), user: "cli");
+            Console.WriteLine($"user:    {created.User.UserName} ({created.Role})");
+            if (created.Existing) Console.WriteLine($"note:    exists already: new code only, the role stays {created.Role}");
             Console.WriteLine($"code:    {Secrets.FormatCode(created.Code)}");
             Console.WriteLine($"valid:   until {created.ExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm}");
             Console.WriteLine($"enroll:  {options.PublicBase}/Enroll");
@@ -86,7 +87,7 @@ public static class Cli
         {
             server.LastError = info.Error;
             await db.SaveChangesAsync();
-            Console.Error.WriteLine($"{name}: {info.Error} (HTTP {info.Status})");
+            Console.Error.WriteLine($"{name}: {info.Error}");
             return 1;
         }
         var i = info.Value!;
@@ -183,7 +184,7 @@ public static class Cli
         var old = server.AgentUrl;
         if (!await servers.SetAgentUrlAsync(server, agentUrl))
         {
-            Console.Error.WriteLine("agent-url: http(s) URL without path");
+            Console.Error.WriteLine("agent-url: http(s) URL without path (max 255)");
             return 2;
         }
         // The running hub reads the URL from the database at every agent call.
@@ -200,30 +201,30 @@ public static class Cli
 
     private static async Task<int> ServerAddAsync(IServiceProvider services, string name, string agentUrl)
     {
-        name = name.Trim().ToLowerInvariant();
-        agentUrl = agentUrl.Trim().TrimEnd('/');
-        if (!ServerService.IsValidName(name) || !ServerService.IsValidAgentUrl(agentUrl + "/"))
+        name = ServerService.NormalizeName(name);
+        agentUrl = ServerService.NormalizeAgentUrl(agentUrl);
+        await using var scope = services.CreateAsyncScope();
+        var servers = scope.ServiceProvider.GetRequiredService<ServerService>();
+        var audit = scope.ServiceProvider.GetRequiredService<AuditService>();
+        // The same way as the add page and the API, so that all leave the same trace in the audit log.
+        var (server, refusal) = await servers.AddAsync(name, agentUrl);
+        if (refusal is ServerService.AddRefusal.InvalidName or ServerService.AddRefusal.InvalidUrl)
         {
-            Console.Error.WriteLine("name: a-z, 0-9 and '-' (max 63); agent-url: http(s) URL without path");
+            Console.Error.WriteLine("name: a-z, 0-9 and '-' (max 63); agent-url: http(s) URL without path (max 255)");
             return 2;
         }
-        await using var scope = services.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<HostControl.Hub.Data.HubDbContext>();
-        var servers = scope.ServiceProvider.GetRequiredService<ServerService>();
-        var server = db.Servers.FirstOrDefault(s => s.Name == name);
-        if (server is null)
+        if (server is not null) await audit.WriteAsync("server-add", true, server: name, detail: server.AgentUrl, user: "cli");
+        else
         {
-            server = new HostControl.Hub.Data.Server { Name = name, AgentUrl = agentUrl };
-            db.Servers.Add(server);
-            await db.SaveChangesAsync();
-        }
-        else if (server.AgentUrl != agentUrl)
-        {
-            Console.Error.WriteLine($"server {name} exists with agent url {server.AgentUrl}");
-            return 1;
+            server = scope.ServiceProvider.GetRequiredService<HostControl.Hub.Data.HubDbContext>().Servers.First(s => s.Name == name);
+            if (ServerService.NormalizeAgentUrl(server.AgentUrl) != agentUrl)
+            {
+                Console.Error.WriteLine($"server {name} exists with agent url {server.AgentUrl}");
+                return 1;
+            }
         }
         var (token, expires) = await servers.NewEnrollmentTokenAsync(server);
-        await scope.ServiceProvider.GetRequiredService<AuditService>().WriteAsync("server-token", true, server: name, user: "cli");
+        await audit.WriteAsync("server-token", true, server: name, user: "cli");
         Console.WriteLine($"server:  {name} ({server.Id})");
         Console.WriteLine($"valid:   until {expires.ToLocalTime():yyyy-MM-dd HH:mm}, single use");
         Console.WriteLine("run as root on the server:");

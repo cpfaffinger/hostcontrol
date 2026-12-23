@@ -88,6 +88,7 @@ public sealed class HubApiTests : IAsyncLifetime
         s.AddScoped<ServerService>();
         s.AddScoped<DnsService>();
         s.AddSingleton<JobAuditTracker>();
+        s.AddSingleton<JobFollower>();
         s.AddSingleton(new AgentBinaries(Path.Combine(_root, "shipped")));
         s.AddSingleton<AgentUpdater>();
         s.AddSingleton<UnitCache>();
@@ -98,6 +99,7 @@ public sealed class HubApiTests : IAsyncLifetime
         s.AddSingleton<ComposeService>();
         s.AddHubApi(options);
         _hub = builder.Build();
+        HubErrors.Use(_hub);
         _hub.UseRouting();
         _hub.UseRateLimiter();
         _hub.UseAuthentication();
@@ -233,9 +235,11 @@ public sealed class HubApiTests : IAsyncLifetime
         Assert.Equal(JobStates.Succeeded, done!.State);
         Assert.Contains("systemctl restart dockerweb@stage01", done.Output);
 
-        var audit = await http.GetFromJsonAsync<List<ApiAuditEntry>>("audit?server=web1");
+        // The hub follows the job by itself; its entry comes a moment later.
+        var audit = await HubCoreHarness.EventuallyAsync(() => http.GetFromJsonAsync<List<ApiAuditEntry>>("audit?server=web1"),
+            l => l!.Any(e => e.Action == "restart-done"));
         Assert.Contains(audit!, e => e.Action == "restart" && e.User == "olga [test]" && e.Unit == "dockerweb/stage01" && e.Success);
-        Assert.Contains(audit!, e => e.Action == "restart-done" && e.Success && e.Detail == $"job {job.Id}, exit 0");
+        Assert.Contains(audit!, e => e.Action == "restart-done" && e.User == "olga [test]" && e.Success && e.Detail == $"job {job.Id}, exit 0");
     }
 
     private int UnitListCalls()
@@ -326,9 +330,10 @@ public sealed class HubApiTests : IAsyncLifetime
         var prd = Client(await TokenAsync("olga", [ApiScopes.UnitsControl, ApiScopes.ProductionControl]));
         Assert.Equal((HttpStatusCode)428, (await prd.PostAsync("servers/web1/units/dockerweb/shop/image-update", null)).StatusCode);
 
-        // The hub follows the job and writes the history (the fake docker has no running image: skipped).
+        // The hub follows the job and writes the history (the fake docker has no running image: skipped). The entry can be
+        // there from the start, as "running".
         List<ApiImageUpdate>? history = null;
-        for (var i = 0; i < 100 && history is not { Count: > 0 }; i++)
+        for (var i = 0; i < 100 && history?.FirstOrDefault() is null or { Result: "running" }; i++)
         {
             await Task.Delay(100);
             history = await plain.GetFromJsonAsync<List<ApiImageUpdate>>("image-updates?server=web1&unit=dockerweb/stage01");
@@ -398,7 +403,7 @@ public sealed class HubApiTests : IAsyncLifetime
     [Fact]
     public async Task Monitor_settings_go_to_the_agent_and_its_events_into_the_audit_log()
     {
-        var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite, ApiScopes.AuditRead]));
+        var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite, ApiScopes.ProductionControl, ApiScopes.AuditRead])); // web1 has a prd stage
         var status = await admin.GetFromJsonAsync<MonitorStatus>("servers/web1/monitor");
         Assert.False(status!.Settings.Enabled);
         Assert.Null(status.Legacy);
@@ -444,7 +449,7 @@ public sealed class HubApiTests : IAsyncLifetime
     [Fact]
     public async Task Unit_monitor_is_read_and_changed_per_unit()
     {
-        var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite, ApiScopes.UnitsRead]));
+        var admin = Client(await TokenAsync("alice", [ApiScopes.ServersRead, ApiScopes.ServersWrite, ApiScopes.ProductionControl, ApiScopes.UnitsRead]));
         var before = await admin.GetFromJsonAsync<ApiUnitMonitor>("servers/web1/units/dockerweb/shop/monitor");
         Assert.Equal("containers", before!.Mode);
         Assert.False(before.MonitorEnabled);
@@ -579,7 +584,7 @@ public sealed class HubApiTests : IAsyncLifetime
     [Fact]
     public async Task Users_keep_at_least_one_admin_and_owners_cannot_change_themselves()
     {
-        var http = Client(await TokenAsync("alice", [ApiScopes.UsersRead, ApiScopes.UsersWrite]));
+        var http = Client(await TokenAsync("alice", [ApiScopes.UsersRead, ApiScopes.UsersWrite, ApiScopes.ProductionControl]));
         var self = await http.PutAsJsonAsync("users/alice/role", new ApiRoleRequest(Roles.Viewer));
         Assert.Equal(HttpStatusCode.Forbidden, self.StatusCode);
 

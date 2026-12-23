@@ -47,6 +47,38 @@ public sealed class AgentConfig
     public static void SaveKey(string dir, ECDsa key) => WriteOwnerOnly(KeyPath(dir), Signing.ExportPrivatePem(key));
 
     /// <summary>
+    /// The key of an enrollment whose outcome is not known yet. It is on disk before the hub learns the public part, so
+    /// the hub never trusts a key that is lost, and an interrupted enrollment can be repeated with the same key.
+    /// </summary>
+    public static string PendingKeyPath(string dir) => KeyPath(dir) + ".pending";
+
+    public static ECDsa PendingKey(string dir)
+    {
+        var path = PendingKeyPath(dir);
+        try
+        {
+            if (File.Exists(path)) return Signing.ImportPem(File.ReadAllText(path));
+        }
+        catch (Exception ex) when (ex is ArgumentException or CryptographicException)
+        {
+            // no key: make a new one
+        }
+        var key = Signing.CreateKey();
+        WriteOwnerOnly(path, Signing.ExportPrivatePem(key));
+        return key;
+    }
+
+    /// <summary>
+    /// The hub has accepted the pending key. The configuration comes first, because only writing it can fail (disk full):
+    /// then the previous registration is still complete.
+    /// </summary>
+    public void SaveWithPendingKey(string dir)
+    {
+        Save(dir);
+        File.Move(PendingKeyPath(dir), KeyPath(dir), overwrite: true);
+    }
+
+    /// <summary>
     /// Writes the file so that it is never readable by others (not even for a moment) and replaces the old
     /// one in a single step, so a crash cannot leave half a key or half a config behind.
     /// </summary>
@@ -88,8 +120,15 @@ public sealed class AgentState
     public ECDsa AgentKey { get; }
     public string AgentKeyId { get; }
     public IReadOnlyList<(string Id, ECDsa Key)> HubKeys { get; }
+
+    /// <summary>
+    /// How long all commands for one reading request may take together. Less than the 30 s the hub waits, so that it gets
+    /// the agent's reason instead of "did not answer in time".
+    /// </summary>
+    public TimeSpan QueryBudget { get; init; } = TimeSpan.FromSeconds(20);
 }
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web, WriteIndented = true)]
 [JsonSerializable(typeof(AgentConfig))]
+[JsonSerializable(typeof(List<UnitMonitor.Memory>))]
 public sealed partial class AgentJson : JsonSerializerContext;

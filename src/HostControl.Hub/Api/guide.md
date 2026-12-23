@@ -7,7 +7,8 @@ to the agents and offers this REST API. Everything the web UI can read or do is 
 - OpenAPI 3.1 description: `{{BASE}}/api/v1/openapi.json` (machine-readable, every operation with its required scope)
 - This guide: `{{BASE}}/api/v1/guide.md` (also linked from `{{BASE}}/api/v1`, `{{BASE}}/llms.txt`, every 401
   answer and its `Link` header)
-- JSON in and out, property names in camelCase, times in ISO 8601 (UTC), numbers as JSON numbers.
+- JSON in and out, property names in camelCase, times in ISO 8601 (UTC), numbers as JSON numbers. Unknown fields in a
+  request body are refused (`400` naming the field), so a misspelled one is not silently ignored.
 - In the OpenAPI document every operation carries `x-required-scope`, `x-minimum-role` and `x-all-servers-only`.
 
 ## Authentication
@@ -35,9 +36,16 @@ at once; when the owner is deleted, their tokens are deleted.
 {{SCOPES}}
 
 Presets in the UI: **read** = all read scopes of the role, **read/write** = every scope the role allows except
-`production:control`, or a custom selection. `production:control` is only given on purpose: it is needed *in
-addition* for any action (start, stop, restart, backups) on a production unit. A token can also be **limited to servers**: other servers then answer 404, and calls that are not
-about one server (adding servers, users) are refused.
+`production:control` and `users:write`, or a custom selection. Those two are only given on purpose.
+`production:control` is needed *in addition* for
+
+- any action (start, stop, restart, backups, updates and update checks) on a production unit,
+- changing the monitoring of a production unit, or of a server that has production units,
+- unmarking or removing a production server,
+- making somebody operator or admin, and a one-time code for an operator or admin (also for yourself).
+
+A token can also be **limited to servers**: other servers then answer 404, and calls that are not about one server
+(adding servers, users) are refused.
 
 Missing scope: `403` with a message naming the scope.
 
@@ -55,7 +63,8 @@ Missing scope: `403` with a message naming the scope.
   server.
 - **allowedActions** in `getUnit` lists what the agent permits for the unit. Check it before acting; on a
   production server the hub additionally refuses `backup-delete`.
-- **Backups**: ten slots `0`-`9` per dockerweb stage. `save` overwrites the slot, `restore` overwrites the stage.
+- **Backups**: ten slots `0`-`9` per dockerweb stage. `save` replaces what is in the slot; with the body
+  `{"overwrite": false}` it answers `409` instead when the slot already holds a backup. `restore` overwrites the stage.
 - **Jobs**: start, stop, restart, backup save and backup restore run as jobs on the agent. The action answers `202`
   with a job at once; follow it with `GET /servers/{server}/jobs/{id}?wait=60`, which returns as soon as the job
   has finished (state `succeeded` or `failed`, with `exitCode` and `output`), or after the wait with state
@@ -77,9 +86,10 @@ Missing scope: `403` with a message naming the scope.
 ## Agents and their updates
 
 Each server's agent runs the build the hub ships. The hub checks every agent when it starts and every 30 minutes
-and **updates outdated agents by itself** (audit user `auto`): other servers first, production servers only an
-hour after the new build arrived and only if its update failed nowhere else (`build.state` stays `outdated` with a
-note until then). Admins can order it any time with `POST /servers/{server}/agent/update`. The hub never updates an agent while a job of one of its units runs. During
+and **updates outdated agents by itself** (audit user `auto`): other servers first, production servers one after the
+other, only once the build has run for an hour on a server without production and only if its update failed nowhere
+(`build.state` stays `outdated` until then, `build.detail` says what it waits for). Admins can order it any time with
+`POST /servers/{server}/agent/update`. The hub never updates an agent while a job of one of its units runs. During
 an update the agent restarts and is unreachable for up to a minute: calls for that server then answer `503`.
 Wait a few seconds and retry. Results of finished jobs are lost with the restart.
 
@@ -115,7 +125,7 @@ What applies to all units of a server (on/off, interval, attempts, restart limit
 | Status | Meaning |
 |---|---|
 | `ok` | healthy |
-| `failing` | down and not restarted (autoRestart off, or the restart failed) |
+| `failing` | down and not restarted (autoRestart off, the restart failed, or docker or systemd did not answer; see `detail`) |
 | `restarted` | restarted by the monitor, not healthy yet |
 | `suspended` | restart limit reached; the agent waits for a person |
 | `stopped` | its systemd service is not active: stopped on purpose, not checked |
@@ -124,8 +134,10 @@ What applies to all units of a server (on/off, interval, attempts, restart limit
 
 A unit in `failing` or `suspended` needs a person: look at its logs and recent changes (see **Investigate a
 problem**) instead of restarting it in a loop. To change the server-wide values, `GET` the settings, change the
-fields and `PUT` the whole `settings` object back (`PUT /servers/{server}/monitor`, scope `servers:write`). The monitor's own
-events (restarts, recoveries) are in the audit log as user `monitor`.
+fields and `PUT` the whole `settings` object back (`PUT /servers/{server}/monitor`, scope `servers:write`); `enabled` must
+be in it. A unit the server does not have answers `404`; only `{"mode": "off"}` works for it when it left a check behind
+(renamed or removed unit), and removes that. The monitor's own events (restarts, recoveries) are in the audit log as
+user `monitor`.
 
 ## Images of dockerweb stages
 
@@ -134,9 +146,20 @@ newest build of its tag in the registry (`latestVersion`, `latestDigest`); `stat
 `unknown` (registry could not tell) or `missing` (no container). `POST /servers/{server}/units/dockerweb/{name}/image-update`
 updates one stage as a job: pull, recreate the container if the image changed, wait for healthy, otherwise back to
 the old image. The job's last output line is `[hostcontrol-result] {"result": "updated" | "current" | "rolled-back" |
-"failed" | "skipped", ...}`. Production units need `{"confirm": "<unit name>"}` (428 otherwise). The hub also
+"rollback-failed" | "failed" | "skipped", ...}`. `rollback-failed`: the new image did not get healthy and the old one could
+not be brought back - the unit is probably down, tell a person. `failed` says nothing about the image (pull or agent
+problem). Production units need `{"confirm": "<unit name>"}` (428 otherwise). The hub also
 updates by itself at night (`autoHold` says why a stage waits: production delay, an earlier failure,
-`DOCKERWEB_AUTOUPDATE=0`). Every update is kept: `GET /image-updates?server=web1&unit=shop`.
+`DOCKERWEB_AUTOUPDATE=0`). It tries again after a `failed`; only `rolled-back` and `rollback-failed` hold the image back.
+
+While another stage of the same host with the same tag has to wait, the tag keeps naming the image it named before the
+update: the updated stage runs the new image, and a restart of the waiting one does not install it. But a restart of
+the updated stage starts the old image again, too, until the others have been updated; the `detail` of the update says
+so. Do not restart a stage "to be sure" after its update.
+
+Every update is kept: `GET /image-updates?server=web1&unit=shop`; the entry is there from the start, with result
+`running` until the job has finished. An update that was ordered in a list and could not be started has the result
+`skipped` with the reason.
 
 Do not update production stages on your own initiative; a newer image reaches them automatically once newer
 images have run on servers without production for the delay.
@@ -144,15 +167,24 @@ images have run on servers without production for the delay.
 ## Updates of compose projects
 
 `GET /servers/{server}/compose` lists every compose project with its containers: the image each one runs and
-`outdated` when its reference already points at a newer image on the host (pulled or built, not applied yet), plus
+`outdated` when its reference already points at a newer image on the host (pulled or built by hand, not applied yet), plus
 `lastRun`, the last update or check. Whether the registry or a build has something new is only known after a check:
 `POST /servers/{server}/units/compose/{name}/compose-update?check=true` pulls and builds and recreates nothing (result
-`pending` when something is new). Without `check` the job also recreates only the containers whose image changed,
-waits until the project is healthy and otherwise puts the old images back. The job's last output line is
-`[hostcontrol-compose] {"result": "updated" | "current" | "pending" | "held" | "partial" | "rolled-back" | "failed" |
-"skipped", "changes": [...], "errors": [...]}` (`partial`: applied, but a pull or build failed). On production servers
-an update needs `{"confirm": "<project name>"}`. The hub runs it for every running project each night
-(`HOSTCONTROL_AUTOUPDATE=0` in a project's `.env` leaves it out). History: `GET /image-updates?kind=compose&server=web1`.
+`pending` when something is new). The tags stay at the images that run, so a restart does not install what was only
+checked, and `outdated` stays false: look at `lastRun`. Without `check` the job also recreates only the containers whose
+image changed, waits until the project is healthy and otherwise puts the old images back. The job's last output line is
+`[hostcontrol-compose] {"result": "updated" | "current" | "pending" | "held" | "partial" | "rolled-back" |
+"rollback-failed" | "failed" | "skipped", "changes": [...], "errors": [...], "held": [...]}` (`partial`: applied, but a pull or
+build failed; `rollback-failed`: the old images could not be brought back, tell a person). On production servers
+an update needs `{"confirm": "<project name>"}` and scope `production:control`, and so does a check, because it pulls and
+builds there. The hub runs the update for every running project each night
+(`HOSTCONTROL_AUTOUPDATE=0` in a project's `.env` leaves it out). `held` in the output lists new images the nightly run left
+out: their update was rolled back before, or they are databases on a production server (the hub setting
+"Datenbank-Images in Produktion automatisch aktualisieren" is off by default). The result is `held` only when nothing
+else was new. That is not an error; an update a person orders applies them too. An error `no rollback image for
+<service> ...` means that this service was left out, because nothing could bring its old image back (the text says why).
+Restarting the project changes it over, without that way back: ask a person first.
+History: `GET /image-updates?kind=compose&server=web1`.
 
 ## Typical workflows
 
@@ -161,8 +193,8 @@ In the workflows, paths are relative to `/api/v1`.
 **Overview**: `GET /units` lists the units of all servers in one call. The hub keeps these lists and refreshes
 them every minute; the answer is at most `maxAge` seconds old (default 15, `fetchedAt` per server, `maxAge=0`
 asks every agent now). Agents that do not answer within 8 s show `units: null` and an `error`. For the current
-state of one unit, e.g. after an action, call `getUnit`, which always asks the agent. Lists are never paged. To look at one unit you know by name, call `getUnit`
-directly: `GET /servers/{server}/units/{kind}/{name}`.
+state of one unit, e.g. after an action, call `getUnit`, which always asks the agent. Unit lists are never paged. To look
+at one unit you know by name, call `getUnit` directly: `GET /servers/{server}/units/{kind}/{name}`.
 
 **Restart a unit and wait for it**
 
@@ -181,7 +213,8 @@ GET /api/v1/servers/web1/units/dockerweb/shop      # repeat until healthy
 ```
 
 **Back up before a risky change**: `getUnit` → pick a free slot (a number 0-9 not in `backups`) →
-`POST .../backups/{slot}/save` (no body) → wait for the job → `getUnit` shows the slot in `backups`.
+`POST .../backups/{slot}/save` with `{"overwrite": false}` (`409`: somebody filled the slot meanwhile, take another one) →
+wait for the job → `getUnit` shows the slot in `backups`.
 
 **Investigate a problem**: `GET /servers/web1/units/dockerweb/shop` (state, health, containers) →
 `GET /servers/web1/units/dockerweb/shop/logs?tail=300` → `GET /audit?server=web1&unit=dockerweb/shop` for recent
@@ -189,6 +222,9 @@ changes.
 
 **Add a server** (admin): `POST /servers {"name": "web2", "agentUrl": "https://web2-agent.example.com"}` → run the
 returned `installCommand` as root on the host → poll `GET /servers/web2` until `enrolled` is true.
+
+**Give a user a new one-time code** (admin, lost device): `POST /users {"name": "vic"}` without a role. The role of an
+existing user does not change this way; asking for another one answers `409`.
 
 ## Confirmation
 
@@ -201,17 +237,18 @@ agent asking that question; take it back to the person.
 ## Audit log
 
 `GET /audit` lists changes newest first, from the web UI and the API alike. `user` is the person, with the token
-name in brackets for API calls (`alice [deploy-bot]`). Action names:
+name in brackets for API calls (`alice [deploy-bot]`). One call returns the newest 100 entries, up to 500 with `limit`; for
+older ones pass the smallest `id` you got as `before=<id>`, until fewer than `limit` come back. Action names:
 
 | Action | Written when |
 |---|---|
 | `start`, `stop`, `restart`, `backup-save N`, `backup-restore N` | the action was sent to the agent (`success` false: refused) |
-| the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the hub saw the job finish; `detail` is `job <id>, exit <code>` |
+| the same with `-done`, e.g. `restart-done`, `backup-save 3-done` | the job has finished; `user` is who started it, `detail` is `job <id>, exit <code>` (or why the result is unknown) |
 | `backup-delete N` | a backup was deleted |
 | `image-update`, `image-update-done` | an image update was started / has finished; `detail` says `auto` or `manual`, the job and the outcome (user `auto` for the nightly run) |
 | `image-takeover`, `image-legacy-on` | the hub switched the host's own `dockerweb-update` off / on again |
 | `settings` | an admin changed settings of the hub (detail: keys and new values, secrets by name only) |
-| `image-lag-mail`, `mail-test` | the hub mailed that stages lag behind their image (user `auto`; failed: the relay's error) / a test mail from the CLI |
+| `image-lag-mail`, `update-failure-mail`, `mail-test` | the hub mailed that stages lag behind their image / that automatic updates of the night failed (user `auto`; `success` false: the relay's error) / a test mail from the CLI |
 | `compose-update`, `compose-check`, `compose-update-done` | an update or check of a compose project was started / has finished (`detail`: trigger, job, result, changed services, errors) |
 | `compose-takeover`, `compose-legacy-on` | the hub switched the compose phase of `docker-housekeeping` off / on again |
 | `server-add`, `server-delete`, `server-token`, `server-check`, `server-production`, `server-url`, `dns-create`, `agent-update`, `agent-enroll` | server administration |
@@ -220,22 +257,27 @@ name in brackets for API calls (`alice [deploy-bot]`). Action names:
 | `user-invite`, `user-role`, `user-delete`, `login`, `passkey-add`, `api-token-create`, `api-token-revoke`, ... | users and sign-in |
 
 The `action` filter matches the start of the name: `action=backup-restore` finds restores and their `-done`
-entries. A `-done` entry is written when the job's end is observed, through `getJob` or the web UI showing the
-job; poll your jobs to the end so the log is complete.
+entries. The hub follows every job it started itself and writes the `-done` entry a few seconds after its end, whether
+anybody polls the job or not. Failed sign-ins and enrollments of callers nobody knows are counted: one entry per address,
+action and hour, kept for 90 days.
 
 ## Errors
 
-Every error is JSON `{"error": "message"}`.
+Every error is JSON `{"error": "message"}`, also for a path or method that does not exist. The message names the field or
+parameter that is wrong.
 
 | Status | Meaning |
 |---|---|
-| 400 | invalid input |
+| 400 | invalid input: unknown or missing field, wrong type, value the hub or the agent refuses |
 | 401 | token missing, unknown, expired or revoked |
-| 403 | scope missing (also `production:control` for production units), token limited to other servers, or the action is forbidden (e.g. backup deletion on production) |
+| 403 | scope missing (also `production:control`, see **Permissions**), token limited to other servers, or the action is forbidden (e.g. backup deletion on production) |
 | 404 | server, unit, job or user not found (or outside the token's servers) |
-| 409 | server not enrolled, another job of the unit is running, or a rule like "at least one admin" |
+| 405 | the path exists, but not with this method |
+| 409 | server not enrolled, another job of the unit is running, the backup slot is in use (`overwrite: false`), or a rule like "at least one admin" |
+| 415 | the body is not sent as `Content-Type: application/json` |
 | 428 | confirmation needed (see above) |
 | 429 | rate limit: wait and retry |
+| 500 | an error in the hub itself: tell an admin |
 | 503 | the agent could not be reached (e.g. it is updating) or failed: retry after a few seconds |
 
 A `502` or `504` with a plain-text or HTML body does not come from the API but from the proxy in front of the hub

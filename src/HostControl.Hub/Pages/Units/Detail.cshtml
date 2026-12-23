@@ -17,7 +17,7 @@
             {
                 <span class="badge lg @Display.Tone(u)"><span class="dot"></span>@Display.StateLabel(u)</span>
                 @if (u.Profile is not null) { <span class="badge lg @(u.Profile == "prd" ? "prd" : "neutral")">@u.Profile</span> }
-                @if (Model.Server!.Production) { <span class="badge lg prd" title="Produktionsserver: Bestätigung für Stoppen, Neustart und Wiederherstellen, keine Backups löschen">Produktionsserver</span> }
+                @if (Model.Server!.Production) { <span class="badge lg prd" title="Produktionsserver: Bestätigung für Stoppen, Neustart, Wiederherstellen und Überschreiben von Backups, keine Backups löschen">Produktionsserver</span> }
             }
         </div>
         <p class="sub">@(Model.Kind == UnitKinds.Dockerweb ? "dockerweb-Stage" : "Compose-Projekt") auf @Model.Server.Name@if (u?.Hostname is not null) { <text> · </text><a href="https://@u.Hostname" target="_blank" rel="noopener">@u.Hostname</a> }</p>
@@ -29,7 +29,8 @@
             {
                 // "Starten" also takes over containers that run without their systemd service.
                 var running = u!.State == "running" && !Display.IsUnmanaged(u);
-                var disabled = action == "start" && running || action == "stop" && u.State is "stopped" or "missing";
+                // "Stoppen" also stops a service that is active without containers: the monitor would start those again.
+                var disabled = action == "start" && running || action == "stop" && u.State is "stopped" or "missing" && u.UnitActive != "active";
                 var label = action switch { "start" => "Starten", "restart" => "Neu starten", _ => "Stoppen" };
                 <form method="post" asp-page-handler="Action" class="inline">
                     <input type="hidden" name="action" value="@action" />
@@ -53,11 +54,16 @@
 {
     <div class="flash error" role="alert">@Model.Error</div>
 }
+@if (u?.Note is { Length: > 0 } note)
+{
+    <div class="flash warn" role="status"><strong>Hinweis des Agents:</strong> @note</div>
+}
 @if (u is not null && Display.IsUnmanaged(u))
 {
     <div class="flash warn" role="status">
         <strong>Läuft ohne systemd.</strong> Die Container laufen, aber <code>@u.SystemdUnit</code> ist <code>@u.UnitActive</code> – vermutlich von Hand mit <code>docker compose up</code> gestartet.
-        Die Überwachung lässt die Unit deshalb in Ruhe, und nach einem Neustart des Servers kommt sie nicht über systemd wieder.
+        @if (u.UnitActive == "failed") { <text>Nach einem Neustart des Servers kommt sie so vermutlich nicht wieder.</text> }
+        else { <text>Die Überwachung lässt die Unit deshalb in Ruhe, und nach einem Neustart des Servers kommt sie nicht über systemd wieder.</text> }
         @if (canOperate) { <text><strong>Starten</strong> übernimmt die laufenden Container in den Dienst; für den Systemstart auf dem Server zusätzlich <code>systemctl enable @u.SystemdUnit</code>.</text> }
     </div>
 }
@@ -76,11 +82,23 @@
     </section>
 }
 
-@if (d is not null && u is not null)
+@{
+    var mon = Monitors.Get(Model.ServerId);
+    var showMonitor = d is not null || !Model.UnitGone && mon is not null;
+}
+@if (d is not null || showMonitor || Model.ImageHistory.Count > 0)
 {
     <div class="layout">
         <div class="main">
-            @if (u.Kind == UnitKinds.Dockerweb)
+            @if (d is null && Model.ImageHistory.Count > 0)
+            {
+                // Without the agent's answer the hub's own history is what there is; usually it says why.
+                <section class="card pad" id="image">
+                    <h2 class="m0">@Icon.Svg("download", 18) Verlauf der Updates</h2>
+                    <partial name="_History" model="Model.ImageHistory" />
+                </section>
+            }
+            @if (d is not null && Model.Kind == UnitKinds.Dockerweb)
             {
                 <section class="card clip" id="backups">
                     <div class="card-head">
@@ -91,7 +109,7 @@
                         @if (canOperate && Model.FreeSlot is not null)
                         {
                             <form method="post" asp-page-handler="Backup" class="inline">
-                                <input type="hidden" name="slot" value="@Model.FreeSlot" /><input type="hidden" name="op" value="save" />
+                                <input type="hidden" name="slot" value="@Model.FreeSlot" /><input type="hidden" name="op" value="save" /><input type="hidden" name="overwrite" value="false" />
                                 <button type="submit" class="btn primary sm">@Icon.Svg("database")Neues Backup (Platz @Model.FreeSlot)</button>
                             </form>
                         }
@@ -112,10 +130,27 @@
                                 @if (canOperate)
                                 {
                                     <div class="row-actions inline">
-                                        <form method="post" asp-page-handler="Backup" class="inline">
-                                            <input type="hidden" name="slot" value="@b.Slot" /><input type="hidden" name="op" value="save" />
-                                            <button type="submit" class="btn sm">@Icon.Svg("database")Überschreiben</button>
-                                        </form>
+                                        @if (Model.IsProduction)
+                                        {
+                                            <details class="restore">
+                                                <summary class="btn sm">Überschreiben …</summary>
+                                                <form method="post" asp-page-handler="Backup" class="restore-form">
+                                                    <input type="hidden" name="slot" value="@b.Slot" /><input type="hidden" name="op" value="save" /><input type="hidden" name="overwrite" value="true" />
+                                                    <p class="xs muted">Ersetzt Backup @b.Slot durch den jetzigen Stand. Zur Bestätigung den Unit-Namen eingeben.</p>
+                                                    <div class="inline">
+                                                        <input name="confirm" class="confirm-input" placeholder="@Model.Name" required aria-label="Unit-Name zur Bestätigung für Überschreiben" autocomplete="off" />
+                                                        <button type="submit" class="btn sm warn">@Icon.Svg("database")Überschreiben</button>
+                                                    </div>
+                                                </form>
+                                            </details>
+                                        }
+                                        else
+                                        {
+                                            <form method="post" asp-page-handler="Backup" class="inline confirm-form" data-confirm="Backup @b.Slot (@Display.Time(b.CreatedAt)) durch den jetzigen Stand ersetzen? Das alte Backup ist danach weg.">
+                                                <input type="hidden" name="slot" value="@b.Slot" /><input type="hidden" name="op" value="save" /><input type="hidden" name="overwrite" value="true" />
+                                                <button type="submit" class="btn sm">@Icon.Svg("database")Überschreiben</button>
+                                            </form>
+                                        }
                                         @if (Model.Allows("backup-delete"))
                                         {
                                             <form method="post" asp-page-handler="DeleteBackup" class="inline confirm-form" data-confirm="Backup @b.Slot löschen?">
@@ -145,105 +180,118 @@
                 </section>
             }
 
-            <section class="card clip">
-                <div class="card-head">
-                    <h2>Logs</h2>
-                    <div class="inline">
-                        <label class="inline small"><input type="checkbox" id="log-follow" /> Mitlaufen</label>
-                        <select id="log-tail" aria-label="Zeilen" class="btn sm sel-sm">
-                            <option value="200">200 Zeilen</option>
-                            <option value="1000">1000 Zeilen</option>
-                            <option value="5000">5000 Zeilen</option>
-                        </select>
-                        <button type="button" class="btn sm" id="log-reload">@Icon.Svg("refresh")Neu laden</button>
+            @if (d is not null)
+            {
+                <section class="card clip">
+                    <div class="card-head">
+                        <h2>Logs</h2>
+                        <div class="inline">
+                            <label class="inline small"><input type="checkbox" id="log-follow" /> Mitlaufen</label>
+                            <select id="log-tail" aria-label="Zeilen" class="btn sm sel-sm">
+                                <option value="200">200 Zeilen</option>
+                                <option value="1000">1000 Zeilen</option>
+                                <option value="5000">5000 Zeilen</option>
+                            </select>
+                            <button type="button" class="btn sm" id="log-reload">@Icon.Svg("refresh")Neu laden</button>
+                        </div>
                     </div>
-                </div>
-                <div class="log-bar" id="log-bar" hidden>
-                    <div class="segmented log-levels" role="group" aria-label="Zeilen nach Art ein- und ausblenden">
-                        <button type="button" data-level="error" aria-pressed="true"><span class="lv-dot error" aria-hidden="true"></span>Fehler<span class="count" data-count="error">0</span></button>
-                        <button type="button" data-level="warn" aria-pressed="true"><span class="lv-dot warn" aria-hidden="true"></span>Warnungen<span class="count" data-count="warn">0</span></button>
-                        <button type="button" data-level="info" aria-pressed="true"><span class="lv-dot info" aria-hidden="true"></span>Info<span class="count" data-count="info">0</span></button>
-                        <button type="button" data-level="access" aria-pressed="true"><span class="lv-dot access" aria-hidden="true"></span>Zugriffe<span class="count" data-count="access">0</span></button>
-                        <button type="button" data-level="plain" aria-pressed="true"><span class="lv-dot plain" aria-hidden="true"></span>Sonstige<span class="count" data-count="plain">0</span></button>
+                    <div class="log-bar" id="log-bar" hidden>
+                        <div class="segmented log-levels" role="group" aria-label="Zeilen nach Art ein- und ausblenden">
+                            <button type="button" data-level="error" aria-pressed="true"><span class="lv-dot error" aria-hidden="true"></span>Fehler<span class="count" data-count="error">0</span></button>
+                            <button type="button" data-level="warn" aria-pressed="true"><span class="lv-dot warn" aria-hidden="true"></span>Warnungen<span class="count" data-count="warn">0</span></button>
+                            <button type="button" data-level="info" aria-pressed="true"><span class="lv-dot info" aria-hidden="true"></span>Info<span class="count" data-count="info">0</span></button>
+                            <button type="button" data-level="access" aria-pressed="true"><span class="lv-dot access" aria-hidden="true"></span>Zugriffe<span class="count" data-count="access">0</span></button>
+                            <button type="button" data-level="plain" aria-pressed="true"><span class="lv-dot plain" aria-hidden="true"></span>Sonstige<span class="count" data-count="plain">0</span></button>
+                        </div>
+                        <select id="log-container" class="btn sm sel-sm" aria-label="Container" hidden><option value="">Alle Container</option></select>
                     </div>
-                    <select id="log-container" class="btn sm sel-sm" aria-label="Container" hidden><option value="">Alle Container</option></select>
-                </div>
-                <pre class="log" id="log" data-url="?handler=Logs" tabindex="0" aria-label="Container-Log">…</pre>
-            </section>
+                    <p class="log-note small warn-text" id="log-note" role="status" hidden></p>
+                    <pre class="log" id="log" data-url="?handler=Logs" tabindex="0" aria-label="Container-Log">…</pre>
+                </section>
+            }
         </div>
 
         <aside class="side">
             @{
-                var mon = Monitors.Get(Model.ServerId);
                 var monUnit = mon?.Unit(Model.Kind, Model.Name);
                 var unitKey = $"{Model.Kind}/{Model.Name}";
                 var isAdmin = Roles.IsAdmin(User);
             }
-            <section class="card pad monitor-unit" id="monitor">
-                @if (mon?.Status is not { } monStatus)
-                {
-                    <h2 class="m0">@Icon.Svg("pulse", 18) Überwachung</h2>
-                    <p class="muted small mt-s m0">@(mon?.Error ?? "Noch kein Stand – der Hub fragt den Agenten jede Minute.")</p>
-                }
-                else
-                {
-                    var check = HostControl.Hub.Services.MonitorService.CheckOf(monStatus.Settings, unitKey);
-                    var (monTone, monText) = !monStatus.Settings.Enabled ? ("neutral", "aus") : check.Mode == "off" ? Display.Monitor("off") : Display.Monitor(monUnit?.Status);
-                    <div class="card-title-row"><h2 class="m0">@Icon.Svg("pulse", 18) Überwachung</h2><span class="badge @monTone"><span class="dot"></span>@monText</span></div>
-                    @if (!monStatus.Settings.Enabled)
+            @if (showMonitor)
+            {
+                <section class="card pad monitor-unit" id="monitor">
+                    @if (mon?.Status is not { } monStatus)
                     {
-                        <p class="small warn-text mt-s m0">Auf @Model.Server.Name ist die Überwachung aus. <a href="/Servers/@Model.ServerId#monitor">Einschalten</a></p>
-                    }
-                    else if (monUnit is not null && check.Mode != "off")
-                    {
-                        <p class="muted xs mt-xs m0">
-                            @if (monUnit.Detail is not null) { <span class="wrap-any">@monUnit.Detail</span><br /> }
-                            @if (monUnit.Since is not null) { <span>seit @Display.Ago(monUnit.Since)</span> }
-                            @if (monUnit.Restarts > 0) { <span> · @monUnit.Restarts automatische Neustarts, zuletzt @Display.Ago(monUnit.LastRestartAt)</span> }
-                        </p>
-                    }
-                    @if (isAdmin)
-                    {
-                        <form method="post" asp-page-handler="Monitor" class="mt-s" data-monitor-form>
-                            <label class="field">Prüfung
-                                <select name="mode" data-monitor-mode>
-                                    <option value="containers" selected="@(check.Mode == "containers")">Container laufen und sind nicht unhealthy</option>
-                                    <option value="url" selected="@(check.Mode == "url")">URL antwortet mit 2xx</option>
-                                    <option value="off" selected="@(check.Mode == "off")">nicht überwachen</option>
-                                </select>
-                            </label>
-                            <label class="field mt-s" data-monitor-url>URLs (eine pro Zeile, alle müssen antworten)
-                                <textarea name="urls" class="url-list" placeholder="http://127.0.0.1:28001/health.php" spellcheck="false" autocomplete="off">@string.Join("\n", check.Urls)</textarea>
-                            </label>
-                            <label class="check mt-s" data-monitor-restart><input type="checkbox" name="autoRestart" value="true" checked="@check.AutoRestart" /><input type="hidden" name="autoRestart" value="false" /> Bei Störung automatisch neu starten</label>
-                            <button type="submit" class="btn sm primary mt-s">@Icon.Svg("check")Speichern</button>
-                        </form>
+                        <h2 class="m0">@Icon.Svg("pulse", 18) Überwachung</h2>
+                        <p class="muted small mt-s m0">@(mon?.Error ?? "Noch kein Stand – der Hub fragt den Agenten jede Minute.")</p>
                     }
                     else
                     {
-                        <p class="small mt-s m0">@HostControl.Hub.Services.MonitorService.Describe(check)</p>
+                        var check = HostControl.Hub.Services.MonitorService.CheckOf(monStatus.Settings, unitKey);
+                        var input = Model.MonitorInput ?? new HostControl.Hub.Pages.Units.DetailModel.MonitorForm(check.Mode, string.Join("\n", check.Urls), check.AutoRestart);
+                        var (monTone, monText) = !monStatus.Settings.Enabled ? ("neutral", "aus") : check.Mode == "off" ? Display.Monitor("off") : Display.Monitor(monUnit?.Status);
+                        // An old "gesund" is no good news.
+                        if (mon.Error is not null && monTone == "ok") { monTone = "neutral"; }
+                        <div class="card-title-row"><h2 class="m0">@Icon.Svg("pulse", 18) Überwachung</h2><span class="badge @monTone"><span class="dot"></span>@monText</span></div>
+                        @if (mon.Error is not null)
+                        {
+                            <p class="small warn-text mt-s m0">Letzter Abruf fehlgeschlagen (@mon.Error) – angezeigt ist der Stand der Prüfung vom @Display.Time(monUnit?.CheckedAt ?? monStatus.LastRunAt).</p>
+                        }
+                        @if (!monStatus.Settings.Enabled)
+                        {
+                            <p class="small warn-text mt-s m0">Auf @Model.Server.Name ist die Überwachung aus. <a href="/Servers/@Model.ServerId#monitor">Einschalten</a></p>
+                        }
+                        else if (monUnit is not null && check.Mode != "off")
+                        {
+                            <p class="muted xs mt-xs m0">
+                                @if (monUnit.Detail is not null) { <span class="wrap-any">@monUnit.Detail</span><br /> }
+                                @if (monUnit.Since is not null) { <span>seit @Display.Ago(monUnit.Since)</span> }
+                                @if (monUnit.Restarts > 0) { <span> · @monUnit.Restarts automatische Neustarts, zuletzt @Display.Ago(monUnit.LastRestartAt)</span> }
+                            </p>
+                        }
+                        @if (isAdmin)
+                        {
+                            <form method="post" asp-page-handler="Monitor" class="mt-s" data-monitor-form>
+                                <label class="field">Prüfung
+                                    <select name="mode" data-monitor-mode>
+                                        <option value="containers" selected="@(input.Mode == "containers")">Container laufen und sind nicht unhealthy</option>
+                                        <option value="url" selected="@(input.Mode == "url")">URL antwortet mit 2xx</option>
+                                        <option value="off" selected="@(input.Mode == "off")">nicht überwachen</option>
+                                    </select>
+                                </label>
+                                <label class="field mt-s" data-monitor-url>URLs (eine pro Zeile, alle müssen antworten)
+                                    <textarea name="urls" class="url-list" placeholder="http://127.0.0.1:28001/health.php" spellcheck="false" autocomplete="off">@input.Urls</textarea>
+                                </label>
+                                <label class="check mt-s" data-monitor-restart><input type="checkbox" name="autoRestart" value="true" checked="@input.AutoRestart" /><input type="hidden" name="autoRestart" value="false" /> Bei Störung automatisch neu starten</label>
+                                <button type="submit" class="btn sm primary mt-s">@Icon.Svg("check")Speichern</button>
+                            </form>
+                        }
+                        else
+                        {
+                            <p class="small mt-s m0">@HostControl.Hub.Services.MonitorService.Describe(check)</p>
+                        }
+                        var unitEvents = monStatus.Events.Where(e => e.Unit == unitKey).Reverse().Take(5).ToList();
+                        @if (unitEvents.Count > 0)
+                        {
+                            <h3 class="small mt mb-4">Zuletzt</h3>
+                            <ul class="plain-list small">
+                                @foreach (var e in unitEvents)
+                                {
+                                    var (tone, text) = Display.MonitorEvent(e.Type);
+                                    <li><span class="badge @tone">@text</span> <span class="faint xs">@Display.Ago(e.At)</span><br /><span class="muted xs wrap-any">@e.Text</span></li>
+                                }
+                            </ul>
+                        }
+                        <p class="muted xs mt-s m0">Intervall, Neustart-Grenze und Mail gelten für alle Units: <a href="/Servers/@Model.ServerId#monitor">@Model.Server.Name</a></p>
                     }
-                    var unitEvents = monStatus.Events.Where(e => e.Unit == unitKey).Reverse().Take(5).ToList();
-                    @if (unitEvents.Count > 0)
-                    {
-                        <h3 class="small mt mb-4">Zuletzt</h3>
-                        <ul class="plain-list small">
-                            @foreach (var e in unitEvents)
-                            {
-                                var (tone, text) = Display.MonitorEvent(e.Type);
-                                <li><span class="badge @tone">@text</span> <span class="faint xs">@Display.Ago(e.At)</span><br /><span class="muted xs wrap-any">@e.Text</span></li>
-                            }
-                        </ul>
-                    }
-                    <p class="muted xs mt-s m0">Intervall, Neustart-Grenze und Mail gelten für alle Units: <a href="/Servers/@Model.ServerId#monitor">@Model.Server.Name</a></p>
-                }
-            </section>
-            @if (u.Kind == UnitKinds.Dockerweb)
+                </section>
+            }
+            @if (d is not null && Model.Kind == UnitKinds.Dockerweb)
             {
                 <section class="card pad" id="image">
                     @{
                         var img = Model.Image;
-                        var (imgTone, imgText) = Model.ImageUpdating ? ("neutral", "wird aktualisiert") : Display.ImageState(img?.State ?? "unknown");
+                        var (imgTone, imgText) = Model.ImageUpdating ? ("neutral", "wird aktualisiert") : Model.ImageQueued ? ("neutral", "eingeplant") : Display.ImageState(img?.State ?? "unknown");
                     }
                     <div class="card-title-row"><h2 class="m0">@Icon.Svg("download", 18) Image</h2><span class="badge @imgTone"><span class="dot"></span>@imgText</span></div>
                     @if (Model.ImageError is not null)
@@ -270,7 +318,7 @@
                             </div>
                         </dl>
                         <p class="muted xs mt-s m0">@Model.ImageAutoText</p>
-                        @if (canOperate && img.Stage.State == "running" && !Model.ImageUpdating)
+                        @if (canOperate && ImageService.IsUp(img.Stage) && !Model.ImageUpdating && !Model.ImageQueued)
                         {
                             <form method="post" asp-page-handler="ImageUpdate" class="inline mt-s @(Model.IsProduction ? "" : "confirm-form")"
                                   data-confirm="Image von @Model.Name aktualisieren? Der Container wird neu erstellt (kurze Unterbrechung).">
@@ -290,29 +338,20 @@
                     @if (Model.ImageHistory.Count > 0)
                     {
                         <h3 class="small mt mb-4">Verlauf</h3>
-                        <ul class="plain-list small">
-                            @foreach (var h in Model.ImageHistory)
-                            {
-                                var (hTone, hText) = Display.ImageResult(h.Result);
-                                <li>
-                                    <span class="badge @hTone">@hText</span> <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span><br />
-                                    <span class="mono xs">@(h.FromVersion ?? Display.ShortDigest(h.FromDigest))@if (h.Result == "updated" || h.ToVersion != null && h.ToVersion != h.FromVersion) { <text> → @(h.ToVersion ?? Display.ShortDigest(h.ToDigest))</text> }</span>
-                                    @if (h.Detail is not null && !h.Success) { <br /><span class="muted xs wrap-any">@h.Detail</span> }
-                                </li>
-                            }
-                        </ul>
+                        <partial name="_History" model="Model.ImageHistory" />
                     }
                 </section>
             }
-            @if (u.Kind == UnitKinds.Compose)
+            @if (d is not null && Model.Kind == UnitKinds.Compose)
             {
                 <section class="card pad" id="image">
                     @{
                         var cp = Model.Compose;
-                        var outdated = cp?.Services.Count(x => x.Outdated) ?? 0;
                         var last = Model.ImageHistory.FirstOrDefault(h => h.Result != "running");
+                        var ready = cp is not null && Display.ComposeReady(cp, last);
                         var (cTone, cText) = Model.ComposeUpdating ? ("neutral", "Update läuft")
-                            : outdated > 0 ? ("warn", "neues Image bereit")
+                            : Model.ComposeQueued ? ("neutral", "eingeplant")
+                            : ready ? ("warn", "neues Image bereit")
                             : last is not null ? Display.ImageResult(last.Result) : ("neutral", "noch nicht geprüft");
                     }
                     <div class="card-title-row"><h2 class="m0">@Icon.Svg("download", 18) Images &amp; Updates</h2><span class="badge @cTone"><span class="dot"></span>@cText</span></div>
@@ -339,7 +378,7 @@
                             <p class="muted xs mt-s m0">Zuletzt geprüft @Display.Time(last.FinishedAt ?? last.StartedAt) (@(last.Trigger == "auto" ? "automatisch" : last.User ?? "von Hand")).</p>
                         }
                         <p class="muted xs mt-xs m0">@Model.ComposeAutoText</p>
-                        @if (canOperate && cp.State is "running" or "partial" && !Model.ComposeUpdating)
+                        @if (canOperate && cp.State is "running" or "partial" && !Model.ComposeUpdating && !Model.ComposeQueued)
                         {
                             <div class="toolbar mt-s">
                                 <form method="post" asp-page-handler="ComposeUpdate" class="inline @(Model.Server!.Production ? "" : "confirm-form")"
@@ -348,7 +387,7 @@
                                     {
                                         <input name="confirm" class="confirm-input" placeholder="@Model.Name" required aria-label="Unit-Name zur Bestätigung für das Update" autocomplete="off" />
                                     }
-                                    <button type="submit" class="btn sm @(outdated > 0 ? "primary" : "")">@Icon.Svg("download")Aktualisieren</button>
+                                    <button type="submit" class="btn sm @(ready ? "primary" : "")">@Icon.Svg("download")Aktualisieren</button>
                                 </form>
                                 <form method="post" asp-page-handler="ComposeUpdate" class="inline">
                                     <input type="hidden" name="check" value="true" />
@@ -365,39 +404,32 @@
                     @if (Model.ImageHistory.Count > 0)
                     {
                         <h3 class="small mt mb-4">Verlauf</h3>
-                        <ul class="plain-list small">
-                            @foreach (var h in Model.ImageHistory)
-                            {
-                                var (hTone, hText) = Display.ImageResult(h.Result);
-                                <li>
-                                    <span class="badge @hTone">@hText</span> <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span>
-                                    @if (h.Container is not null) { <br /><span class="mono xs">@h.Container</span> }
-                                    @if (h.Detail is not null && h.Result != "current") { <br /><span class="muted xs wrap-any pre-line">@h.Detail</span> }
-                                </li>
-                            }
-                        </ul>
+                        <partial name="_History" model="Model.ImageHistory" />
                     }
                 </section>
             }
-            <section class="card pad">
-                <h2 class="mb">Details</h2>
-                <dl class="facts">
-                    <div><dt>Pfad</dt><dd class="mono">@d.Path</dd></div>
-                    <div><dt>systemd</dt><dd><span class="mono">@u.SystemdUnit</span><br /><span class="@(u.UnitActive == "active" ? "" : "muted")">@u.UnitActive</span> · @u.UnitEnabled</dd></div>
-                    <div>
-                        <dt>Container</dt>
-                        <dd>
-                            @if (u.Containers.Count == 0) { <span class="muted">keiner</span> }
-                            @foreach (var c in u.Containers)
-                            {
-                                <div class="mb-4"><span class="mono">@c.Name</span><br /><span class="muted xs">@c.State@(c.Health is null ? "" : " · " + c.Health) · @c.Image@(c.ImageVersion is null ? "" : $" ({c.ImageVersion})") · seit @Display.Time(c.StartedAt)</span></div>
-                            }
-                        </dd>
-                    </div>
-                    @if (u.Hostname is not null) { <div><dt>Adresse</dt><dd><a href="https://@u.Hostname" target="_blank" rel="noopener">@u.Hostname</a></dd></div> }
-                </dl>
-            </section>
-            @if (d.Env.Count > 0)
+            @if (d is not null && u is not null)
+            {
+                <section class="card pad">
+                    <h2 class="mb">Details</h2>
+                    <dl class="facts">
+                        <div><dt>Pfad</dt><dd class="mono">@d.Path</dd></div>
+                        <div><dt>systemd</dt><dd><span class="mono">@u.SystemdUnit</span><br /><span class="@(u.UnitActive == "active" ? "" : "muted")">@u.UnitActive</span> · @u.UnitEnabled</dd></div>
+                        <div>
+                            <dt>Container</dt>
+                            <dd>
+                                @if (u.Containers.Count == 0) { <span class="muted">keiner</span> }
+                                @foreach (var c in u.Containers)
+                                {
+                                    <div class="mb-4"><span class="mono">@c.Name</span><br /><span class="muted xs">@c.State@(c.Health is null ? "" : " · " + c.Health) · @c.Image@(c.ImageVersion is null ? "" : $" ({c.ImageVersion})") · seit @Display.Time(c.StartedAt)</span></div>
+                                }
+                            </dd>
+                        </div>
+                        @if (u.Hostname is not null) { <div><dt>Adresse</dt><dd><a href="https://@u.Hostname" target="_blank" rel="noopener">@u.Hostname</a></dd></div> }
+                    </dl>
+                </section>
+            }
+            @if (d?.Env.Count > 0)
             {
                 <section class="card pad">
                     <div class="title-row between mb">

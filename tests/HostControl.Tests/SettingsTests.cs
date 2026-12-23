@@ -131,15 +131,66 @@ public sealed class SettingsTests
         Assert.Equal(SettingsStore.All.Count, SettingsStore.All.Select(d => d.Key).Distinct().Count());
     }
 
-    // ---- the page, rendered by the hub's own Razor pages ----
+    [Fact]
+    public async Task Secrets_are_the_same_before_and_after_a_restart()
+    {
+        var (store, o, _) = Hub();
+        await store.LoadAsync();
+        // A space may belong to a password, the line break of a paste does not.
+        var (_, errors) = await store.SaveAsync(new Dictionary<string, string?> { ["Mail:Password"] = " p w \r\n" }, new HashSet<string>(), "cp");
+        Assert.Empty(errors);
+        Assert.Equal(" p w ", o.Mail.Password);
+        var (again, fresh, _) = Hub();
+        await again.LoadAsync();
+        Assert.Equal(" p w ", fresh.Mail.Password);
+
+        // Nothing but a pasted line break is an empty field: the stored password stays.
+        var (changed, _) = await store.SaveAsync(new Dictionary<string, string?> { ["Mail:Password"] = "\r\n" }, new HashSet<string>(), "cp");
+        Assert.Empty(changed);
+        Assert.Equal(" p w ", o.Mail.Password);
+
+        (_, errors) = await store.SaveAsync(new Dictionary<string, string?>
+        {
+            ["Mail:Password"] = "a\u0000b", ["Dns:CloudflareApiToken"] = new string('x', 1200), ["Mail:Host"] = "smtp.example.com",
+        }, new HashSet<string>(), "cp");
+        Assert.Equal(["Dns:CloudflareApiToken", "Mail:Password"], errors.Keys.Order());
+        Assert.Equal((" p w ", "", ""), (o.Mail.Password, o.Dns.CloudflareApiToken, o.Mail.Host));
+    }
 
     [Fact]
-    public async Task Page_shows_and_saves_the_settings()
+    public async Task Only_what_the_user_changed_is_saved_and_a_conflict_names_the_stored_value()
+    {
+        var (store, o, _) = Hub();
+        await store.LoadAsync();
+        var opened = SettingsStore.All.Where(d => d.Type != SettingType.Secret).ToDictionary(d => d.Key, string? (d) => store.Value(d));
+
+        // Somebody else sets up the relay while the page is open.
+        await store.SaveAsync(new Dictionary<string, string?>(opened) { ["Mail:Host"] = "relay.example.com", ["AgentAutoUpdate"] = "false" }, new HashSet<string>(), "b", original: opened);
+
+        var (changed, errors) = await store.SaveAsync(new Dictionary<string, string?>(opened) { ["ImageUpdateWindow"] = "02:00 - 04:00" }, new HashSet<string>(), "a", original: opened);
+        Assert.Empty(errors);
+        Assert.Equal(["ImageUpdateWindow"], changed);
+        Assert.Equal(("relay.example.com", false, "02:00-04:00"), (o.Mail.Host, o.AgentAutoUpdate, o.ImageUpdateWindow));
+
+        // Both changed the same field: nothing is saved, the message has the value stored now.
+        (changed, errors) = await store.SaveAsync(new Dictionary<string, string?>(opened) { ["Mail:Host"] = "other.example.com", ["Mail:Port"] = "25" }, new HashSet<string>(), "a", original: opened);
+        Assert.Empty(changed);
+        Assert.Contains("„relay.example.com“", Assert.Single(errors).Value);
+        Assert.Equal(("relay.example.com", 587), (o.Mail.Host, o.Mail.Port));
+
+        // Both to the same value: fine.
+        (changed, errors) = await store.SaveAsync(new Dictionary<string, string?>(opened) { ["Mail:Host"] = "relay.example.com" }, new HashSet<string>(), "a", original: opened);
+        Assert.Empty(changed);
+        Assert.Empty(errors);
+    }
+
+    // ---- the page, rendered by the hub's own Razor pages ----
+
+    private async Task<WebApplication> PageAsync(HubOptions hub)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { ApplicationName = typeof(SettingsStore).Assembly.GetName().Name, EnvironmentName = "Development" });
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Logging.ClearProviders();
-        var hub = new HubOptions { PublicUrl = "https://hc.example.com" };
         builder.Services.AddSingleton<IOptions<HubOptions>>(Options.Create(hub));
         builder.Services.AddSingleton(_protection);
         builder.Services.AddDbContext<HubDbContext>(b => b.UseInMemoryDatabase(_db));
@@ -152,13 +203,79 @@ public sealed class SettingsTests
         builder.Services.AddAuthorization(o => o.AddPolicy(Roles.AdminPolicy, p => p.RequireRole(Roles.Admin)));
         builder.Services.AddRazorPages(o => o.Conventions.AuthorizePage("/Settings", Roles.AdminPolicy))
             .AddApplicationPart(typeof(SettingsStore).Assembly);
-        await using var app = builder.Build();
+        var app = builder.Build();
         app.UseRouting();
         app.UseAuthentication();
         app.UseAuthorization();
         app.MapRazorPages();
         await app.Services.GetRequiredService<SettingsStore>().LoadAsync();
         await app.StartAsync();
+        return app;
+    }
+
+    private static string TokenOf(string page) => Regex.Match(page, "name=\"__RequestVerificationToken\" type=\"hidden\" value=\"([^\"]+)\"").Groups[1].Value;
+
+    /// <summary>What a browser posts when the user changes nothing: the fields as the page shows them, with their hidden originals.</summary>
+    private static Dictionary<string, string> FormOf(string page)
+    {
+        var form = new Dictionary<string, string>();
+        page = page[page.IndexOf("id=\"settings\"", StringComparison.Ordinal)..];
+        page = page[..page.IndexOf("</form>", StringComparison.Ordinal)];
+        foreach (Match input in Regex.Matches(page, "<input [^>]*>"))
+        {
+            string? Attribute(string name) => Regex.Match(input.Value, $" {name}=\"([^\"]*)\"") is { Success: true } m ? WebUtility.HtmlDecode(m.Groups[1].Value) : null;
+            if (Attribute("name") is not { } name || Attribute("type") == "checkbox" && !input.Value.Contains(" checked", StringComparison.Ordinal)) continue;
+            form[name] = Attribute("value") ?? "";
+        }
+        foreach (Match select in Regex.Matches(page, "<select [^>]* name=\"([^\"]+)\".*?</select>", RegexOptions.Singleline))
+            form[select.Groups[1].Value] = Regex.Match(select.Value, "<option value=\"([^\"]*)\" selected").Groups[1].Value;
+        return form;
+    }
+
+    [Fact]
+    public async Task Page_that_was_open_for_long_does_not_undo_what_others_saved()
+    {
+        var hub = new HubOptions { PublicUrl = "https://hc.example.com" };
+        await using var app = await PageAsync(hub);
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = true }) { BaseAddress = new Uri(app.Urls.First()) };
+        var page = await http.GetStringAsync("/Settings");
+        Assert.Contains("Datenbank-Images in Produktion automatisch aktualisieren", page);
+        // Automatic updates are on by default, a relay is not set.
+        Assert.Contains("kann nicht warnen, wenn eines fehlschlägt: kein Relay-Host eingestellt", page);
+        var (mine, theirs) = (FormOf(page), FormOf(page));
+        Assert.Equal("true", mine["ImageAutoUpdate"]);
+        Assert.Equal("starttls", mine["Mail:Security"]);
+
+        theirs["Mail:Host"] = "relay.example.com";
+        theirs["Mail:To"] = "ops@example.com";
+        theirs.Remove("ComposeAutoUpdate");
+        Assert.Equal(HttpStatusCode.Redirect, (await http.PostAsync("/Settings", new FormUrlEncodedContent(theirs))).StatusCode);
+
+        mine["ComposeDatabaseAutoUpdate"] = "true";
+        Assert.Equal(HttpStatusCode.Redirect, (await http.PostAsync("/Settings", new FormUrlEncodedContent(mine))).StatusCode);
+        Assert.Equal(("relay.example.com", "ops@example.com", false, true, true),
+            (hub.Mail.Host, hub.Mail.To, hub.ComposeAutoUpdate, hub.ComposeDatabaseAutoUpdate, hub.ImageAutoUpdate));
+
+        // The same field changed on both sides: the page shows what is stored, keeps the own entry and saves it the second time.
+        mine["Mail:Host"] = "other.example.com";
+        var conflict = await http.PostAsync("/Settings", new FormUrlEncodedContent(mine));
+        Assert.Equal(HttpStatusCode.OK, conflict.StatusCode);
+        page = await conflict.Content.ReadAsStringAsync();
+        Assert.Contains("inzwischen geändert, gespeichert ist jetzt: „relay.example.com“", WebUtility.HtmlDecode(page));
+        Assert.Equal("relay.example.com", hub.Mail.Host);
+        var second = FormOf(page);
+        Assert.Equal(("other.example.com", "relay.example.com", "ops@example.com"), (second["Mail:Host"], second["was.Mail:Host"], second["Mail:To"]));
+        Assert.Equal(HttpStatusCode.Redirect, (await http.PostAsync("/Settings", new FormUrlEncodedContent(second))).StatusCode);
+        Assert.Equal(("other.example.com", false), (hub.Mail.Host, hub.ComposeAutoUpdate));
+        Assert.DoesNotContain("kann nicht warnen", await http.GetStringAsync("/Settings"));
+        await app.StopAsync();
+    }
+
+    [Fact]
+    public async Task Page_shows_and_saves_the_settings()
+    {
+        var hub = new HubOptions { PublicUrl = "https://hc.example.com" };
+        await using var app = await PageAsync(hub);
         try
         {
             var url = app.Urls.First();
@@ -167,7 +284,7 @@ public sealed class SettingsTests
             Assert.Contains("E-Mail-Versand", page);
             Assert.Contains("name=\"Mail:Host\"", page);
             Assert.Contains("Noch nicht möglich", page); // no relay yet: no test mail
-            var token = Regex.Match(page, "name=\"__RequestVerificationToken\" type=\"hidden\" value=\"([^\"]+)\"").Groups[1].Value;
+            var token = TokenOf(page);
             Assert.NotEmpty(token);
 
             var form = SettingsStore.All.Where(d => d.Type is not (SettingType.Bool or SettingType.Secret))

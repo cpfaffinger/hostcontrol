@@ -41,125 +41,73 @@ public sealed class ImageTests : IDisposable
         Assert.Null(ImageRef.DigestFor("dockerweb85:1", digests));
     }
 
+    // More in AgentUpdatesStageTests.
+
     [Fact]
     public async Task Update_pulls_recreates_and_reports_the_versions()
     {
-        var docker = new ScriptedDocker { PulledId = NewId };
-        var outcome = await RunUpdateAsync(docker);
+        var (outcome, _) = await RunUpdateAsync(pulled: NewId);
         Assert.Equal("updated", outcome.Result);
         Assert.Equal(("8.5.13-1", OldDigest), (outcome.FromVersion, outcome.FromDigest));
         Assert.Equal(("8.5.13-2", NewDigest), (outcome.ToVersion, outcome.ToDigest));
-        Assert.Contains("docker pull " + Ref, docker.Calls);
-        Assert.Contains("docker compose up -d --no-deps web @stage01", docker.Calls);
-        Assert.DoesNotContain(docker.Calls, c => c.StartsWith("docker tag", StringComparison.Ordinal));
+        Assert.Contains("docker pull " + Ref, _docker.Calls);
+        Assert.Equal(["docker compose up -d --no-deps web @stage01"], Ups);
+        Assert.Equal(NewId, _docker.Tag(Ref));
     }
 
     [Fact]
     public async Task Unchanged_image_leaves_the_container_alone()
     {
-        var docker = new ScriptedDocker { PulledId = OldId };
-        var outcome = await RunUpdateAsync(docker);
+        var (outcome, _) = await RunUpdateAsync(pulled: OldId);
         Assert.Equal("current", outcome.Result);
-        Assert.DoesNotContain(docker.Calls, c => c.Contains("compose up", StringComparison.Ordinal));
+        Assert.Empty(Ups);
     }
 
     [Fact]
     public async Task Unhealthy_new_image_is_rolled_back()
     {
-        var docker = new ScriptedDocker { PulledId = NewId, Health = "unhealthy" };
-        var (outcome, job) = await RunUpdateJobAsync(docker);
+        _docker.Behaviour[NewId] = c => c.Health = "unhealthy";
+        var (outcome, job) = await RunUpdateAsync(pulled: NewId);
         Assert.Equal("rolled-back", outcome.Result);
         Assert.Equal(JobStates.Failed, job.State);
-        Assert.Contains($"docker tag {OldId} {Ref}", docker.Calls);
-        Assert.Equal(2, docker.Calls.Count(c => c.Contains("compose up", StringComparison.Ordinal)));
+        Assert.Equal(2, Ups.Count());
         Assert.Contains("not healthy", outcome.Detail);
+        Assert.Equal((OldId, OldId), (_docker.Tag(Ref), _docker["web_stage01"].ImageId));
     }
 
     [Fact]
     public async Task Stopped_stage_is_skipped()
     {
-        var docker = new ScriptedDocker { PulledId = NewId, State = "exited" };
-        var outcome = await RunUpdateAsync(docker);
+        var (outcome, _) = await RunUpdateAsync(pulled: NewId, state: "exited");
         Assert.Equal("skipped", outcome.Result);
-        Assert.DoesNotContain(docker.Calls, c => c.StartsWith("docker pull", StringComparison.Ordinal));
+        Assert.DoesNotContain(_docker.Calls, c => c.StartsWith("docker pull", StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task Failed_pull_changes_nothing()
     {
-        var docker = new ScriptedDocker { PulledId = NewId, PullFails = true };
-        var outcome = await RunUpdateAsync(docker);
+        _docker.PullError = "error pulling";
+        var (outcome, _) = await RunUpdateAsync(pulled: NewId);
         Assert.Equal("failed", outcome.Result);
-        Assert.DoesNotContain(docker.Calls, c => c.Contains("compose up", StringComparison.Ordinal));
+        Assert.Contains("error pulling", outcome.Detail);
+        Assert.Empty(Ups);
     }
 
-    private async Task<ImageUpdateOutcome> RunUpdateAsync(ScriptedDocker docker) => (await RunUpdateJobAsync(docker)).Outcome;
+    private readonly FakeDocker _docker = new();
 
-    private async Task<(ImageUpdateOutcome Outcome, JobInfo Job)> RunUpdateJobAsync(ScriptedDocker docker)
+    private IEnumerable<string> Ups => _docker.Calls.Where(c => c.Contains("compose up", StringComparison.Ordinal));
+
+    /// <summary>Updates a stage that runs the old image, with <paramref name="pulled"/> as what the registry has under its tag.</summary>
+    private async Task<(ImageUpdateOutcome Outcome, JobInfo Job)> RunUpdateAsync(string pulled, string state = "running")
     {
-        var dir = Directory.CreateDirectory(Path.Combine(_root, "stage01")).FullName;
-        var stage = new UnitDef(UnitKinds.Dockerweb, "stage01", dir, "dockerweb@stage01", "web_stage01", new Dictionary<string, string>(), "dev", null);
-        var jobs = new JobManager(NullLogger<JobManager>.Instance);
-        var options = new ImageOptions(_root) { HealthTimeout = TimeSpan.FromMilliseconds(300), PollInterval = TimeSpan.FromMilliseconds(20) };
-        var ops = new ImageOperations(null!, docker, jobs, options);
-        var job = ops.Update(stage)!;
-        for (var i = 0; i < 200 && jobs.Get(job.Id)!.State == JobStates.Running; i++) await Task.Delay(25);
-        var done = jobs.Get(job.Id)!;
-        Assert.NotEqual(JobStates.Running, done.State);
-        return (ImageService.OutcomeOf(done), done);
-    }
-
-    /// <summary>docker as the update job sees it: one stage container, an old and (after the pull) a new image.</summary>
-    private sealed class ScriptedDocker : IProcessRunner
-    {
-        public string PulledId { get; init; } = OldId;
-        public string State { get; init; } = "running";
-        public string Health { get; init; } = "healthy";
-        public bool PullFails { get; init; }
-        public List<string> Calls { get; } = [];
-        private bool _pulled;
-        private bool _tagged;
-
-        public Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
-            Action<string>? onLine = null, CancellationToken ct = default, string? input = null)
-        {
-            var line = file + " " + string.Join(' ', args);
-            if (workDir is not null && args[0] == "compose") line += " @" + Path.GetFileName(workDir);
-            lock (Calls) Calls.Add(line);
-            var (exit, output) = args switch
-            {
-                ["inspect", "-f", var f, "web_stage01"] when f.StartsWith("{{.Image}}", StringComparison.Ordinal) =>
-                    (0, $"{OldId}|{State}|web|{Ref}\n"),
-                ["inspect", "-f", _, "web_stage01"] => (0, (_tagged || _pulled && PulledId == OldId ? "healthy" : Health) + "\n"),
-                // As docker compose does: the images of the service and of what it depends on, in random order.
-                ["compose", "config", "--images", "web"] => (0, "mariadb:11\n" + Ref + "\n"),
-                ["compose", "config", "--format", "json"] => (0, """{"services":{"db":{"image":"mariadb:11"},"web":{"depends_on":{"db":{}},"image":"REF"}}}""".Replace("REF", Ref) + "\n"),
-                ["image", "inspect", "--format", _, var what] => (0, Image(what == OldId || what == Ref && (!_pulled || _tagged) ? OldId : PulledId)),
-                ["pull", _] => PullFails ? (1, "error pulling\n") : Pull(),
-                ["tag", _, _] => Tag(),
-                ["compose", "up", ..] => (0, " Container web_stage01  Started\n"),
-                _ => (0, ""),
-            };
-            if (onLine is not null)
-                foreach (var l in output.Split('\n', StringSplitOptions.RemoveEmptyEntries)) onLine(l);
-            return Task.FromResult(new ProcResult(exit, output, false));
-        }
-
-        private (int, string) Pull()
-        {
-            _pulled = true;
-            return (0, "php85: Pulling from cpfaffinger/dockerweb\nStatus: Downloaded newer image\n");
-        }
-
-        private (int, string) Tag()
-        {
-            _tagged = true;
-            return (0, "");
-        }
-
-        private static string Image(string id) => id == OldId
-            ? $$"""{"Id":"{{OldId}}","RepoDigests":["ghcr.io/cpfaffinger/dockerweb@{{OldDigest}}"],"Version":"8.5.13-1","Created":"2026-12-03T10:00:00Z"}""" + "\n"
-            : $$"""{"Id":"{{NewId}}","RepoDigests":["ghcr.io/cpfaffinger/dockerweb@{{NewDigest}}"],"Version":"8.5.13-2","Created":"2026-12-15T10:00:00Z"}""" + "\n";
+        using var host = new UpdateHost(_docker);
+        _docker.Add(OldId, "old", "8.5.13-1", digest: OldDigest);
+        _docker.Add(NewId, "new", "8.5.13-2", digest: NewDigest, present: false);
+        _docker.SetTag(Ref, OldId);
+        _docker.Registry[Ref] = pulled;
+        var stage = host.Stage("stage01", Ref, OldId);
+        _docker["web_stage01"].State = state;
+        return await host.UpdateStageAsync(stage);
     }
 
     // ---- agent: the host's own updater ----
@@ -194,7 +142,7 @@ public sealed class ImageTests : IDisposable
         };
         File.WriteAllText(options.HousekeepingConfig, Housekeeping);
         File.WriteAllText(options.UpdaterScript, "#!/bin/bash");
-        var systemd = new FakeSystemd { TimerEnabled = true };
+        var systemd = new HostTools { TimerEnabled = true };
         var legacy = new LegacyImageUpdater(systemd, options);
 
         Assert.Equal(new LegacyImageUpdaterInfo(true, true, false), await legacy.ReadAsync(default));
@@ -218,40 +166,14 @@ public sealed class ImageTests : IDisposable
             UpdaterScript = Path.Combine(_root, "dockerweb-update"),
         };
         File.WriteAllText(options.HousekeepingConfig, LegacyImageUpdater.Rewrite(Housekeeping, enabled: false));
-        Assert.Null(await new LegacyImageUpdater(new FakeSystemd(), options).ReadAsync(default));
+        Assert.Null(await new LegacyImageUpdater(new HostTools(), options).ReadAsync(default));
     }
 
     [Fact]
     public async Task Host_without_old_updater_reports_none()
     {
         var options = new ImageOptions(_root) { HousekeepingConfig = Path.Combine(_root, "none.conf"), UpdaterScript = Path.Combine(_root, "none") };
-        Assert.Null(await new LegacyImageUpdater(new FakeSystemd(), options).ReadAsync(default));
-    }
-
-    private sealed class FakeSystemd : IProcessRunner
-    {
-        public bool TimerEnabled { get; set; }
-        public List<string> Calls { get; } = [];
-
-        public Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
-            Action<string>? onLine = null, CancellationToken ct = default, string? input = null)
-        {
-            Calls.Add(file + " " + string.Join(' ', args));
-            var output = args[0] switch
-            {
-                "is-enabled" => TimerEnabled ? "enabled\n" : "disabled\n",
-                "disable" => Set(false),
-                "enable" => Set(true),
-                _ => "",
-            };
-            return Task.FromResult(new ProcResult(0, output, false));
-        }
-
-        private string Set(bool enabled)
-        {
-            TimerEnabled = enabled;
-            return "";
-        }
+        Assert.Null(await new LegacyImageUpdater(new HostTools(), options).ReadAsync(default));
     }
 
     // ---- hub: registry, comparison, rules ----

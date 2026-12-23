@@ -47,7 +47,7 @@ public static class InstallEndpoints
             }
             if (result is not { } ok)
             {
-                await audit.WriteAsync("agent-enroll", false, detail: $"unknown, used or expired token from {request.Hostname}", user: "agent");
+                await audit.WriteAnonymousFailureAsync("agent-enroll", $"unknown, used or expired token from {AuditService.CleanHostName(request.Hostname)}", "agent");
                 return Results.Json(new ErrorResult("token unknown, used or expired"), ProtocolJson.Default.ErrorResult, statusCode: 403);
             }
             await audit.WriteAsync("agent-enroll", true, server: ok.Server.Name,

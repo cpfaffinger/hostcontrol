@@ -119,7 +119,7 @@ public sealed record ApiImageUpdate(
     string? FromDigest,
     string? ToVersion,
     string? ToDigest,
-    [property: Description("updated, current, rolled-back, failed or skipped; compose also pending, held and partial; running while not finished.")] string Result,
+    [property: Description("updated, current, rolled-back, rollback-failed (the old image could not be put back either: look at the unit), failed or skipped; compose also pending, held and partial; running while not finished.")] string Result,
     [property: Description("auto or manual.")] string Trigger,
     string? User,
     string? JobId,
@@ -163,12 +163,12 @@ public sealed record ApiUnitMonitorRequest(
 [Description("One entry of the audit log.")]
 public sealed record ApiAuditEntry(
     [property: Description("Increasing id; use it with ?before= to page back.")] long Id,
-    [property: Description("When the hub wrote the entry. For -done entries: when the hub saw the job finished, not the job's finishedAt.")] DateTimeOffset At,
+    [property: Description("When the hub wrote the entry. For -done entries: a few seconds after the job's finishedAt. For failed sign-ins and enrollments: the first attempt of the hour.")] DateTimeOffset At,
     [property: Description("Who: user name, with the token name in brackets for API calls (\"alice [deploy-bot]\"); \"auto\" for the hub itself, \"agent\" for enrollments, \"monitor\" for the agents' monitor, \"cli\" for the command line.")] string? User,
     [property: Description("What, e.g. restart, restart-done, backup-save 3, server-add; see the guide for the list.")] string Action,
     [property: Description("Server name.")] string? Server,
     [property: Description("Unit as kind/name.")] string? Unit,
-    [property: Description("Details: \"job <id>\" for started actions, \"job <id>, exit <code>\" for -done entries, else the reason or the change.")] string? Detail,
+    [property: Description("Details: \"job <id>\" for started actions, \"job <id>, exit <code>\" for -done entries (or why the result is unknown), else the reason or the change.")] string? Detail,
     [property: Description("False when the action was refused or failed.")] bool Success);
 
 public sealed record ApiUser(
@@ -181,7 +181,7 @@ public sealed record ApiUser(
 
 public sealed record ApiInviteRequest(
     [property: Description("User name, 2-64 characters: letters, digits, . - _ @. An existing user gets a new code.")] string Name,
-    [property: Description("Role for a new user: admin, operator or viewer (default viewer). Ignored for existing users.")] string? Role);
+    [property: Description("Role for a new user: admin, operator or viewer (default viewer). For an existing user leave it out; another role than theirs is refused (409).")] string? Role = null);
 
 [Description("One-time code with which the user registers a passkey at the enroll URL.")]
 public sealed record ApiInvite(string User, string Code, DateTimeOffset ExpiresAt, string EnrollUrl);

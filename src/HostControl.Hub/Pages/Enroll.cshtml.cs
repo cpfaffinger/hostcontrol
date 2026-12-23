@@ -32,7 +32,7 @@ public sealed class EnrollModel(
         var invite = code is null ? null : await invites.FindValidAsync(code);
         if (invite is null)
         {
-            await audit.WriteAsync("invite-redeem", false, detail: "unknown or expired code", user: "-");
+            await audit.WriteAnonymousFailureAsync("invite-redeem", "unknown or expired code");
             Error = "Code unbekannt, schon benutzt oder abgelaufen.";
             return Page();
         }
@@ -60,12 +60,22 @@ public sealed class EnrollModel(
         return Content(json, "application/json");
     }
 
-    public async Task<IActionResult> OnPostRegisterAsync([FromBody] PasskeyPost body)
+    public async Task<IActionResult> OnPostRegisterAsync([FromBody] PasskeyPost? body)
     {
         var invite = await FromCookieAsync();
         if (invite?.User is not { } user) return new JsonResult(new { error = "Code abgelaufen, bitte neu eingeben." }) { StatusCode = 400 };
 
-        var attestation = await signIn.PerformPasskeyAttestationAsync(body.Credential);
+        PasskeyAttestationResult attestation;
+        try
+        {
+            attestation = await signIn.PerformPasskeyAttestationAsync(body?.Credential!);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            log.LogWarning("passkey registration of {User} without a valid request: {Reason}", user.UserName, ex.Message);
+            await audit.WriteAsync("passkey-add", false, detail: "Anfrage abgelaufen oder unvollständig", user: user.UserName);
+            return PasskeyAnswers.Expired();
+        }
         if (!attestation.Succeeded)
         {
             log.LogWarning("passkey registration failed for {User}: {Reason}", user.UserName, attestation.Failure?.Message);
@@ -73,7 +83,7 @@ public sealed class EnrollModel(
             return new JsonResult(new { error = "Passkey konnte nicht registriert werden." }) { StatusCode = 400 };
         }
         var passkey = attestation.Passkey;
-        passkey.Name = string.IsNullOrWhiteSpace(body.Name) ? "Passkey" : body.Name.Trim()[..Math.Min(body.Name.Trim().Length, 60)];
+        passkey.Name = string.IsNullOrWhiteSpace(body!.Name) ? "Passkey" : body.Name.Trim()[..Math.Min(body.Name.Trim().Length, 60)];
         // Use the code up before the passkey is stored, so one code cannot add passkeys from two browsers at once.
         if (!await invites.TryMarkUsedAsync(invite))
             return new JsonResult(new { error = "Code wurde schon benutzt." }) { StatusCode = 400 };

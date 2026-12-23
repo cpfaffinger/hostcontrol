@@ -1,7 +1,7 @@
 name: ci
 
-# Tests on every push and pull request. On main, builds the image and pushes ghcr.io/<owner>/hostcontrol:latest
-# (the only tag; version and commit are image labels).
+# Tests on every push and pull request. On main, builds the image and pushes ghcr.io/<owner>/hostcontrol with the
+# commit as tag and as "latest" (version and commit are image labels too).
 
 on:
   push:
@@ -11,6 +11,13 @@ on:
 
 permissions:
   contents: read
+
+# A newer push ends the run of the one before: finishing later, that would put its older build under "latest" - and the
+# hub would offer the older agent. For the whole run, not only the image job: those start when the tests are done, in any
+# order, while runs start in the order of the pushes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -48,12 +55,25 @@ jobs:
         run: |
           echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hostcontrol" >> "$GITHUB_OUTPUT"
           echo "version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props)" >> "$GITHUB_OUTPUT"
+      # Somebody may run an old run again by hand: that builds its commit, but "latest" stays with the head of main.
+      - name: Tags
+        id: tags
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          head=$(git ls-remote --exit-code origin refs/heads/main) # no pipe: its failure must fail the step, not skip "latest"
+          {
+            echo "tags<<END"
+            echo "$IMAGE:$GITHUB_SHA"
+            if [ "${head%%[[:space:]]*}" = "$GITHUB_SHA" ]; then echo "$IMAGE:latest"; fi
+            echo "END"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.image }}:latest
+          tags: ${{ steps.tags.outputs.tags }}
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
             REVISION=${{ github.sha }}

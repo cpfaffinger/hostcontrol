@@ -23,6 +23,10 @@ public sealed record SettingDef(string Key, string Section, string Label, string
         var v = (input ?? "").Trim();
         switch (Type)
         {
+            case SettingType.Secret:
+                // A space may belong to a password; a line break or tab at its end only gets there by pasting.
+                var secret = (input ?? "").Trim('\r', '\n', '\t');
+                return secret.Length > 1000 ? (null, "zu lang") : secret.Any(char.IsControl) ? (null, "enthält ein Steuerzeichen") : (secret, null);
             case SettingType.Bool:
                 return (v is "true" or "on" or "1" ? "true" : "false", null);
             case SettingType.Int:
@@ -119,6 +123,9 @@ public sealed class SettingsStore(IServiceScopeFactory scopes, IOptions<HubOptio
 
         new("ComposeAutoUpdate", "compose", "Automatisch aktualisieren", "HOSTCONTROL_AUTOUPDATE=0 in der .env eines Projekts nimmt es aus.", SettingType.Bool,
             o => B(o.ComposeAutoUpdate), (o, v) => o.ComposeAutoUpdate = v == "true"),
+        new("ComposeDatabaseAutoUpdate", "compose", "Datenbank-Images in Produktion automatisch aktualisieren",
+            "Aus: neue Images von Datenbanken (Postgres, TimescaleDB, MariaDB, MongoDB …) wendet der Hub auf Produktions-Servern nachts nicht an, sie warten auf ein Update von Hand. Hat eine Datenbank mit dem neuen Image schon geschrieben, hilft der Rückfall auf das alte nicht immer.",
+            SettingType.Bool, o => B(o.ComposeDatabaseAutoUpdate), (o, v) => o.ComposeDatabaseAutoUpdate = v == "true"),
         new("ComposeTakeOverLegacy", "compose", "Compose-Phase von docker-housekeeping abschalten", "", SettingType.Bool,
             o => B(o.ComposeTakeOverLegacy), (o, v) => o.ComposeTakeOverLegacy = v == "true"),
 
@@ -126,7 +133,7 @@ public sealed class SettingsStore(IServiceScopeFactory scopes, IOptions<HubOptio
             o => B(o.AgentAutoUpdate), (o, v) => o.AgentAutoUpdate = v == "true"),
         new("AgentUpdateIntervalMinutes", "agents", "Prüfen alle (Minuten)", "", SettingType.Int,
             o => I(o.AgentUpdateIntervalMinutes), (o, v) => o.AgentUpdateIntervalMinutes = P(v), Min: 1, Max: 24 * 60),
-        new("AgentProductionUpdateDelayMinutes", "agents", "Produktion erst nach (Minuten)", "Nach dem Start eines neuen Hub-Builds.", SettingType.Int,
+        new("AgentProductionUpdateDelayMinutes", "agents", "Produktion erst nach (Minuten)", "So lange muss der neue Build auf einem Server ohne Produktion laufen; gibt es keinen, zählt der Start des Hubs.", SettingType.Int,
             o => I(o.AgentProductionUpdateDelayMinutes), (o, v) => o.AgentProductionUpdateDelayMinutes = P(v), Max: 7 * 24 * 60),
         new("AgentUrlTemplate", "agents", "Vorschlag Agent-Adresse", "{name} ist der Servername.", SettingType.Text,
             o => o.AgentUrlTemplate, (o, v) => o.AgentUrlTemplate = v, Placeholder: "https://{name}-agent.example.com"),
@@ -207,10 +214,13 @@ public sealed class SettingsStore(IServiceScopeFactory scopes, IOptions<HubOptio
 
     /// <summary>
     /// Checks and stores the page's values; an empty secret keeps the stored one unless <paramref name="clear"/> names
-    /// it. Nothing is stored when one value is wrong. Returns the changed keys or the errors per key.
+    /// it. <paramref name="original"/> has the values the page was opened with: what the user left alone is not stored,
+    /// and what somebody else has changed meanwhile is an error instead of being overwritten. Nothing is stored when one
+    /// value is wrong. Returns the changed keys or the errors per key.
     /// </summary>
     public async Task<(IReadOnlyList<string> Changed, IReadOnlyDictionary<string, string> Errors)> SaveAsync(
-        IReadOnlyDictionary<string, string?> input, IReadOnlySet<string> clear, string? user, CancellationToken ct = default)
+        IReadOnlyDictionary<string, string?> input, IReadOnlySet<string> clear, string? user, CancellationToken ct = default,
+        IReadOnlyDictionary<string, string?>? original = null)
     {
         var errors = new Dictionary<string, string>(StringComparer.Ordinal);
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -218,12 +228,15 @@ public sealed class SettingsStore(IServiceScopeFactory scopes, IOptions<HubOptio
         {
             if (def.Type == SettingType.Secret)
             {
-                if (clear.Contains(def.Key)) values[def.Key] = "";
-                else if (input.GetValueOrDefault(def.Key) is { Length: > 0 } secret) values[def.Key] = secret;
-                continue;
+                if (clear.Contains(def.Key))
+                {
+                    values[def.Key] = "";
+                    continue;
+                }
+                if (string.IsNullOrWhiteSpace(input.GetValueOrDefault(def.Key))) continue;
             }
             // Unchecked check boxes are not sent: false.
-            if (!input.ContainsKey(def.Key) && def.Type != SettingType.Bool) continue;
+            else if (!input.ContainsKey(def.Key) && def.Type != SettingType.Bool || !IsChanged(def, input, original)) continue;
             var (value, error) = def.Normalize(input.GetValueOrDefault(def.Key));
             if (value is null) errors[def.Key] = error!;
             else values[def.Key] = value;
@@ -237,6 +250,15 @@ public sealed class SettingsStore(IServiceScopeFactory scopes, IOptions<HubOptio
             var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
             var rows = await db.Settings.ToDictionaryAsync(r => r.Key, StringComparer.Ordinal, ct);
             var o = options.Value;
+            foreach (var (key, value) in values)
+            {
+                var def = Find(key)!;
+                if (original?.GetValueOrDefault(key) is not { } opened || def.Type == SettingType.Secret) continue;
+                var current = def.Get(o) ?? "";
+                if (current != value && Comparable(def, current) != Comparable(def, opened))
+                    errors[key] = $"inzwischen geändert, gespeichert ist jetzt: {Show(def, current)}";
+            }
+            if (errors.Count > 0) return ([], errors);
             var changed = new List<string>();
             foreach (var (key, value) in values)
             {
@@ -258,6 +280,15 @@ public sealed class SettingsStore(IServiceScopeFactory scopes, IOptions<HubOptio
             _gate.Release();
         }
     }
+
+    /// <summary>Whether the posted value differs from the one the page was opened with; without that one it counts as changed.</summary>
+    public static bool IsChanged(SettingDef def, IReadOnlyDictionary<string, string?> input, IReadOnlyDictionary<string, string?>? original) =>
+        original?.GetValueOrDefault(def.Key) is not { } opened || Comparable(def, input.GetValueOrDefault(def.Key)) != Comparable(def, opened);
+
+    private static string Comparable(SettingDef def, string? value) => def.Normalize(value).Value ?? value?.Trim() ?? "";
+
+    private static string Show(SettingDef def, string value) => def.Type == SettingType.Bool ? value == "true" ? "ein" : "aus"
+        : def.Choices?.FirstOrDefault(c => c.Value == value).Label ?? (value.Length == 0 ? "leer" : $"„{Shorten(value)}“");
 
     /// <summary>For the audit log: the changed settings with their new values, secrets only by name.</summary>
     public string Describe(IEnumerable<string> keys) => string.Join("; ", keys.Select(k => Find(k) is { } d

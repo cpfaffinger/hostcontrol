@@ -32,6 +32,11 @@ static int Usage()
 
 static async Task<int> Serve(string[] args)
 {
+    // First of all: whatever else fails in a program that was just installed by an update counts against it.
+    var selfUpdate = new SelfUpdateOptions();
+    var trial = new UpdateTrial(selfUpdate.BinaryPath);
+    if (!trial.Begin(Console.Error.WriteLine)) return 1; // systemd starts the previous program
+
     var dir = AgentConfig.DefaultDir;
     var config = AgentConfig.Load(dir);
     // Never make up a key here: the hub only trusts the one it pinned at enrollment.
@@ -43,7 +48,7 @@ static async Task<int> Serve(string[] args)
     }
     var state = new AgentState(config, key);
 
-    var app = AgentHost.Build(state, new ProcessRunner(), args, monitor: new MonitorOptions(dir), images: new ImageOptions(dir));
+    var app = AgentHost.Build(state, new ProcessRunner(), args, selfUpdate: selfUpdate, monitor: new MonitorOptions(dir), images: new ImageOptions(dir), trial: trial);
     app.Logger.LogInformation("hostcontrol-agent {Version} ({Revision}) for server {Name} ({Id}) listening on {Listen}",
         ProtocolInfo.ProductVersion, ProtocolInfo.Revision ?? "local build", config.Name, config.ServerId, config.Listen);
     await app.RunAsync();
@@ -56,7 +61,7 @@ namespace HostControl.Agent
     {
         /// <summary>Builds the agent web app; the listen address comes from the config unless <paramref name="listenOverride"/> is given (tests).</summary>
         public static WebApplication Build(AgentState state, IProcessRunner runner, string[] args, string? listenOverride = null,
-            SelfUpdateOptions? selfUpdate = null, MonitorOptions? monitor = null, ImageOptions? images = null)
+            SelfUpdateOptions? selfUpdate = null, MonitorOptions? monitor = null, ImageOptions? images = null, UpdateTrial? trial = null)
         {
             // systemd starts the agent in "/". Watching appsettings.json there makes .NET put an inotify watch on
             // every directory of the host (all root watches on a web server with many sites), so the content root
@@ -87,9 +92,12 @@ namespace HostControl.Agent
             builder.Services.AddHostedService<StartSecondGate>();
             builder.Services.AddSingleton(runner);
             builder.Services.AddSingleton<HostInventory>();
-            builder.Services.AddSingleton<JobManager>();
+            builder.Services.AddSingleton(sp => new JobManager(sp.GetRequiredService<ILogger<JobManager>>(), JobManager.RunningPath(sp.GetRequiredService<MonitorOptions>().Dir)));
             builder.Services.AddSingleton<UnitOperations>();
-            builder.Services.AddSingleton(selfUpdate ?? new SelfUpdateOptions());
+            selfUpdate ??= new SelfUpdateOptions();
+            trial ??= new UpdateTrial(selfUpdate.BinaryPath);
+            builder.Services.AddSingleton(selfUpdate);
+            builder.Services.AddSingleton(trial);
             builder.Services.AddSingleton<SelfUpdater>();
             // Without options (tests) the monitor keeps its files in a temporary directory, never in the real config directory.
             builder.Services.AddSingleton(monitor ?? new MonitorOptions(Directory.CreateTempSubdirectory("hostcontrol-monitor").FullName));
@@ -106,6 +114,8 @@ namespace HostControl.Agent
             var app = builder.Build();
             app.UseMiddleware<SignatureMiddleware>();
             AgentApi.Map(app);
+            app.Lifetime.ApplicationStarted.Register(() => _ = Task.Delay(selfUpdate.TrialTime, app.Lifetime.ApplicationStopping)
+                .ContinueWith(_ => trial.Confirm(), CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default));
             return app;
         }
 
@@ -158,16 +168,19 @@ namespace HostControl.Agent
             v1.MapGet("/units/{kind}/{name}/logs", async (string kind, string name, int? tail, HostInventory inv, UnitOperations ops, CancellationToken ct) =>
             {
                 if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
+                if (await TakenByTwinAsync(unit, inv, ct) is { } taken) return taken;
                 var t = tail ?? 300;
                 return Results.Json(new LogResult(kind, name, t, await ops.LogsAsync(unit, t, ct)), ProtocolJson.Default.LogResult);
             });
 
             v1.MapPost("/units/{kind}/{name}/{action}", async (string kind, string name, string action, HttpRequest req, HostInventory inv, UnitOperations ops,
-                ImageOperations images) =>
+                ImageOperations images, CancellationToken ct) =>
             {
                 if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
                 if (action is not ("start" or "stop" or "restart" or "image-update")) return Error("unknown action", StatusCodes.Status404NotFound);
                 if (await Refused(unit, action, req) is { } refused) return refused;
+                // Stopping only touches the project of the unit's own directory.
+                if (action != "stop" && await TakenByTwinAsync(unit, inv, ct) is { } taken) return taken;
                 ImageUpdateRequest? order = null;
                 if (action == "image-update" && req.Body is MemoryStream { Length: > 0 } buffered)
                 {
@@ -217,26 +230,35 @@ namespace HostControl.Agent
                 return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
             });
 
-            v1.MapPost("/units/{kind}/{name}/backups/{slot:int}/{action}", async (string kind, string name, int slot, string action, HttpRequest req, HostInventory inv, UnitOperations ops) =>
+            v1.MapPost("/units/{kind}/{name}/backups/{slot:int}/{action}", async (string kind, string name, int slot, string action, HttpRequest req, HostInventory inv, UnitOperations ops, CancellationToken ct) =>
             {
                 if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
                 if (slot is < 0 or > 9) return Error("backup slot must be 0-9", StatusCodes.Status400BadRequest);
                 var op = action switch { "save" => "backup-save", "restore" => "backup-restore", _ => null };
                 if (op is null) return Error("unknown action", StatusCodes.Status404NotFound);
                 if (await Refused(unit, op, req) is { } refused) return refused;
-                var job = op == "backup-save" ? ops.BackupSave(unit, slot) : ops.BackupRestore(unit, slot);
+                if (await TakenByTwinAsync(unit, inv, ct) is { } taken) return taken;
+                var (body, unreadable) = await ReadActionAsync(req);
+                if (unreadable is not null) return unreadable;
+                var (job, slotUsed) = op == "backup-save" ? ops.BackupSave(unit, slot, overwrite: body?.Overwrite ?? true) : (ops.BackupRestore(unit, slot), false);
+                if (slotUsed) return Error($"backup slot {slot} of {unit.Key} already holds a backup - nothing was saved", StatusCodes.Status409Conflict);
                 return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
             });
 
-            v1.MapDelete("/units/{kind}/{name}/backups/{slot:int}", async (string kind, string name, int slot, HttpRequest req, HostInventory inv, JobManager jobs) =>
+            v1.MapDelete("/units/{kind}/{name}/backups/{slot:int}", async (string kind, string name, int slot, HttpRequest req, HostInventory inv, JobManager jobs, AgentState state,
+                ILogger<JobManager> log) =>
             {
                 if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
                 if (slot is < 0 or > 9) return Error("backup slot must be 0-9", StatusCodes.Status400BadRequest);
                 if (await Refused(unit, "backup-delete", req) is { } refused) return refused;
                 // A save or restore of this stage may be reading or writing exactly these files; none may start meanwhile.
-                string? result = null;
-                if (!jobs.TryRunExclusive(unit, () => result = UnitOperations.BackupDelete(unit, slot))) return Busy();
-                return Results.Json(new ErrorResult(result!), ProtocolJson.Default.ErrorResult);
+                if (jobs.Reserve(unit, $"backup-delete {slot}") is not { } reserved) return Busy();
+                var deletion = Task.Run(() => { using (reserved) return UnitOperations.BackupDelete(unit, slot); });
+                // A webroot with very many files takes longer than the hub waits for an answer; the stage stays busy meanwhile.
+                if (await Task.WhenAny(deletion, Task.Delay(state.QueryBudget)) == deletion) return Results.Json(new ErrorResult(await deletion), ProtocolJson.Default.ErrorResult);
+                _ = deletion.ContinueWith(d => log.LogWarning("backup slot {Slot} of {Unit} not deleted: {Error}", slot, unit.Key, d.Exception!.InnerException!.Message),
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                return Results.Json(new ErrorResult($"slot {slot} is still being deleted (many files)"), ProtocolJson.Default.ErrorResult);
             });
 
             // The hub orders the agent to replace itself with the program the hub ships (see SelfUpdater).
@@ -291,19 +313,29 @@ namespace HostControl.Agent
                 jobs.Get(id) is { } job ? Results.Json(job, ProtocolJson.Default.JobInfo) : Error("job not found", StatusCodes.Status404NotFound));
         }
 
+        /// <summary>The optional body of an action, or the answer to one that is no JSON of this kind.</summary>
+        private static async Task<(ActionRequest? Body, IResult? Unreadable)> ReadActionAsync(HttpRequest req)
+        {
+            // The signature middleware has buffered the body: it can be read more than once, and its length is known even
+            // when a proxy has dropped the Content-Length.
+            if (req.Body is not MemoryStream { Length: > 0 } buffered) return (null, null);
+            buffered.Position = 0;
+            try { return (await System.Text.Json.JsonSerializer.DeserializeAsync(buffered, ProtocolJson.Default.ActionRequest), null); }
+            catch (System.Text.Json.JsonException) { return (null, Error("invalid request body", StatusCodes.Status400BadRequest)); }
+        }
+
+        /// <summary>The answer when the stage's container is that of another stage with the same STAGENAME: the action would hit that one.</summary>
+        private static async Task<IResult?> TakenByTwinAsync(UnitDef unit, HostInventory inv, CancellationToken ct) =>
+            unit.Twins.Count > 0 && HostInventory.TakenByTwin(unit, await inv.ContainersAsync(ct)) is { } why ? Error(why, StatusCodes.Status409Conflict) : null;
+
         /// <summary>Applies the agent's own policy; returns an error result when the action is not allowed.</summary>
         private static async Task<IResult?> Refused(UnitDef unit, string action, HttpRequest req)
         {
             if (!Policy.AllowedActions(unit).Contains(action))
                 return Error($"'{action}' is not allowed for {unit.Key}" + (unit.IsProduction ? " (production)" : ""), StatusCodes.Status403Forbidden);
             if (!Policy.NeedsConfirmation(unit, action)) return null;
-            ActionRequest? body = null;
-            // The signature middleware has buffered the body; Content-Length is missing when a proxy re-chunks the request.
-            if (req.Body is MemoryStream { Length: > 0 } || req.ContentLength > 0)
-            {
-                try { body = await req.ReadFromJsonAsync(ProtocolJson.Default.ActionRequest); }
-                catch (System.Text.Json.JsonException) { return Error("invalid request body", StatusCodes.Status400BadRequest); }
-            }
+            var (body, unreadable) = await ReadActionAsync(req);
+            if (unreadable is not null) return unreadable;
             return body?.Confirm == unit.Name ? null : Error($"'{action}' on {unit.Key} needs the unit name as confirmation", StatusCodes.Status428PreconditionRequired);
         }
     }

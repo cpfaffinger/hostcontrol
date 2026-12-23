@@ -25,8 +25,9 @@ public sealed class HubOptions
     public int AgentUpdateIntervalMinutes { get; set; } = 30;
 
     /// <summary>
-    /// Automatic updates reach production servers only this many minutes after the hub (with its new agent build)
-    /// started, and only while no update of that build failed on another server. By hand it is always possible.
+    /// Automatic updates reach production servers only once the hub's agent build has run this many minutes on a server
+    /// not marked as production (without one that takes updates: after the hub started), and only while it failed on no
+    /// other server. By hand it is always possible.
     /// </summary>
     public int AgentProductionUpdateDelayMinutes { get; set; } = 60;
 
@@ -73,7 +74,7 @@ public sealed class HubOptions
     /// <summary>
     /// Production units (server marked as production, or stage profile prd) get a new image automatically only when it
     /// was applied successfully on a server not marked as production, newer images have run there for this many hours
-    /// and its update has not failed on another unit (without such a stage: when the image is this many hours old).
+    /// and its update was not rolled back on another unit (without such a stage: when the image is this many hours old).
     /// DOCKERWEB_UPDATE_MIN_AGE in a stage's .env replaces this by a minimum age of the image for that stage.
     /// </summary>
     public int ImageProductionDelayHours { get; set; } = 24;

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.Text.RegularExpressions;
 using HostControl.Protocol;
 
 namespace HostControl.Agent;
@@ -8,12 +9,20 @@ namespace HostControl.Agent;
 /// Long actions (start/stop, backup, restore) run as jobs: the request returns at once with a job id,
 /// the hub polls the job. One running job per unit at a time.
 /// </summary>
-public sealed class JobManager(ILogger<JobManager> log)
+/// <param name="log">For the start and end of every job.</param>
+/// <param name="runningFile">
+/// Lists the running jobs, one per line, for the install script: it must not restart the agent (and with it the
+/// programs the agent started) meanwhile. The file is missing while nothing runs. Null: not written.
+/// </param>
+public sealed class JobManager(ILogger<JobManager> log, string? runningFile = null)
 {
     private const int MaxOutputChars = 512 * 1024;
     private static readonly TimeSpan Keep = TimeSpan.FromHours(24);
     private readonly ConcurrentDictionary<string, Job> _jobs = new();
+    private readonly string? _runningFile = WithoutOldEntries(runningFile);
     private bool _closed;
+
+    public static string RunningPath(string dir) => Path.Combine(dir, "jobs-running");
 
     private sealed class Job
     {
@@ -86,28 +95,46 @@ public sealed class JobManager(ILogger<JobManager> log)
     }
 
     /// <summary>
-    /// Runs a short action on the unit (no job) only while no job of that unit runs and none can start meanwhile.
-    /// Returns false when the unit is busy.
+    /// Keeps the unit busy for an action that is no job: until the result is disposed no job of the unit starts and the
+    /// agent does not restart for an update. Null when the unit is busy already. Other units are not held up.
     /// </summary>
-    public bool TryRunExclusive(UnitDef unit, Action action)
+    public IDisposable? Reserve(UnitDef unit, string action)
     {
-        lock (_jobs)
-        {
-            if (_closed || IsBusy(unit)) return false;
-            action();
-            return true;
-        }
-    }
-
-    /// <summary>Starts a job, or returns null when another job for the same unit is still running.</summary>
-    public JobInfo? Start(UnitDef unit, string action, Func<Action<string>, CancellationToken, Task<int>> work)
-    {
-        Purge();
         lock (_jobs)
         {
             if (_closed || IsBusy(unit)) return null;
             var job = new Job { Id = Guid.NewGuid().ToString("n"), Kind = unit.Kind, Name = unit.Name, Action = action };
             _jobs[job.Id] = job;
+            SaveRunning();
+            return new Reservation(() =>
+            {
+                lock (_jobs)
+                {
+                    _jobs.TryRemove(job.Id, out _);
+                    SaveRunning();
+                }
+            });
+        }
+    }
+
+    private sealed class Reservation(Action release) : IDisposable
+    {
+        public void Dispose() => release();
+    }
+
+    /// <summary>
+    /// Starts a job, or returns null when another job for the same unit is still running. <paramref name="refuse"/> can
+    /// say no as well (null then, too); it is asked while no job of the unit runs and none can start.
+    /// </summary>
+    public JobInfo? Start(UnitDef unit, string action, Func<Action<string>, CancellationToken, Task<int>> work, Func<bool>? refuse = null)
+    {
+        Purge();
+        lock (_jobs)
+        {
+            if (_closed || IsBusy(unit) || refuse?.Invoke() == true) return null;
+            var job = new Job { Id = Guid.NewGuid().ToString("n"), Kind = unit.Kind, Name = unit.Name, Action = action };
+            _jobs[job.Id] = job;
+            SaveRunning();
             _ = Task.Run(async () =>
             {
                 log.LogInformation("job {Id}: {Action} {Unit} started", job.Id, action, unit.Key);
@@ -123,11 +150,45 @@ public sealed class JobManager(ILogger<JobManager> log)
                 }
                 job.ExitCode = code;
                 job.FinishedAt = DateTimeOffset.UtcNow;
-                job.State = code == 0 ? JobStates.Succeeded : JobStates.Failed;
+                lock (_jobs)
+                {
+                    job.State = code == 0 ? JobStates.Succeeded : JobStates.Failed;
+                    SaveRunning();
+                }
                 log.LogInformation("job {Id}: {Action} {Unit} finished with {Code}", job.Id, action, unit.Key, code);
             });
             return job.ToInfo();
         }
+    }
+
+    /// <summary>Called with the lock held. The list only helps the install script: a full disk must not stop a job.</summary>
+    private void SaveRunning()
+    {
+        if (_runningFile is null) return;
+        try
+        {
+            var running = _jobs.Values.Where(j => j.State == JobStates.Running).OrderBy(j => j.StartedAt).Select(j => $"{j.Kind}/{j.Name} {j.Action}\n").ToList();
+            if (running.Count == 0) File.Delete(_runningFile);
+            else AgentConfig.WriteOwnerOnly(_runningFile, string.Concat(running));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log.LogWarning("list of running jobs not saved: {Error}", ex.Message);
+        }
+    }
+
+    /// <summary>The jobs of the previous process ended with it.</summary>
+    private static string? WithoutOldEntries(string? path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // written anew with the next job
+        }
+        return path;
     }
 
     private void Purge()
@@ -139,7 +200,7 @@ public sealed class JobManager(ILogger<JobManager> log)
 }
 
 /// <summary>Executes the unit actions with fixed command lines.</summary>
-public sealed class UnitOperations(IProcessRunner runner, JobManager jobs)
+public sealed partial class UnitOperations(IProcessRunner runner, JobManager jobs)
 {
     private static readonly TimeSpan ServiceTimeout = TimeSpan.FromMinutes(15);
     // Generous on purpose: stopping the "docker exec" client does not stop dockerweb inside the container, so a
@@ -168,7 +229,11 @@ public sealed class UnitOperations(IProcessRunner runner, JobManager jobs)
                     return await Compose(unit, ["up", "-d", "--remove-orphans"], append, ct);
                 case "stop" when idle:
                     append($"[hostcontrol] {unit.SystemdUnit} is not active - removing containers that run without it");
-                    return await Compose(unit, ["down"], append, ct);
+                    var stopped = await Compose(unit, ["down"], append, ct);
+                    if (stopped != 0 || state.Output.Trim() != "failed") return stopped;
+                    // systemd would go on calling it "failed", which the monitor takes for down, not for stopped on purpose.
+                    append($"$ systemctl reset-failed {unit.SystemdUnit}");
+                    return (await runner.RunAsync("systemctl", ["reset-failed", service], TimeSpan.FromSeconds(20), onLine: append, ct: ct)).ExitCode;
                 case "restart" when idle:
                     append($"[hostcontrol] {unit.SystemdUnit} is not active - removing containers that run without it first");
                     var down = await Compose(unit, ["down"], append, ct);
@@ -188,8 +253,18 @@ public sealed class UnitOperations(IProcessRunner runner, JobManager jobs)
         return r.ExitCode;
     }
 
-    public JobInfo? BackupSave(UnitDef unit, int slot) =>
-        jobs.Start(unit, $"backup-save {slot}", (append, ct) => Dockerweb(unit, ["save", slot.ToString(System.Globalization.CultureInfo.InvariantCulture)], append, ct));
+    /// <summary>
+    /// Saves a backup. Without <paramref name="overwrite"/> only into a free slot; <c>SlotUsed</c> tells why there is no job then.
+    /// </summary>
+    public (JobInfo? Job, bool SlotUsed) BackupSave(UnitDef unit, int slot, bool overwrite)
+    {
+        var used = false;
+        var job = jobs.Start(unit, $"backup-save {slot}",
+            (append, ct) => Dockerweb(unit, ["save", slot.ToString(System.Globalization.CultureInfo.InvariantCulture)], append, ct),
+            // Asked by the job manager, not before: a save that is just ending may be filling the slot.
+            refuse: () => used = !overwrite && HostInventory.Backups(unit).Any(b => b.Slot == slot));
+        return (job, used);
+    }
 
     public JobInfo? BackupRestore(UnitDef unit, int slot) =>
         jobs.Start(unit, $"backup-restore {slot}", (append, ct) => Dockerweb(unit, ["restore", slot.ToString(System.Globalization.CultureInfo.InvariantCulture)], append, ct));
@@ -231,6 +306,25 @@ public sealed class UnitOperations(IProcessRunner runner, JobManager jobs)
         ProcResult r = unit.Kind == UnitKinds.Dockerweb
             ? await runner.RunAsync("docker", ["logs", "--tail", n, "--timestamps", unit.ContainerName!], TimeSpan.FromSeconds(30), ct: ct)
             : await runner.RunAsync("docker", ["compose", "logs", "--tail", n, "--timestamps", "--no-color"], TimeSpan.FromSeconds(30), workDir: unit.Path, ct: ct);
-        return r.Output;
+        return SortLog(r.Output);
+    }
+
+    // "2026-12-01T10:00:00.123456789Z text", from docker compose behind "web-1  | ".
+    [GeneratedRegex(@"^(?:\S+\s*\| )?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z ", RegexOptions.CultureInvariant)]
+    private static partial Regex LogTime();
+
+    /// <summary>
+    /// The lines by docker's timestamps: stdout and stderr (and with docker compose the containers) are separate streams
+    /// that arrive in any order. A line without a timestamp stays behind the one before it.
+    /// </summary>
+    internal static string SortLog(string output)
+    {
+        var last = "";
+        var lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line =>
+        {
+            if (LogTime().Match(line) is { Success: true } m) last = m.Groups[1].Value + m.Groups[2].Value.PadRight(9, '0');
+            return (Time: last, Line: line);
+        }).ToList();
+        return string.Concat(lines.OrderBy(l => l.Time, StringComparer.Ordinal).Select(l => l.Line + "\n"));
     }
 }

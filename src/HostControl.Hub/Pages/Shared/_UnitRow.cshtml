@@ -1,22 +1,24 @@
-@model (Server Server, UnitSummary Unit)
+@model (Server Server, UnitSummary Unit, bool Unknown)
 @inject HostControl.Hub.Services.MonitorCache Monitors
 @{
     var monState = Monitors.Get(Model.Server.Id) is { Enabled: true } snap ? snap.Unit(Model.Unit.Kind, Model.Unit.Name) : null;
     var s = Model.Server;
     var u = Model.Unit;
-    var tone = Display.Tone(u);
+    // The agent does not answer: the last known state is shown without a colour and counts for nothing.
+    var known = !Model.Unknown;
+    var tone = known ? Display.Tone(u) : "neutral";
     var search = $"{s.Name} {u.Name} {u.Hostname} {u.Kind} {u.Profile}".ToLowerInvariant();
 }
 <a class="unit-row" role="listitem" href="/Units/@s.Id/@u.Kind/@u.Name"
-   data-search="@search" data-problem="@(Display.IsProblem(u) ? "1" : "0")" data-stopped="@(u.State is "stopped" or "missing" ? "1" : "0")"
-   data-running="@(u.State == "running" ? "1" : "0")" data-dormant="@(Display.IsDormant(u) ? "1" : "0")">
+   data-search="@search" data-problem="@(known && Display.IsProblem(u, monState?.Status) ? "1" : "0")" data-stopped="@(known && u.State is "stopped" or "missing" ? "1" : "0")"
+   data-running="@(known && u.State == "running" ? "1" : "0")" data-dormant="@(known && Display.IsDormant(u) ? "1" : "0")" data-unknown="@(known ? "0" : "1")">
     <span class="unit-dot @tone" aria-hidden="true"></span>
     <span class="unit-main">
         <span class="unit-name">@u.Name</span>
         <span class="unit-host">@(u.Hostname ?? (u.Kind == UnitKinds.Compose ? "Compose-Projekt" : "–"))@if (u.LastBackupAt is not null) { <span class="only-phone"> · Backup @Display.Ago(u.LastBackupAt)</span> }</span>
     </span>
     <span class="unit-kind">@(u.Kind == UnitKinds.Dockerweb ? "Stage" : "Compose")@if (u.Profile is not null) { <span class="badge @(u.Profile == "prd" ? "prd" : "neutral")">@u.Profile</span> }</span>
-    <span class="unit-state"><span class="badge @tone"><span class="dot"></span><span class="state-long">@Display.StateLabel(u)</span></span>@if (Display.IsUnmanaged(u)) { <span class="badge warn mon-badge" title="Container laufen, aber @u.SystemdUnit ist @u.UnitActive: nicht überwacht, nach einem Neustart des Servers nicht über systemd gestartet">ohne systemd</span> }@if (Display.IsMonitorProblem(monState?.Status)) { var (mt, mx) = Display.Monitor(monState!.Status); <span class="badge @mt mon-badge" title="Überwachung: @monState.Detail">@mx</span> }</span>
+    <span class="unit-state"><span class="badge @tone"><span class="dot"></span><span class="state-long">@Display.StateLabel(u)</span></span>@if (Display.IsUnmanaged(u)) { <span class="badge warn" title="Container laufen, aber @u.SystemdUnit ist @u.UnitActive: @(u.UnitActive == "failed" ? "" : "nicht überwacht, ")nach einem Neustart des Servers nicht über systemd gestartet">ohne systemd</span> }@if (known && u.Note is { Length: > 0 }) { <span class="badge warn" title="@u.Note">Hinweis</span> }@if (Display.IsMonitorProblem(monState?.Status)) { var (mt, mx) = Display.Monitor(monState!.Status); <span class="badge @mt" title="Überwachung: @monState.Detail">@mx</span> }</span>
     <span class="unit-backup">@Display.Ago(u.LastBackupAt)</span>
     <span class="unit-chev" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 6l6 6-6 6" /></svg></span>
 </a>

@@ -26,6 +26,12 @@ public static class Roles
 
     public static string Of(ClaimsPrincipal user) => IsAdmin(user) ? Admin : user.IsInRole(Operator) ? Operator : Viewer;
 
+    /// <summary>Order of the roles: a higher number may do everything a lower one may.</summary>
+    public static int Rank(string? role) => role switch { Admin => 2, Operator => 1, _ => 0 };
+
+    /// <summary>The role that counts for a user (one, normally); viewer without any.</summary>
+    public static string Highest(IEnumerable<string> roles) => roles.Append(Viewer).MaxBy(Rank)!;
+
     public static string Label(ClaimsPrincipal user) => Label(Of(user));
 
     public static string Label(string role) => role switch
@@ -60,13 +66,19 @@ public static class Roles
             await SetAsync(users, all[0], Admin);
     }
 
-    /// <summary>Replaces the user's role; their sessions end so the new role applies at the next sign-in.</summary>
-    public static async Task SetAsync(UserManager<HubUser> users, HubUser user, string role)
+    /// <summary>
+    /// Replaces the user's role; their sessions end so the new role applies at the next sign-in. Stops at the first
+    /// step the database refuses (somebody else changed the user meanwhile) and returns its result; calling it again
+    /// with the user loaded afresh finishes the change.
+    /// </summary>
+    public static async Task<IdentityResult> SetAsync(UserManager<HubUser> users, HubUser user, string role)
     {
         var current = await users.GetRolesAsync(user);
-        if (current.Count == 1 && current[0] == role) return;
-        if (current.Count > 0) await users.RemoveFromRolesAsync(user, current);
-        await users.AddToRoleAsync(user, role);
-        await users.UpdateSecurityStampAsync(user);
+        if (current.Count == 1 && current[0] == role) return IdentityResult.Success;
+        // The new role before the old one goes, so that a change that stops halfway leaves no user without a role.
+        var result = await users.UpdateSecurityStampAsync(user);
+        if (result.Succeeded && !current.Contains(role)) result = await users.AddToRoleAsync(user, role);
+        if (result.Succeeded && current.Any(r => r != role)) result = await users.RemoveFromRolesAsync(user, current.Where(r => r != role));
+        return result;
     }
 }

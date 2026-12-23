@@ -1,3 +1,5 @@
+using HostControl.Hub.Data;
+using HostControl.Hub.Services;
 using HostControl.Protocol;
 
 namespace HostControl.Hub.Pages;
@@ -31,10 +33,12 @@ public static class Display
     {
         "running" => u.Health is null ? "läuft" : u.Health == "healthy" ? "läuft · healthy" : "läuft · " + u.Health,
         "partial" => "teilweise",
-        "stopped" => "gestoppt",
-        "missing" => "kein Container",
+        "stopped" => "gestoppt" + ServiceFailed(u),
+        "missing" => "kein Container" + ServiceFailed(u),
         _ => u.State,
     };
+
+    private static string ServiceFailed(UnitSummary u) => u.UnitActive == "failed" ? " · Dienst fehlgeschlagen" : "";
 
     public static string ShortState(UnitSummary u) => u.State switch
     {
@@ -53,29 +57,32 @@ public static class Display
         _ when IsUnmanaged(u) => "warn", // containers run, but systemd does not know: not watched, not started at boot
         ("running", _) => "ok",
         ("partial", _) => "warn",
-        _ when u.UnitActive == "active" => "bad", // unit says active, containers are not running
+        _ when u.UnitActive is "active" or "failed" => "bad", // unit says active, or did not start: containers should run and do not
         _ => "",
     };
 
     public static bool IsProblem(UnitSummary u) => Tone(u) is "bad" or "warn";
 
+    /// <summary>Needs a look: by its containers and service, or because the monitor finds it down (e.g. its URL does not answer).</summary>
+    public static bool IsProblem(UnitSummary u, string? monitorStatus) => IsProblem(u) || IsMonitorProblem(monitorStatus);
+
     /// <summary>
     /// Containers run although the unit's systemd service is inactive or failed - started by hand with
-    /// <c>docker compose up</c>. The monitor leaves such a unit alone (it counts as stopped on purpose), and after a
-    /// reboot it does not come back through systemd.
+    /// <c>docker compose up</c>. The monitor leaves a unit with an inactive service alone (it counts as stopped on
+    /// purpose), and after a reboot neither comes back through systemd.
     /// </summary>
     public static bool IsUnmanaged(UnitSummary u) => u.State is "running" or "partial" && u.UnitActive is "inactive" or "failed";
 
-    /// <summary>Stages without containers whose unit is not active: shown collapsed.</summary>
-    public static bool IsDormant(UnitSummary u) => u.State == "missing" && u.UnitActive != "active";
+    /// <summary>Units without containers that are switched off: shown collapsed. One whose service failed is a problem instead.</summary>
+    public static bool IsDormant(UnitSummary u) => u.State == "missing" && u.UnitActive is not ("active" or "failed");
 
     /// <summary>Badge tone for an agent's build state.</summary>
-    public static string Tone(HostControl.Hub.Services.AgentBuildState state) => state switch
+    public static string Tone(AgentBuildState state) => state switch
     {
-        HostControl.Hub.Services.AgentBuildState.Current => "ok",
-        HostControl.Hub.Services.AgentBuildState.Outdated or HostControl.Hub.Services.AgentBuildState.Updating
-            or HostControl.Hub.Services.AgentBuildState.Unsupported => "warn",
-        HostControl.Hub.Services.AgentBuildState.Failed or HostControl.Hub.Services.AgentBuildState.Unreachable => "bad",
+        AgentBuildState.Current => "ok",
+        AgentBuildState.Outdated or AgentBuildState.Updating
+            or AgentBuildState.Unsupported => "warn",
+        AgentBuildState.Failed or AgentBuildState.Unreachable => "bad",
         _ => "neutral",
     };
 
@@ -112,13 +119,57 @@ public static class Display
         "updated" => ("ok", "aktualisiert"),
         "current" => ("neutral", "war aktuell"),
         "rolled-back" => ("warn", "zurückgerollt"),
+        "rollback-failed" => ("bad", "Rollback fehlgeschlagen"),
         "skipped" => ("neutral", "übersprungen"),
         "running" => ("neutral", "läuft"),
         "pending" => ("warn", "neues Image bereit"),
-        "held" => ("warn", "zurückgehalten"),
+        "held" => ("neutral", "zurückgehalten"),
         "partial" => ("warn", "teilweise"),
-        _ => ("bad", "fehlgeschlagen"),
+        "failed" or "" => ("bad", "fehlgeschlagen"),
+        _ => ("neutral", result), // a word of a newer agent: show it rather than guess
     };
+
+    /// <summary>Results somebody should look into. held and skipped are none: nothing was changed, on purpose.</summary>
+    public static bool IsFailedResult(string? result) => result is "failed" or "partial" or "rolled-back" or "rollback-failed";
+
+    /// <summary>Headline badge of a server's stage images: green only when every stage was compared and is current.</summary>
+    public static (string Tone, string Text) ImagesBadge(ServerImages images)
+    {
+        var stages = images.Stages ?? [];
+        var updates = stages.Count(s => s.State == "update");
+        var unclear = stages.Count(s => s.State != "current") - updates;
+        return updates > 0 ? ("warn", updates == 1 ? "1 Update" : $"{updates} Updates")
+            : unclear > 0 ? ("neutral", $"{unclear} unklar")
+            : images.Error is not null ? ("neutral", "alter Stand")
+            : ("ok", "aktuell");
+    }
+
+    /// <summary>
+    /// Headline badge of a server's compose projects from their last finished run: green only when every running
+    /// project was checked. Stopped projects are never pulled and do not count.
+    /// </summary>
+    public static (string Tone, string Text) ComposeBadge(ServerCompose compose, IReadOnlyDictionary<string, ImageUpdate> last)
+    {
+        var projects = compose.Projects ?? [];
+        var failed = projects.Count(p => IsFailedResult(last.GetValueOrDefault(p.Name)?.Result));
+        if (failed > 0) return ("bad", $"{failed} mit Fehler");
+        var active = projects.Where(p => p.State is "running" or "partial").ToList();
+        if (active.Count == 0) return ("neutral", "gestoppt");
+        var ready = active.Count(p => ComposeReady(p, last.GetValueOrDefault(p.Name)));
+        if (ready > 0) return ("warn", $"{ready} bereit");
+        var held = active.Count(p => last.GetValueOrDefault(p.Name)?.Result == "held");
+        if (held > 0) return ("neutral", $"{held} zurückgehalten");
+        var open = active.Count(p => last.GetValueOrDefault(p.Name)?.Result is not ("updated" or "current"));
+        return open > 0 ? ("neutral", $"{open} nicht geprüft")
+            : compose.Error is not null ? ("neutral", "alter Stand")
+            : ("ok", "aktuell");
+    }
+
+    /// <summary>
+    /// A newer image waits for the project: its containers run older ones than their references name, or the last run
+    /// only checked and found some (the agent then puts the references back, so the containers alone do not tell).
+    /// </summary>
+    public static bool ComposeReady(ComposeProjectImages project, ImageUpdate? last) => project.Services.Any(s => s.Outdated) || last?.Result == "pending";
 
     /// <summary>Badge for a stage's image state (current, update, unknown, missing).</summary>
     public static (string Tone, string Text) ImageState(string state) => state switch

@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using HostControl.Protocol;
 
 namespace HostControl.Agent;
@@ -40,9 +41,20 @@ public static class Enroll
             return 2;
         }
 
-        // Every enrollment gets a new key. It only replaces the stored one after the hub has accepted it,
-        // so a refused token leaves a working agent untouched.
-        using var key = Signing.CreateKey();
+        // Every enrollment gets a new key (or the one of an attempt that got no answer). It only replaces the stored one
+        // after the hub has accepted it, so a refused token leaves a working agent untouched.
+        ECDsa pending;
+        try
+        {
+            pending = AgentConfig.PendingKey(dir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"cannot store the new key {AgentConfig.PendingKeyPath(dir)}: {ex.Message} - the hub was not asked, the token is still valid");
+            return 1;
+        }
+        using var key = pending;
+        const string again = "run the command again within a few minutes; if the hub refuses the token then, create a new one";
         var request = new EnrollRequest(token, System.Net.Dns.GetHostName(), RuntimeInformation.OSDescription,
             RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(), ProtocolInfo.ProductVersion, Signing.ExportPublicPem(key));
 
@@ -55,13 +67,15 @@ public static class Enroll
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"cannot reach the hub at {hub}: {ex.Message}");
+            Console.Error.WriteLine($"cannot reach the hub at {hub}: {ex.Message} - {again}");
             return 1;
         }
         if (!response.IsSuccessStatusCode)
         {
             var text = await response.Content.ReadAsStringAsync();
             Console.Error.WriteLine($"enrollment refused ({(int)response.StatusCode}): {text}");
+            // A clear no. After a 5xx (a proxy that lost the hub) nobody knows whether the hub has taken the key.
+            if ((int)response.StatusCode < 500) File.Delete(AgentConfig.PendingKeyPath(dir));
             return 1;
         }
         var answer = await response.Content.ReadFromJsonAsync(ProtocolJson.Default.EnrollResponse);
@@ -71,15 +85,23 @@ public static class Enroll
             return 1;
         }
 
-        var config = AgentConfig.Load(dir) ?? new AgentConfig();
-        config.ServerId = answer.ServerId;
-        config.Name = answer.Name;
-        config.HubUrl = hub;
-        config.AgentUrl = answer.AgentUrl;
-        config.Listen = $"127.0.0.1:{answer.ListenPort}";
-        config.HubPublicKeysPem = answer.HubPublicKeysPem.ToList();
-        AgentConfig.SaveKey(dir, key);
-        config.Save(dir);
+        AgentConfig config;
+        try
+        {
+            config = AgentConfig.Load(dir) ?? new AgentConfig();
+            config.ServerId = answer.ServerId;
+            config.Name = answer.Name;
+            config.HubUrl = hub;
+            config.AgentUrl = answer.AgentUrl;
+            config.Listen = $"127.0.0.1:{answer.ListenPort}";
+            config.HubPublicKeysPem = answer.HubPublicKeysPem.ToList();
+            config.SaveWithPendingKey(dir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            Console.Error.WriteLine($"the hub has registered this host, but the registration cannot be stored in {dir}: {ex.Message} - fix that and {again}");
+            return 1;
+        }
         Print(config);
         return 0;
     }

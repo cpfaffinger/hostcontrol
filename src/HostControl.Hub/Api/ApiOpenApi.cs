@@ -74,6 +74,11 @@ public static class ApiOpenApi
                 [new OpenApiSecuritySchemeReference(SchemeName, ctx.Document)] = scope is null ? [] : [scope.Scope],
             });
             op.Responses ??= new OpenApiResponses();
+            // Input that cannot be read is refused before the endpoint runs, so the endpoints do not list it themselves.
+            var body = op.RequestBody is not null;
+            if (body || op.Parameters?.Any(p => p.In == ParameterLocation.Query && p.Schema?.Type is { } type && !type.HasFlag(JsonSchemaType.String)) == true)
+                op.Responses.TryAdd("400", new OpenApiResponse { Description = "Invalid input; the message names the field or parameter." });
+            if (body) op.Responses.TryAdd("415", new OpenApiResponse { Description = "The body is not sent as Content-Type: application/json." });
             op.Responses.TryAdd("401", new OpenApiResponse { Description = "Token missing, unknown, expired or revoked." });
             if (scope is not null)
                 op.Responses.TryAdd("403", new OpenApiResponse { Description = $"The token lacks scope {scope.Scope}, or the action is not allowed." });

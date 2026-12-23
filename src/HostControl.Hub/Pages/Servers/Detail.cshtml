@@ -164,11 +164,6 @@ else
                         <span class="muted">noch nicht geprüft</span>
                     }
                 </dd>
-                @if (Model.Info is { } info)
-                {
-                    <dt>Docker</dt><dd>@(info.DockerVersion ?? "–")</dd>
-                    <dt>Platte /</dt><dd>@Display.Bytes(info.DiskFreeBytes) frei von @Display.Bytes(info.DiskTotalBytes)</dd>
-                }
                 <dt>Angebunden</dt><dd>@Display.Time(s.EnrolledAt)</dd>
                 <dt>Zuletzt erreicht</dt><dd>@Display.Time(s.LastSeenAt)</dd>
             </dl>
@@ -230,27 +225,53 @@ else
                         }
                     </div>
                 }
+                var orphans = HostControl.Hub.Pages.Servers.DetailModel.OrphanChecks(st.Settings, unitList);
+                @if (orphans.Count > 0)
+                {
+                    <div class="note mt-s">
+                        <p class="small m0">@(orphans.Count == 1 ? "Eine Prüfung gehört" : $"{orphans.Count} Prüfungen gehören") zu einer Unit, die es auf dem Server nicht mehr gibt:</p>
+                        <ul class="plain-list small mt-xs">
+                            @foreach (var c in orphans)
+                            {
+                                <li>
+                                    <span class="mono xs wrap-any">@c.Unit – @(MonitorCheck.AllUrls(c) is { Count: > 0 } urls ? string.Join(" ", urls) : "Container-Zustand")</span>
+                                    @if (isAdmin)
+                                    {
+                                        <form method="post" asp-page-handler="RemoveCheck" asp-route-id="@s.Id" class="inline confirm-form" data-confirm="Prüfung für @c.Unit entfernen?">
+                                            <input type="hidden" name="unit" value="@c.Unit" />
+                                            <button type="submit" class="btn sm">@Icon.Svg("trash")Entfernen</button>
+                                        </form>
+                                    }
+                                </li>
+                            }
+                        </ul>
+                    </div>
+                }
                 <p class="muted xs mt-s m0">Ob und wie eine Unit geprüft wird, steht auf ihrer Seite. Hier gilt, was für alle Units des Servers gilt.</p>
                 @if (isAdmin)
                 {
-                    var f = HostControl.Hub.Services.MonitorService.ServerValues.From(st.Settings);
-                    <details class="monitor-settings mt-s" open="@(!st.Settings.Enabled)">
+                    var saved = HostControl.Hub.Services.MonitorService.ServerValues.From(st.Settings);
+                    var f = Model.MonitorInput ?? saved;
+                    // After an error: exactly what was typed, also when it is no number.
+                    string Typed(string field, object? value) =>
+                        ViewData.ModelState.TryGetValue("Monitor." + field, out var entry) && entry.AttemptedValue is { } typed ? typed : value?.ToString() ?? "";
+                    <details class="monitor-settings mt-s" open="@(!st.Settings.Enabled || Model.MonitorInput is not null)">
                         <summary class="btn sm">@Icon.Svg("settings")Einstellungen für alle Units</summary>
                         <form method="post" asp-page-handler="Monitor" asp-route-id="@s.Id" class="mt-s">
                             <label class="check m0"><input type="checkbox" name="Monitor.Enabled" value="true" checked="@f.Enabled" /><input type="hidden" name="Monitor.Enabled" value="false" /> <strong>Überwachung an</strong></label>
                             <div class="fields mt-s">
-                                <label class="field">Alle … Minuten prüfen<input type="number" name="Monitor.IntervalMinutes" min="1" max="60" value="@f.IntervalMinutes" /></label>
-                                <label class="field">Fehlversuche bis „gestört“<input type="number" name="Monitor.Attempts" min="1" max="10" value="@f.Attempts" /></label>
-                                <label class="field">Sekunden dazwischen<input type="number" name="Monitor.RetryDelaySeconds" min="5" max="120" value="@f.RetryDelaySeconds" /></label>
-                                <label class="field">Höchstens … Neustarts<input type="number" name="Monitor.MaxRestarts" min="1" max="20" value="@f.MaxRestarts" /></label>
-                                <label class="field">… in Stunden<input type="number" name="Monitor.RestartWindowHours" min="1" max="24" value="@f.RestartWindowHours" /></label>
+                                <label class="field">Alle … Minuten prüfen<input type="number" name="Monitor.IntervalMinutes" min="1" max="60" required value="@Typed("IntervalMinutes", f.IntervalMinutes)" /></label>
+                                <label class="field">Fehlversuche bis „gestört“<input type="number" name="Monitor.Attempts" min="1" max="10" required value="@Typed("Attempts", f.Attempts)" /></label>
+                                <label class="field">Sekunden dazwischen<input type="number" name="Monitor.RetryDelaySeconds" min="5" max="120" required value="@Typed("RetryDelaySeconds", f.RetryDelaySeconds)" /></label>
+                                <label class="field">Höchstens … Neustarts<input type="number" name="Monitor.MaxRestarts" min="1" max="20" required value="@Typed("MaxRestarts", f.MaxRestarts)" /></label>
+                                <label class="field">… in Stunden<input type="number" name="Monitor.RestartWindowHours" min="1" max="24" required value="@Typed("RestartWindowHours", f.RestartWindowHours)" /></label>
                             </div>
                             <div class="fields mt-s">
                                 <label class="field grow">Mail an (mehrere mit Komma)<input name="Monitor.MailTo" value="@f.MailTo" placeholder="leer: keine Mails" autocomplete="off" /></label>
                                 <label class="field">Absender ({host} = Hostname)<input name="Monitor.MailFrom" value="@f.MailFrom" placeholder="hostcontrol@@{host}" autocomplete="off" /></label>
                             </div>
                             <label class="check mt-s"><input type="checkbox" name="Monitor.WatchAll" value="true" checked="@f.WatchAll" /><input type="hidden" name="Monitor.WatchAll" value="false" /> Neue Units automatisch überwachen (Container laufen und sind nicht <code>unhealthy</code>)</label>
-                            <p class="muted xs mt-xs m0">Gestört ist eine Unit nach @f.Attempts Fehlversuchen im Abstand von @f.RetryDelaySeconds s. Dann startet der Agent sie über ihren systemd-Dienst neu und mailt; nach @f.MaxRestarts Neustarts in @f.RestartWindowHours Stunden setzt er aus. Mails gibt es nur bei Änderungen.</p>
+                            <p class="muted xs mt-xs m0">Gestört ist eine Unit nach @saved.Attempts Fehlversuchen im Abstand von @saved.RetryDelaySeconds s. Dann startet der Agent sie über ihren systemd-Dienst neu und mailt; nach @saved.MaxRestarts Neustarts in @saved.RestartWindowHours Stunden setzt er aus. Mails gibt es nur bei Änderungen.</p>
                             <button type="submit" class="btn primary sm mt-s">@Icon.Svg("check")Speichern</button>
                         </form>
                         <form method="post" asp-page-handler="TestMail" asp-route-id="@s.Id" class="inline mt">
@@ -269,7 +290,7 @@ else
                             <li><span class="badge @tone">@text</span> <a href="@UnitHref(s.Id, e.Unit)">@UnitName(e.Unit)</a> <span class="faint xs">@Display.Ago(e.At)</span></li>
                         }
                     </ul>
-                    <a class="small" href="/Audit">alle im Protokoll (Benutzer „monitor“)</a>
+                    <a class="small" href="/Audit?user=monitor&amp;server=@Uri.EscapeDataString(s.Name)">alle im Protokoll (Benutzer „monitor“)</a>
                 }
             }
             else
@@ -287,7 +308,8 @@ else
             </div>
             @if (unitList is { } ul)
             {
-                var problemUnits = ul.Where(Display.IsProblem).ToList();
+                string? MonitorOf(UnitSummary u) => mon is { Enabled: true } ? mon.Unit(u.Kind, u.Name)?.Status : null;
+                var problemUnits = ul.Where(u => Display.IsProblem(u, MonitorOf(u))).ToList();
                 <div class="mini-kpis mt">
                     <div><span>Units</span><strong>@ul.Count</strong></div>
                     <div><span>Laufen</span><strong class="ok">@ul.Count(u => u.State == "running")</strong></div>
@@ -297,7 +319,7 @@ else
                 @if (problemUnits.Count > 0)
                 {
                     <ul class="plain-list small mt-s">
-                        @foreach (var u in problemUnits) { <li><a href="/Units/@s.Id/@u.Kind/@u.Name">@u.Name</a> – @Display.StateLabel(u)</li> }
+                        @foreach (var u in problemUnits) { <li><a href="/Units/@s.Id/@u.Kind/@u.Name">@u.Name</a> – @Display.StateLabel(u)@(Display.IsMonitorProblem(MonitorOf(u)) ? ", Überwachung: " + Display.Monitor(MonitorOf(u)).Text : "")</li> }
                     </ul>
                 }
             }
@@ -312,8 +334,8 @@ else
                 <h2 class="m0">@Icon.Svg("download", 18) Images</h2>
                 @if (Model.Images?.Stages is { } imgs && imgs.Count > 0)
                 {
-                    var upd = imgs.Count(x => x.State == "update");
-                    <span class="badge @(upd > 0 ? "warn" : "ok")"><span class="dot"></span>@(upd > 0 ? $"{upd} Update{(upd == 1 ? "" : "s")}" : "aktuell")</span>
+                    var (bTone, bText) = Display.ImagesBadge(Model.Images);
+                    <span class="badge @bTone"><span class="dot"></span>@bText</span>
                 }
             </div>
             @if (Model.Images?.Error is { } imgError)
@@ -337,7 +359,7 @@ else
                     <ul class="plain-list small mt-s">
                         @foreach (var x in stages.OrderBy(x => x.State == "update" ? 0 : x.State == "current" ? 2 : 1).ThenBy(x => x.Stage.Name))
                         {
-                            var (tone, text) = Model.ImageUpdating(x.Stage.Name) ? ("neutral", "läuft") : Display.ImageState(x.State);
+                            var (tone, text) = Model.ImageUpdating(x.Stage.Name) ? ("neutral", "läuft") : Model.ImageQueued(x.Stage.Name) ? ("neutral", "eingeplant") : Display.ImageState(x.State);
                             var hold = x.State == "update" ? Model.ImageHold(x) : null;
                             <li>
                                 <span class="badge @tone">@text</span> <a href="/Units/@s.Id/dockerweb/@Uri.EscapeDataString(x.Stage.Name)#image">@x.Stage.Name</a>
@@ -416,7 +438,7 @@ else
                             <span class="badge @hTone">@hText</span> <a href="/Units/@s.Id/dockerweb/@Uri.EscapeDataString(h.Unit)#image">@h.Unit</a>
                             <span class="mono xs muted">@(h.FromVersion ?? Display.ShortDigest(h.FromDigest))@if (h.Result == "updated") { <text> → @(h.ToVersion ?? Display.ShortDigest(h.ToDigest))</text> }</span>
                             <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span>
-                            @if (h.Detail is not null && !h.Success) { <br /><span class="muted xs wrap-any">@h.Detail</span> }
+                            @if (h.Detail is not null && h.Result != "current") { <br /><span class="muted xs wrap-any">@h.Detail</span> }
                         </li>
                     }
                 </ul>
@@ -428,9 +450,8 @@ else
                 <h2 class="m0">@Icon.Svg("download", 18) Compose-Updates</h2>
                 @if (Model.Compose?.Projects is { } cps && cps.Count > 0)
                 {
-                    var bad = cps.Count(p => Model.ComposeLast.GetValueOrDefault(p.Name) is { Success: false });
-                    var ready = cps.Count(p => p.Services.Any(x => x.Outdated));
-                    <span class="badge @(bad > 0 ? "bad" : ready > 0 ? "warn" : "ok")"><span class="dot"></span>@(bad > 0 ? $"{bad} mit Fehler" : ready > 0 ? $"{ready} bereit" : "aktuell")</span>
+                    var (bTone, bText) = Display.ComposeBadge(Model.Compose, Model.ComposeLast);
+                    <span class="badge @bTone"><span class="dot"></span>@bText</span>
                 }
             </div>
             @if (Model.Compose?.Error is { } cError)
@@ -449,16 +470,16 @@ else
                         @foreach (var p in projects.OrderBy(p => p.Name))
                         {
                             var last = Model.ComposeLast.GetValueOrDefault(p.Name);
-                            var outdated = p.Services.Count(x => x.Outdated);
                             var (tone, text) = Model.ComposeUpdating(p.Name) ? ("neutral", "läuft")
+                                : Model.ComposeQueued(p.Name) ? ("neutral", "eingeplant")
                                 : p.State is not ("running" or "partial") ? ("neutral", "gestoppt")
-                                : outdated > 0 ? ("warn", "neues Image bereit")
+                                : Display.ComposeReady(p, last) ? ("warn", "neues Image bereit")
                                 : last is not null ? Display.ImageResult(last.Result) : ("neutral", "noch nicht geprüft");
                             <li>
                                 <span class="badge @tone">@text</span> <a href="/Units/@s.Id/compose/@Uri.EscapeDataString(p.Name)#image">@p.Name</a>
                                 @if (!p.AutoUpdate) { <span class="badge neutral" title="HOSTCONTROL_AUTOUPDATE=0">nur von Hand</span> }
                                 @if (last is not null) { <span class="faint xs">@Display.Time(last.FinishedAt ?? last.StartedAt)</span> }
-                                @if (last is { Success: false } && last.Detail is not null) { <br /><span class="muted xs wrap-any">@last.Detail.Split('\n')[0]</span> }
+                                @if (last?.Detail is not null && last.Result != "current") { <br /><span class="muted xs wrap-any">@last.Detail.Split('\n')[0]</span> }
                             </li>
                         }
                     </ul>
@@ -478,7 +499,7 @@ else
                 <p class="muted xs mt-s m0">
                     @if (Model.ComposeAutoUpdate)
                     {
-                        <text>Jede Nacht (@Model.ImageWindow) werden die Images aller laufenden Projekte gezogen und gebaut; nur Container mit neuem Image werden neu erstellt. Wird einer nicht gesund, laufen wieder die alten Images.</text>
+                        <text>Jede Nacht (@Model.ImageWindow) werden die Images aller laufenden Projekte gezogen und gebaut; nur Container mit neuem Image werden neu erstellt. Wird einer nicht gesund, laufen wieder die alten Images.@(s.Production && !Model.ComposeDatabaseAutoUpdate ? " Neue Datenbank-Images warten auf „Aktualisieren“ von Hand." : "")</text>
                     }
                     else
                     {
@@ -525,7 +546,7 @@ else
                             <span class="badge @hTone">@hText</span> <a href="/Units/@s.Id/compose/@Uri.EscapeDataString(h.Unit)#image">@h.Unit</a>
                             @if (h.Container is not null) { <span class="mono xs muted">@h.Container</span> }
                             <span class="faint xs">@Display.Time(h.StartedAt) · @(h.Trigger == "auto" ? "automatisch" : h.User ?? "von Hand")</span>
-                            @if (h.Detail is not null && !h.Success) { <br /><span class="muted xs wrap-any">@h.Detail.Split('\n')[0]</span> }
+                            @if (h.Detail is not null && h.Result != "current") { <br /><span class="muted xs wrap-any">@h.Detail.Split('\n')[0]</span> }
                         </li>
                     }
                 </ul>
@@ -541,7 +562,7 @@ else
                     <p class="muted xs m0">
                         @if (s.Production)
                         {
-                            <text>Stoppen, Neustart und Wiederherstellen brauchen den Unit-Namen, Backups werden nicht gelöscht, API-Token brauchen <code>production:control</code>, Agent-Updates kommen zuletzt.</text>
+                            <text>Stoppen, Neustart, Wiederherstellen und das Überschreiben eines Backups brauchen den Unit-Namen, Backups werden nicht gelöscht, API-Token brauchen <code>production:control</code>, Agent-Updates kommen zuletzt.</text>
                         }
                         else
                         {

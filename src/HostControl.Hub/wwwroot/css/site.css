@@ -219,6 +219,7 @@ a.unit-row:hover { background: var(--surface-2); text-decoration: none; }
 .unit-main { display: block; min-width: 0; }
 .unit-name { display: block; font-weight: 600; overflow-wrap: anywhere; }
 .unit-host { display: block; color: var(--faint); font-size: 12.5px; margin-top: 1px; overflow-wrap: anywhere; }
+.unit-state { display: flex; flex-wrap: wrap; gap: 4px 6px; }
 .unit-kind { color: var(--text-2); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .unit-backup { color: var(--text-2); }
 .unit-chev { color: var(--faint); display: flex; justify-content: flex-end; }
@@ -254,8 +255,9 @@ a.unit-row:hover { background: var(--surface-2); text-decoration: none; }
 .facts dd { margin: 2px 0 0; overflow-wrap: anywhere; }
 .facts.two { grid-template-columns: max-content minmax(0, 1fr); gap: 10px 20px; }
 .facts.two dd { margin: 0; }
-/* Long badges in a fact (e.g. "Update verfügbar – kommt … ab …") wrap instead of running out of the card. */
-.facts dd .badge { white-space: normal; height: auto; min-height: 24px; padding-top: 3px; padding-bottom: 3px; line-height: 1.35; max-width: 100%; }
+/* Long badges in a fact (e.g. "Update verfügbar – kommt … ab …") wrap instead of running out of the card, those of a
+   unit ("kein Container · Dienst fehlgeschlagen") instead of covering the next column. */
+.facts dd .badge, .unit-state .badge { white-space: normal; height: auto; min-height: 24px; padding-top: 3px; padding-bottom: 3px; line-height: 1.35; max-width: 100%; }
 .kv { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-top: 1px solid var(--divider); font-family: var(--mono); font-size: 12.5px; }
 .kv:first-child { border-top: 0; }
 .kv span:first-child { color: var(--text-2); }
@@ -265,6 +267,7 @@ a.unit-row:hover { background: var(--surface-2); text-decoration: none; }
 pre.log { margin: 0; background: var(--code-bg); color: #C9D1DD; font-size: 12.5px; line-height: 1.6; padding: 16px 18px; height: 420px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
 /* Log view: one span per line, classified in unit.js. */
 .log-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 18px; border-bottom: 1px solid var(--divider); }
+.log-note { margin: 0; padding: 8px 18px; border-bottom: 1px solid var(--divider); }
 .log-levels button { height: 28px; padding: 0 10px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 6px; }
 .log-levels button[aria-pressed=false] { opacity: .55; text-decoration: line-through; }
 .lv-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
@@ -301,12 +304,14 @@ pre.log .st4 { color: #F2C063; font-weight: 600; } pre.log .st5 { color: #FF8F86
 .job { display: flex; align-items: center; gap: 14px; background: var(--surface); border: 1px solid var(--accent-ring); border-radius: 12px; padding: 14px 18px; margin-bottom: 20px; flex-wrap: wrap; }
 .job.ok { border-color: var(--ok-bg); }
 .job.bad { border-color: var(--bad-border); }
+.job.warn { border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+.job.neutral { border-color: var(--border); }
 .job .grow { flex: 1; min-width: 200px; }
 .job-title { font-weight: 600; }
 .job-line { font-family: var(--mono); font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .progress { width: 160px; height: 6px; background: var(--accent-weak); border-radius: 999px; overflow: hidden; }
 .progress > span { display: block; height: 100%; width: 40%; background: var(--accent); border-radius: 999px; animation: progress 1.4s ease-in-out infinite; }
-.job.ok .progress, .job.bad .progress { display: none; }
+.job.done .progress { display: none; }
 @keyframes progress { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
 /* spinner: every wait (passkey prompt, form submit, job, onboarding, log load) shows one */
 .spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; flex: none; vertical-align: -3px; }
@@ -316,7 +321,7 @@ pre.log .st4 { color: #F2C063; font-weight: 600; } pre.log .st5 { color: #FF8F86
 .btn[aria-busy=true] { cursor: progress; opacity: .85; }
 .status:has(.spinner), .status-line { display: flex; align-items: center; gap: 8px; }
 .job-icon { width: 20px; height: 20px; flex: none; display: flex; align-items: center; justify-content: center; }
-.job.ok .job-icon { color: var(--ok); } .job.bad .job-icon { color: var(--bad); }
+.job.ok .job-icon { color: var(--ok); } .job.bad .job-icon { color: var(--bad); } .job.warn .job-icon { color: var(--warn); } .job.neutral .job-icon { color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
     .spinner { animation-duration: 1.8s; }
     .progress > span { animation: none; width: 100%; opacity: .5; }
@@ -397,7 +402,7 @@ pre.log .st4 { color: #F2C063; font-weight: 600; } pre.log .st5 { color: #FF8F86
 
     .unit-header { display: none; }
     .unit-row {
-        grid-template-columns: 8px minmax(0, 1fr) auto; grid-template-areas: "dot name state" "dot host host";
+        grid-template-columns: 8px minmax(40%, 1fr) auto; grid-template-areas: "dot name state" "dot host host"; /* the name stays readable beside several badges */
         gap: 1px 10px; padding: 11px 14px; min-height: 44px;
     }
     .unit-row .unit-dot { display: block; grid-area: dot; width: 8px; height: 8px; border-radius: 50%; background: var(--off-dot); align-self: center; grid-row: 1 / span 2; }
@@ -405,8 +410,8 @@ pre.log .st4 { color: #F2C063; font-weight: 600; } pre.log .st5 { color: #FF8F86
     .unit-row .unit-main { grid-area: name; display: contents; }
     .unit-row .unit-name { grid-area: name; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .unit-row .unit-host { grid-area: host; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 0; }
-    .unit-row .unit-state { grid-area: state; }
-    .unit-row .unit-state .badge { height: 22px; font-size: 12px; padding: 0 8px; }
+    .unit-row .unit-state { grid-area: state; justify-content: flex-end; }
+    .unit-row .unit-state .badge { min-height: 22px; font-size: 12px; padding: 2px 8px; }
     .unit-row .unit-state .badge .dot { display: none; }
     .unit-row .unit-kind, .unit-row .unit-backup, .unit-row .unit-chev { display: none; }
     .group-toggle { padding: 12px 14px; }
@@ -456,6 +461,9 @@ pre.log .st4 { color: #F2C063; font-weight: 600; } pre.log .st5 { color: #FF8F86
 /* ---------- overview: cards reload one by one ---------- */
 .server-card .refresh-note { display: none; }
 .server-card.refreshing .refresh-note { display: inline; }
+/* The reload of the card failed: what it shows is old. */
+.server-card .failed-note { display: none; }
+.server-card.reload-failed:not(.refreshing) .failed-note { display: inline; }
 
 /* Monitor page */
 fieldset.bare { border: 0; padding: 0; margin: 0; min-width: 0; }
@@ -465,7 +473,6 @@ fieldset.bare { border: 0; padding: 0; margin: 0; min-width: 0; }
 .monitor-table .url-input { width: 100%; min-width: 16rem; }
 .monitor-table .url-input.dim { opacity: .45; }
 .monitor-table td { vertical-align: top; }
-.unit-row .mon-badge { margin-left: 6px; }
 
 /* Icons in buttons and headings */
 .btn .ic { flex: none; }
