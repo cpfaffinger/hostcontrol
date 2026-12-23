@@ -175,6 +175,7 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
     {
         var settling = new Settling(options.StablePeriod);
         var before = await ContainersOfAsync(project, ct);
+        var lookedAt = DateTimeOffset.UtcNow;
         var state = StateOf(before);
         if (state is "missing" or "stopped")
             return new ComposeUpdateOutcome("skipped", [], [], $"{project.Name} is not running - start it first");
@@ -195,7 +196,7 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
         var kept = new List<string>();
         try
         {
-            var run = new Run(project, state, before, mine, services, asks, references, settling, append, kept);
+            var run = new Run(project, state, before, mine, services, asks, references, settling, append, kept) { LookedAt = lookedAt };
             await run.RememberAsync(images, ct);
             return await UpdateAsync(run, apply, hold, holdReferences, ct);
         }
@@ -219,8 +220,11 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
 
         public string? Named(string reference) => _named.GetValueOrDefault(reference);
 
-        /// <summary>Containers that were in trouble at the second look, before anything was changed.</summary>
-        public HashSet<string> InTrouble { get; } = new(StringComparer.Ordinal);
+        /// <summary>When <see cref="Before"/> was read.</summary>
+        public DateTimeOffset LookedAt { get; init; }
+
+        /// <summary>Containers that were in trouble at the second look, before anything was changed, and whether they had stopped.</summary>
+        public Dictionary<string, bool> InTrouble { get; } = new(StringComparer.Ordinal);
 
         /// <summary>
         /// Containers docker restarted again and again before anything was changed, although they ran at every look: they
@@ -228,7 +232,18 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
         /// </summary>
         public HashSet<string> Looping { get; } = new(StringComparer.Ordinal);
 
-        public bool Fine(ProjectContainer c) => c.Fine && !InTrouble.Contains(c.Name);
+        /// <summary>Whether nothing was wrong with the container (as it was at the first look) before anything was changed.</summary>
+        public bool Fine(ProjectContainer c) => c.Fine && !InTrouble.ContainsKey(c.Name);
+
+        /// <summary>
+        /// Whether the state of a container without a new image says something about the update. One that was in trouble
+        /// only at the second look (a health check that timed out while the host was busy building) may still be, but if it
+        /// has stopped since, that counts.
+        /// </summary>
+        public bool Counts(ProjectContainer was, ProjectContainer now) =>
+            Fine(was) || was.Fine && Stopped(now) && !InTrouble[now.Name];
+
+        public static bool Stopped(ProjectContainer c) => c.State is "exited" or "dead" && !c.Completed;
 
         public async Task RememberAsync(ImageOperations images, CancellationToken ct)
         {
@@ -410,6 +425,14 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
         var applied = rest.Select(x => x.Reference).ToHashSet(StringComparer.Ordinal);
         // "up" also creates the containers of services that are new in the compose file.
         if (whole) applied.UnionWith(run.References.Where(r => run.Mine.All(c => run.Asks[c.Service] != r)));
+        // The next night finds nothing new and does not create them either, so somebody has to know.
+        else if (run.State == "running" && rest.Count > 0
+            && run.Mine.Where(c => run.InTrouble.ContainsKey(c.Name)).Select(c => c.Name).Order(StringComparer.Ordinal).ToList() is { Count: > 0 } troubled
+            && run.Asks.Keys.Where(s => run.Mine.All(c => c.Service != s)).Order(StringComparer.Ordinal).ToList() is { Count: > 0 } created)
+        {
+            notes.Add($"new in the compose file, but not created: {string.Join(", ", created)} ({string.Join(", ", troubled)} in trouble): start {project.Name} once");
+            append("[hostcontrol] " + notes[^1]);
+        }
         await SettleTagsAsync(run.References.Except(heldBack).Where(r => !applied.Contains(r)));
         await NoteOldImagesAsync(changes.Where(x => leftOut.Contains(x.Service)));
         if (rest.Count == 0)
@@ -467,16 +490,19 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
             run.Append("[hostcontrol] " + ex.Message);
             return null;
         }
+        var lookedAt = DateTimeOffset.UtcNow;
         var old = run.Before.ToDictionary(c => c.Name, StringComparer.Ordinal);
         foreach (var c in now)
         {
-            if (!c.Fine) run.InTrouble.Add(c.Name);
-            // One restart alone is no loop: it had restarted before the first look, and did so again since or just now.
-            if (!old.TryGetValue(c.Name, out var was) || was.Created != c.Created || was.RestartCount == 0) continue;
-            var justNow = DateTimeOffset.TryParse(c.StartedAt, CultureInfo.InvariantCulture, out var at) && DateTimeOffset.UtcNow - at < options.StablePeriod;
-            if (c.RestartCount > was.RestartCount || justNow) run.Looping.Add(c.Name);
+            if (!c.Fine) run.InTrouble[c.Name] = Run.Stopped(c);
+            // One restart alone is no loop, and docker counts those of weeks: only when it had just been restarted at both looks.
+            if (old.TryGetValue(c.Name, out var was) && was.Created == c.Created && was.RestartCount > 0
+                && JustStarted(was, run.LookedAt) && JustStarted(c, lookedAt)) run.Looping.Add(c.Name);
         }
         return StateOf(now);
+
+        bool JustStarted(ProjectContainer c, DateTimeOffset at) =>
+            DateTimeOffset.TryParse(c.StartedAt, CultureInfo.InvariantCulture, out var started) && at - started < options.StablePeriod;
     }
 
     private async Task PullAsync(Run run, Action<string> failed, CancellationToken ct)
@@ -582,7 +608,7 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
             var none = "no containers are left";
             try
             {
-                now = (await ContainersOfAsync(run.Project, ct)).Where(c => changed.Contains(c.Service) || !old.TryGetValue(c.Name, out var was) || run.Fine(was)).ToList();
+                now = (await ContainersOfAsync(run.Project, ct)).Where(c => changed.Contains(c.Service) || !old.TryGetValue(c.Name, out var was) || run.Counts(was, c)).ToList();
             }
             catch (InvalidOperationException ex)
             {
@@ -619,7 +645,7 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
         // change (lost connections); it only has to run again in the end.
         string? Broken(ProjectContainer c)
         {
-            if (c.State is "exited" or "dead" && !c.Completed) return $"{c.State} (exit {c.ExitCode})";
+            if (Run.Stopped(c)) return $"{c.State} (exit {c.ExitCode})";
             if (!changed.Contains(c.Service)) return null;
             var restarts = old.TryGetValue(c.Name, out var was) && was.Created == c.Created ? was.RestartCount : 0;
             return c.State == "restarting" || c.RestartCount > restarts ? $"crashed and was restarted by docker (exit {c.ExitCode})" : null;

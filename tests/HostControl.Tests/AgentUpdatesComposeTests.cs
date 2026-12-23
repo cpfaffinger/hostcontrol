@@ -769,33 +769,42 @@ public sealed class AgentUpdatesComposeTests : IDisposable
         Assert.DoesNotContain("restart", outcome.Detail);
     }
 
-    [Fact]
-    public async Task Container_in_a_restart_loop_does_not_count_against_the_update_of_another_service()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the pull was so quick that both looks saw the same start
+    public async Task Container_in_a_restart_loop_does_not_count_against_the_update_of_another_service(bool duringPull)
     {
         _docker.Registry["ghcr.io/x/api:1.4"] = ApiNew;
-        var (web, last) = (_docker["app-web-1"], DateTime.UtcNow);
-        web.Crash();
+        var (web, last, up) = (_docker["app-web-1"], DateTime.UtcNow, false);
+        Crash();
         _docker.OnCall = line =>
         {
             // Again and again, before and during the update; it runs at every look.
-            if (DateTime.UtcNow - last < TimeSpan.FromMilliseconds(40) && !line.Contains("compose pull", StringComparison.Ordinal)) return;
+            up |= line.Contains("compose up", StringComparison.Ordinal);
+            if (up ? DateTime.UtcNow - last >= TimeSpan.FromMilliseconds(40) : duringPull && line.Contains("compose pull", StringComparison.Ordinal)) Crash();
+        };
+        void Crash()
+        {
             last = DateTime.UtcNow;
             web.Crash();
-        };
+            web.StartedAt = DateTimeOffset.UtcNow.AddSeconds(10).ToString("O"); // just now, however slow this computer is
+        }
         var (outcome, _) = await RunAsync();
         Assert.Equal(("updated", ApiNew), (outcome.Result, _docker["app-api-1"].ImageId));
         Assert.Single(_docker.Calls, c => c.Contains("compose up", StringComparison.Ordinal));
     }
 
     [Theory]
-    [InlineData(false, "loop")] // steady before
-    [InlineData(true, "loop")] // had restarted once while the images were pulled
-    [InlineData(true, "exited")]
-    [InlineData(true, "restarting")]
-    public async Task Unchanged_container_that_breaks_because_of_the_update_undoes_it(bool restartedBefore, string how)
+    [InlineData(0, false, "loop")] // steady before
+    [InlineData(0, true, "loop")] // had restarted once while the images were pulled
+    [InlineData(0, true, "exited")]
+    [InlineData(0, true, "restarting")]
+    [InlineData(24, true, "loop")] // one that ends itself every hour: that is no loop either
+    public async Task Unchanged_container_that_breaks_because_of_the_update_undoes_it(int restarts, bool restartedBefore, string how)
     {
         _docker.Registry["ghcr.io/x/api:1.4"] = ApiNew;
         var web = _docker["app-web-1"];
+        (web.RestartCount, web.StartedAt) = (restarts, DateTimeOffset.UtcNow.AddHours(-1).ToString("O"));
         if (restartedBefore) _docker.OnCall = line => { if (line.Contains("compose pull", StringComparison.Ordinal)) web.Crash(); };
         _docker.Behaviour[WebOld] = c =>
         {
@@ -805,6 +814,46 @@ public sealed class AgentUpdatesComposeTests : IDisposable
         };
         var (outcome, _) = await RunAsync();
         Assert.Equal(("rolled-back", ApiOld, "running"), (outcome.Result, _docker["app-api-1"].ImageId, web.State));
+    }
+
+    [Theory]
+    [InlineData("running", "unhealthy")] // its health check timed out while the host was busy building
+    [InlineData("restarting", null)]
+    public async Task Container_in_trouble_only_while_the_images_were_built_still_counts_when_the_update_stops_it(string state, string? health)
+    {
+        _docker.Registry["ghcr.io/x/api:1.4"] = ApiNew;
+        var (web, building, applied) = (_docker["app-web-1"], false, false);
+        _docker.OnCall = line => building |= line.Contains("compose build", StringComparison.Ordinal);
+        _docker.Behaviour[WebOld] = c =>
+        {
+            if (_docker["app-api-1"].ImageId == ApiNew) (applied, c.State, c.Health, c.ExitCode) = (true, "exited", null, 1);
+            else (c.State, c.Health) = building && !applied ? (state, health) : ("running", null);
+        };
+        var (outcome, _) = await RunAsync();
+        Assert.Equal(("rolled-back", ApiOld, "running"), (outcome.Result, _docker["app-api-1"].ImageId, web.State));
+    }
+
+    [Fact]
+    public async Task Container_that_stopped_by_itself_before_anything_was_changed_does_not_undo_the_update()
+    {
+        _docker.Registry["ghcr.io/x/api:1.4"] = ApiNew;
+        var web = _docker["app-web-1"];
+        _docker.OnCall = line => { if (line.Contains("compose build", StringComparison.Ordinal)) (web.State, web.ExitCode) = ("exited", 1); };
+        Assert.Equal(("updated", ApiNew), ((await RunAsync()).Outcome.Result, _docker["app-api-1"].ImageId));
+    }
+
+    [Fact]
+    public async Task New_service_that_is_not_created_because_another_container_is_in_trouble_is_named()
+    {
+        _docker.Registry["ghcr.io/x/api:1.4"] = ApiNew;
+        _docker.Projects["app"].Services.Add(new FakeDocker.Service { Name = "cache", Reference = "ghcr.io/x/cache:1" });
+        _docker.Registry["ghcr.io/x/cache:1"] = DbOld;
+        var web = _docker["app-web-1"];
+        _docker.OnCall = line => { if (line.Contains("compose build", StringComparison.Ordinal)) web.Health = "unhealthy"; };
+        var (outcome, _) = await RunAsync();
+        Assert.Equal("updated", outcome.Result);
+        Assert.DoesNotContain(_docker.Containers, c => c.Service == "cache");
+        Assert.Contains("not created: cache", outcome.Detail);
     }
 
     [Fact]

@@ -58,8 +58,18 @@ internal sealed class FakeDocker : IProcessRunner
         public string? RestartsWith;
     }
 
-    private static long _clock;
-    private static string Now() => new DateTimeOffset(2026, 12, 23, 3, 0, 0, TimeSpan.Zero).AddMilliseconds(Interlocked.Increment(ref _clock)).ToString("O");
+    private static readonly Lock Clock = new();
+    private static DateTimeOffset _last;
+
+    /// <summary>The time, never the same twice: docker's times tell one start of a container from another.</summary>
+    private static string Now()
+    {
+        lock (Clock)
+        {
+            var now = DateTimeOffset.UtcNow;
+            return (_last = now > _last ? now : _last.AddTicks(1)).ToString("O");
+        }
+    }
 
     /// <summary>containerd image store: ids are digests, a rebuild drops the record of the image it replaces.</summary>
     public bool Containerd { get; init; }

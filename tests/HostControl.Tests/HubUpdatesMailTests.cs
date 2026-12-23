@@ -173,6 +173,36 @@ public sealed class HubUpdatesMailTests : HubUpdatesWorld
     }
 
     [Fact]
+    public async Task Refused_retry_does_not_hide_why_the_update_failed()
+    {
+        var hub = await HubAsync(OpenWindow(), _dev);
+        var agent = Agent(_dev);
+        agent.Stages.Add(Stage("a", "dev"));
+        agent.OnUpdate = _ => Outcome("failed", null, "pull failed: no space left on device");
+        await RoundAsync(hub);
+        agent.Refuses = (409, "busy");
+        await RoundAsync(hub, () => DateTimeOffset.UtcNow.AddMinutes(61));
+        await RoundAsync(hub, () => AfterWindow);
+        Assert.Contains("no space left on device", Assert.Single(await HistoryAsync(hub)).Detail);
+        Assert.Contains("no space left on device", TextOf(Assert.Single(_relay.Messages)));
+    }
+
+    [Fact]
+    public async Task Production_stage_that_is_held_back_since_the_image_failed_elsewhere_is_no_failure()
+    {
+        var hub = await HubAsync(OpenWindow(), _dev, _prd);
+        Agent(_prd).Stages.Add(Stage("shop", "prd"));
+        Agent(_prd).Refuses = (409, "busy");
+        await RoundAsync(hub);
+        Agent(_dev).Stages.Add(Stage("b", "dev"));
+        Agent(_dev).OnUpdate = _ => Outcome("rolled-back", NewDigest, "not healthy");
+        await RoundAsync(hub);
+        await RoundAsync(hub, () => AfterWindow);
+        Assert.Equal(("b", "rolled-back"), (await HistoryAsync(hub)).Select(h => (h.Unit, h.Result)).Single());
+        Assert.DoesNotContain("shop", TextOf(Assert.Single(_relay.Messages)));
+    }
+
+    [Fact]
     public async Task Night_without_an_agent_is_a_failure()
     {
         var hub = await RefusedNightAsync();

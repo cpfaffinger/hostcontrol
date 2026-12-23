@@ -919,7 +919,10 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
         _notStarted.AddOrUpdate((server.Id, kind, unit), _ => (server, DateTimeOffset.UtcNow, error), (_, known) => (server, known.Since, error));
     }
 
-    /// <summary>After the window: what is due and never got its turn belongs into the history (and so into the mail), unless a person has updated it meanwhile.</summary>
+    /// <summary>
+    /// After the window: what is due and never got its turn belongs into the history (and so into the mail), unless a person
+    /// has updated it meanwhile. Not when it ran and failed in the same night: that entry says more than a refused retry.
+    /// </summary>
     private async Task RecordNotStartedAsync(CancellationToken ct)
     {
         foreach (var (key, (server, since, error)) in _notStarted.ToArray())
@@ -928,14 +931,19 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
                 // An agent that does not answer keeps the last word: it was due then.
                 ? options.Value.ComposeAutoUpdate && (compose.Cached(key.Server) is not { Projects: { } projects } || projects.Any(p => p.Name == key.Unit && ComposeService.IsAutomatic(p)))
                 : options.Value.ImageAutoUpdate && (images.Cached(key.Server) is not { Stages: { } stages }
-                    || stages.Any(s => s.Stage.Name == key.Unit && s.State != "current" && s.Stage.AutoUpdate && ImageService.IsUp(s.Stage)));
+                    || stages.Any(s => s.Stage.Name == key.Unit && s.State != "current" && s.Stage.AutoUpdate && ImageService.IsUp(s.Stage)
+                        // The image may have failed elsewhere since: then the rules hold it back, and nobody should start it by hand.
+                        && (s.State != "update" || images.AutoHold(server, s, DateTimeOffset.UtcNow) is null)));
             var done = !due;
             if (due) await using (var scope = scopes.CreateAsyncScope())
             {
                 var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+                var night = since - TimeSpan.FromHours(20);
                 done = !await db.Servers.AnyAsync(s => s.Id == key.Server, ct)
-                    || await db.ImageUpdates.AnyAsync(h => h.ServerId == key.Server && h.Kind == key.Kind && h.Unit == key.Unit && h.StartedAt > since
-                        && (h.Result == "updated" || h.Result == "current" || h.Result == "running"), ct);
+                    || await db.ImageUpdates.AnyAsync(h => h.ServerId == key.Server && h.Kind == key.Kind && h.Unit == key.Unit
+                        && (h.StartedAt > since && (h.Result == "updated" || h.Result == "current" || h.Result == "running")
+                            || h.StartedAt > night && h.Trigger == "auto" && h.JobId != null
+                                && (h.Result == "failed" || h.Result == "partial" || h.Result == "rolled-back" || h.Result == "rollback-failed")), ct);
             }
             // Not written: the next round tries again.
             if (done || await UpdateJobs.RefusedAsync(scopes, log, TimeSpan.Zero, server, key.Kind, key.Unit, "auto", "auto", error, result: "failed", limit: TimeSpan.Zero))
