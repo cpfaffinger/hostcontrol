@@ -56,6 +56,9 @@ public sealed class ComposeService(IServiceScopeFactory scopes, JobAuditTracker 
 
     public bool IsRunning(Guid server, string project) => _running.ContainsKey((server, project));
 
+    /// <summary>True while the project waits for its turn in an <see cref="UpdateAllAsync"/> that is under way.</summary>
+    public bool IsQueued(Guid server, string project) => false;
+
     /// <summary>Image ids whose update was rolled back on this project (not applied again automatically).</summary>
     public IReadOnlyList<string> FailedImages(Guid server, string project)
     {

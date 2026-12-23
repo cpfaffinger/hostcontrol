@@ -135,7 +135,29 @@ public sealed record JobInfo(
 
 [Description("Optional body of an action. The request may also have no body (and no Content-Type) at all.")]
 public sealed record ActionRequest(
-    [property: Description("The unit name, to confirm a destructive action on a production unit (stop, restart) or any restore. Leave it out otherwise.")] string? Confirm = null);
+    [property: Description("The unit name, to confirm a destructive action on a production unit (stop, restart) or any restore. Leave it out otherwise.")] string? Confirm = null,
+    [property: Description("Only for saving a backup: false refuses (409) when the slot already holds a backup. Left out or true: an existing backup in the slot is replaced.")] bool? Overwrite = null);
+
+/// <summary>
+/// Order for the image update of a dockerweb stage. With <see cref="Digest"/> the agent installs exactly that image
+/// (the one the hub checked) instead of whatever the tag has by then, and refuses (result skipped) when the stage asks
+/// for another reference than <see cref="Reference"/> now. Without them (older hub) it pulls the tag.
+/// </summary>
+/// <param name="Confirm">The stage name, for production stages.</param>
+/// <param name="Reference">The reference the hub decided on, e.g. ghcr.io/cpfaffinger/dockerweb:php85.</param>
+/// <param name="Digest">The registry digest (sha256:...) the hub decided on.</param>
+/// <param name="KeepTag">
+/// After a successful update the tag is pointed back at the image it named before, because other stages of this host
+/// share it and must not get the new image yet (a restart of theirs would install whatever the tag names).
+/// </param>
+public sealed record ImageUpdateRequest(string? Confirm = null, string? Reference = null, string? Digest = null, bool KeepTag = false);
+
+/// <summary>Exit codes of jobs that mean more than "failed".</summary>
+public static class JobExitCodes
+{
+    /// <summary>An agent update that gave way to a job of a unit (nothing is wrong with the build): try again later. EX_TEMPFAIL.</summary>
+    public const int Postponed = 75;
+}
 
 /// <summary>
 /// Order to replace the agent program with the one the hub ships. The hash is part of the signed request, so
@@ -255,7 +277,9 @@ public sealed record ImagesStatus(
 
 [Description("Outcome of an image update, the last line of an image-update job.")]
 public sealed record ImageUpdateOutcome(
-    [property: Description("updated, current (nothing new), rolled-back (new image did not get healthy, old one runs again), failed, skipped (stage not running).")] string Result,
+    [property: Description("updated, current (nothing new), rolled-back (new image did not get healthy, old one runs again), " +
+                           "rollback-failed (new image did not get healthy and the old one could not be brought back), " +
+                           "failed (pull or agent problem, says nothing about the image), skipped (stage not running, or it asks for another image now).")] string Result,
     string? Reference,
     string? FromVersion,
     string? FromDigest,
@@ -300,7 +324,8 @@ public sealed record ComposeStatus(
 public sealed record ComposeUpdateRequest(
     [property: Description("The project name, for production units.")] string? Confirm = null,
     [property: Description("False: only pull and build (result pending), do not recreate containers.")] bool Apply = true,
-    [property: Description("Image ids not to apply (their update failed before); the job then ends with result held.")] IReadOnlyList<string>? Hold = null);
+    [property: Description("Image ids not to apply (their update failed before); the job applies the others, or ends with result held when none is left.")] IReadOnlyList<string>? Hold = null,
+    [property: Description("Image references not to apply in this run, e.g. postgres:18 (databases of production servers); treated like hold.")] IReadOnlyList<string>? HoldReferences = null);
 
 [Description("A service whose container got (or would get) a new image.")]
 public sealed record ComposeImageChange(string Service, string? Reference, string? FromImageId, string? ToImageId, string? FromVersion, string? ToVersion);
@@ -308,10 +333,13 @@ public sealed record ComposeImageChange(string Service, string? Reference, strin
 [Description("Outcome of a compose update, the last line of a compose-update job.")]
 public sealed record ComposeUpdateOutcome(
     [property: Description("updated, current (nothing new), pending (new images ready, not applied), held (not applied: failed before), partial (updated, but a pull or build failed), " +
-                           "rolled-back (did not get healthy, the old images run again), failed, skipped (project not running).")] string Result,
+                           "rolled-back (did not get healthy, the old images run again), rollback-failed (did not get healthy and the old images could not be brought back), " +
+                           "failed, skipped (project not running).")] string Result,
     IReadOnlyList<ComposeImageChange> Changes,
     [property: Description("Pull and build errors.")] IReadOnlyList<string> Errors,
-    [property: Description("What went wrong, or a short note.")] string? Detail)
+    [property: Description("What went wrong, or a short note.")] string? Detail,
+    [property: Description("New images that were left out of this run (failed before, or a database held back on a production server).")] IReadOnlyList<ComposeImageChange>? Held = null,
+    [property: Description("After a rollback: ids of the new images whose own containers did not get healthy. Null: not known, any of changes.")] IReadOnlyList<string>? FailedImages = null)
 {
     /// <summary>Prefix of the job output line that carries the outcome as JSON.</summary>
     public const string Marker = "[hostcontrol-compose] ";
@@ -334,6 +362,7 @@ public sealed record ComposeUpdateOutcome(
 [JsonSerializable(typeof(UnitDetail))]
 [JsonSerializable(typeof(JobInfo))]
 [JsonSerializable(typeof(ActionRequest))]
+[JsonSerializable(typeof(ImageUpdateRequest))]
 [JsonSerializable(typeof(UpdateRequest))]
 [JsonSerializable(typeof(LogResult))]
 [JsonSerializable(typeof(ErrorResult))]

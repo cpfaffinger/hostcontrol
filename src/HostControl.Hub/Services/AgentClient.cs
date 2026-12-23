@@ -22,6 +22,11 @@ public sealed class AgentClient(IHttpClientFactory httpFactory, IHubSigningKey k
     public Task<AgentResult<T>> SendAsync<T>(Server server, HttpMethod method, string path, ActionRequest? body, JsonTypeInfo<T> type, CancellationToken ct) =>
         SendAsync(server, method, path, body is null ? null : JsonSerializer.SerializeToUtf8Bytes(body, ProtocolJson.Default.ActionRequest), type, ct);
 
+    /// <summary>Orders the image update of a dockerweb stage (see ImageService); answers with the job.</summary>
+    public Task<AgentResult<JobInfo>> OrderImageUpdateAsync(Server server, string stage, ImageUpdateRequest request, CancellationToken ct) =>
+        SendAsync(server, HttpMethod.Post, $"v1/units/{UnitKinds.Dockerweb}/{Uri.EscapeDataString(stage)}/image-update",
+            JsonSerializer.SerializeToUtf8Bytes(request, ProtocolJson.Default.ImageUpdateRequest), ProtocolJson.Default.JobInfo, ct);
+
     /// <summary>Orders the update of a compose project (see ComposeService); answers with the job.</summary>
     public Task<AgentResult<JobInfo>> OrderComposeUpdateAsync(Server server, string project, ComposeUpdateRequest request, CancellationToken ct) =>
         SendAsync(server, HttpMethod.Post, $"v1/units/{UnitKinds.Compose}/{Uri.EscapeDataString(project)}/compose-update",

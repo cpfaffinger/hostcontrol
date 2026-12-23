@@ -168,7 +168,14 @@ namespace HostControl.Agent
                 if (inv.Find(kind, name) is not { } unit) return Error("unit not found", StatusCodes.Status404NotFound);
                 if (action is not ("start" or "stop" or "restart" or "image-update")) return Error("unknown action", StatusCodes.Status404NotFound);
                 if (await Refused(unit, action, req) is { } refused) return refused;
-                var job = action == "image-update" ? images.Update(unit) : ops.Lifecycle(unit, action);
+                ImageUpdateRequest? order = null;
+                if (action == "image-update" && req.Body is MemoryStream { Length: > 0 } buffered)
+                {
+                    buffered.Position = 0; // Refused may have read it
+                    try { order = await System.Text.Json.JsonSerializer.DeserializeAsync(buffered, ProtocolJson.Default.ImageUpdateRequest); }
+                    catch (System.Text.Json.JsonException) { return Error("invalid request body", StatusCodes.Status400BadRequest); }
+                }
+                var job = action == "image-update" ? images.Update(unit, order) : ops.Lifecycle(unit, action);
                 return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
             });
 
@@ -206,7 +213,7 @@ namespace HostControl.Agent
                 }
                 if (Policy.NeedsConfirmation(unit, "compose-update") && body?.Confirm != unit.Name)
                     return Error($"'compose-update' on {unit.Key} needs the unit name as confirmation", StatusCodes.Status428PreconditionRequired);
-                var job = compose.Update(unit, body?.Apply ?? true, body?.Hold);
+                var job = compose.Update(unit, body?.Apply ?? true, body?.Hold, body?.HoldReferences);
                 return job is not null ? Results.Json(job, ProtocolJson.Default.JobInfo, statusCode: 202) : Busy();
             });
 

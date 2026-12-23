@@ -142,7 +142,7 @@ public sealed class ImageOperations(HostInventory inventory, IProcessRunner runn
     }
 
     /// <summary>Starts the image update of a stage as a job; null when a job of the stage is running.</summary>
-    public JobInfo? Update(UnitDef stage) =>
+    public JobInfo? Update(UnitDef stage, ImageUpdateRequest? order = null) =>
         jobs.Start(stage, "image-update", async (append, ct) =>
         {
             ImageUpdateOutcome outcome;

@@ -154,7 +154,7 @@ public sealed class ComposeOperations(HostInventory inventory, ImageOperations i
     }
 
     /// <summary>Starts the update of a project as a job; null when a job of the project is running.</summary>
-    public JobInfo? Update(UnitDef project, bool apply, IReadOnlyCollection<string>? hold) =>
+    public JobInfo? Update(UnitDef project, bool apply, IReadOnlyCollection<string>? hold, IReadOnlyCollection<string>? holdReferences = null) =>
         jobs.Start(project, apply ? "compose-update" : "compose-check", async (append, ct) =>
         {
             ComposeUpdateOutcome outcome;

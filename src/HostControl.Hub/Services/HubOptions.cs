@@ -107,6 +107,13 @@ public sealed class HubOptions
     /// </summary>
     public bool ComposeAutoUpdate { get; set; } = true;
 
+    /// <summary>
+    /// Whether the nightly run also applies new database images (postgres, timescaledb, mariadb, ...) on servers marked
+    /// as production. Off: they are named in the history and applied by hand only - a database that has written with a
+    /// newer image cannot always go back to the old one, so the rollback does not protect it.
+    /// </summary>
+    public bool ComposeDatabaseAutoUpdate { get; set; }
+
     /// <summary>With automatic compose updates on, the hub switches the compose phase of docker-housekeeping off.</summary>
     public bool ComposeTakeOverLegacy { get; set; } = true;
 

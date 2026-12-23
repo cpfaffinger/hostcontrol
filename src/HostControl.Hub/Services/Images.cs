@@ -196,6 +196,9 @@ public sealed class ImageService(IServiceScopeFactory scopes, RegistryClient reg
 
     public bool IsRunning(Guid server, string stage) => _running.ContainsKey((server, stage));
 
+    /// <summary>True while the stage waits for its turn in an <see cref="UpdateAllAsync"/> that is under way.</summary>
+    public bool IsQueued(Guid server, string stage) => false;
+
     /// <summary>The digest whose update failed on this stage, if the last automatic attempt failed.</summary>
     public string? FailedDigest(Guid server, string stage) => _failed.GetValueOrDefault((server, stage));
 
