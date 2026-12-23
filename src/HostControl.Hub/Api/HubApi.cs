@@ -703,9 +703,14 @@ public static class HubApi
         string action, AgentResult<JobInfo> r)
     {
         cache.Invalidate(s.Id);
-        await audit.WriteAsync(action, r.Ok, server: s.Name, unit: $"{kind}/{name}", detail: r.Ok ? $"job {r.Value!.Id}" : r.Error);
-        if (!r.Ok || r.Value is not { } job) return AgentError(r);
+        if (!r.Ok || r.Value is not { } job)
+        {
+            await audit.WriteAsync(action, false, server: s.Name, unit: $"{kind}/{name}", detail: r.Error);
+            return AgentError(r);
+        }
+        // The agent works on it already: it is followed, and the caller gets its id, also when the database does not take the entry.
         jobs.Follow(s, job, UserAndToken(ctx));
+        await audit.TryWriteAsync(action, true, server: s.Name, unit: $"{kind}/{name}", detail: $"job {job.Id}");
         return Results.Json(job, statusCode: 202);
     }
 

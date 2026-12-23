@@ -79,12 +79,16 @@ internal static class UpdateJobs
         }
     }
 
-    /// <summary>History entry of an update that was asked for but not started: "Alle aktualisieren" promises a result for each unit.</summary>
-    public static Task RefusedAsync(IServiceScopeFactory scopes, ILogger log, TimeSpan pause, Server server, string kind, string unit,
-        string trigger, string? user, string? error)
+    /// <summary>
+    /// History entry of an update that was asked for but not started: "Alle aktualisieren" promises a result for each
+    /// unit. One the nightly run never got through with counts as failed, so that it is mailed. False when the database
+    /// did not take it within <paramref name="limit"/>.
+    /// </summary>
+    public static Task<bool> RefusedAsync(IServiceScopeFactory scopes, ILogger log, TimeSpan pause, Server server, string kind, string unit,
+        string trigger, string? user, string? error, string result = "skipped", TimeSpan? limit = null)
     {
         log.LogWarning("{Kind} update of {Server} {Unit} not started: {Error}", kind, server.Name, unit, error);
-        return PersistAsync(scopes, log, $"{kind} update of {server.Name} {unit}", pause, RecordTimeout, async services =>
+        return PersistAsync(scopes, log, $"{kind} update of {server.Name} {unit}", pause, limit ?? RecordTimeout, async services =>
         {
             var db = services.GetRequiredService<HubDbContext>();
             var now = DateTimeOffset.UtcNow;
@@ -94,7 +98,7 @@ internal static class UpdateJobs
                 Server = server.Name,
                 Kind = kind,
                 Unit = unit,
-                Result = "skipped",
+                Result = result,
                 Trigger = trigger,
                 User = Cut(user, 128),
                 StartedAt = now,

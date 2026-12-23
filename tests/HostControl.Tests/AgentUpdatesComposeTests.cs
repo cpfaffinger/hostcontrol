@@ -737,6 +737,100 @@ public sealed class AgentUpdatesComposeTests : IDisposable
         Assert.DoesNotContain(_docker.Calls, c => c.Contains("compose build", StringComparison.Ordinal) && c.Contains("--quiet", StringComparison.Ordinal));
     }
 
+    // ---- other projects and containers that have nothing to do with the update ----
+
+    [Theory]
+    [InlineData(true)] // it failed in app: rolled back there
+    [InlineData(false)] // it waits for a person there
+    public async Task Tag_stays_on_the_image_another_project_runs_already_and_the_result_says_so(bool failed)
+    {
+        // Pointing it back would start the other project's data with an older database at its next restart.
+        _docker.Registry["postgres:18"] = DbNew;
+        var wiki = Other("wiki", "postgres:18", DbOld);
+        await _host.UpdateProjectAsync(wiki);
+        _docker.Behaviour[DbNew] = c => { if (failed && c.Name == "app-db-1") (c.State, c.ExitCode) = ("exited", 1); };
+        var (outcome, _) = failed ? await RunAsync() : await RunAsync(holdReferences: ["postgres:18"]);
+        Assert.Equal(failed ? "rolled-back" : "held", outcome.Result);
+        Assert.Contains("a restart of app starts it, too", outcome.Detail);
+        // The night after a failure the hub holds the image back by its id.
+        if (failed) Assert.Equal("held", (await RunAsync(hold: [DbNew])).Outcome.Result);
+
+        Assert.Equal("current", (await _host.UpdateProjectAsync(wiki, holdReferences: ["postgres:18"])).Outcome.Result);
+        await _docker.RunAsync("docker", ["compose", "up", "-d", "--remove-orphans"], TimeSpan.FromSeconds(1), _host.ComposeDir("wiki"));
+        Assert.Equal((DbOld, DbNew), (_docker["app-db-1"].ImageId, _docker["wiki-db-1"].ImageId));
+    }
+
+    [Fact]
+    public async Task Tag_of_a_held_database_goes_back_also_when_the_image_in_use_once_failed_here()
+    {
+        _docker.Registry["postgres:18"] = DbNew;
+        var (outcome, _) = await RunAsync(hold: [DbOld], holdReferences: ["postgres:18"]);
+        Assert.Equal(("held", DbOld), (outcome.Result, _docker.Tag("postgres:18")));
+        Assert.DoesNotContain("restart", outcome.Detail);
+    }
+
+    [Fact]
+    public async Task Container_in_a_restart_loop_does_not_count_against_the_update_of_another_service()
+    {
+        _docker.Registry["ghcr.io/x/api:1.4"] = ApiNew;
+        var (web, last) = (_docker["app-web-1"], DateTime.UtcNow);
+        web.Crash();
+        _docker.OnCall = line =>
+        {
+            // Again and again, before and during the update; it runs at every look.
+            if (DateTime.UtcNow - last < TimeSpan.FromMilliseconds(40) && !line.Contains("compose pull", StringComparison.Ordinal)) return;
+            last = DateTime.UtcNow;
+            web.Crash();
+        };
+        var (outcome, _) = await RunAsync();
+        Assert.Equal(("updated", ApiNew), (outcome.Result, _docker["app-api-1"].ImageId));
+        Assert.Single(_docker.Calls, c => c.Contains("compose up", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false, "loop")] // steady before
+    [InlineData(true, "loop")] // had restarted once while the images were pulled
+    [InlineData(true, "exited")]
+    [InlineData(true, "restarting")]
+    public async Task Unchanged_container_that_breaks_because_of_the_update_undoes_it(bool restartedBefore, string how)
+    {
+        _docker.Registry["ghcr.io/x/api:1.4"] = ApiNew;
+        var web = _docker["app-web-1"];
+        if (restartedBefore) _docker.OnCall = line => { if (line.Contains("compose pull", StringComparison.Ordinal)) web.Crash(); };
+        _docker.Behaviour[WebOld] = c =>
+        {
+            if (_docker["app-api-1"].ImageId != ApiNew) c.State = "running";
+            else if (how == "loop") c.Crash();
+            else (c.State, c.ExitCode) = (how, 1);
+        };
+        var (outcome, _) = await RunAsync();
+        Assert.Equal(("rolled-back", ApiOld, "running"), (outcome.Result, _docker["app-api-1"].ImageId, web.State));
+    }
+
+    [Fact]
+    public async Task New_service_is_created_although_a_container_restarted_once_during_the_build()
+    {
+        _docker.Registry["ghcr.io/x/api:1.4"] = ApiNew;
+        _docker.Projects["app"].Services.Add(new FakeDocker.Service { Name = "cache", Reference = "ghcr.io/x/cache:1" });
+        _docker.Registry["ghcr.io/x/cache:1"] = DbOld;
+        var web = _docker["app-web-1"];
+        _docker.OnCall = line => { if (line.Contains("compose build", StringComparison.Ordinal)) web.Crash(); };
+        Assert.Equal("updated", (await RunAsync()).Outcome.Result);
+        Assert.Contains(_docker.Containers, c => c.Service == "cache");
+    }
+
+    [Fact]
+    public async Task Project_that_was_stopped_during_its_update_stays_down()
+    {
+        _docker.Registry["postgres:18"] = DbNew;
+        _docker.OnCall = line => { if (line.Contains("compose build", StringComparison.Ordinal)) _docker.Containers.Clear(); };
+        var (outcome, _) = await RunAsync();
+        Assert.Equal("skipped", outcome.Result);
+        Assert.Empty(_docker.Containers);
+        Assert.Equal(DbOld, _docker.Tag("postgres:18"));
+        NoRollbackTagsLeft();
+    }
+
     // ---- one tag, several jobs ----
 
     [Fact]

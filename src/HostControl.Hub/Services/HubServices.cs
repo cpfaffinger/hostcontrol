@@ -36,6 +36,21 @@ public sealed partial class AuditService(HubDbContext db, IHttpContextAccessor h
         await db.SaveChangesAsync();
     }
 
+    /// <summary>For what has happened already, where a database error must not become the answer of the request: it is only logged.</summary>
+    public async Task TryWriteAsync(string action, bool success, string? server = null, string? unit = null, string? detail = null)
+    {
+        try
+        {
+            await WriteAsync(action, success, server, unit, detail);
+        }
+        catch (Exception ex)
+        {
+            foreach (var lost in db.ChangeTracker.Entries<AuditEntry>().Where(e => e.State == EntityState.Added).ToList()) lost.State = EntityState.Detached;
+            http.HttpContext?.RequestServices.GetService<ILogger<AuditService>>()?
+                .LogError(ex, "{Action} of {Server} {Unit} ({Detail}): not written to the audit log", action, server, unit, detail);
+        }
+    }
+
     /// <summary>Adds the entry to the context; it is written with the caller's next SaveChanges, together with what it belongs to.</summary>
     public void Add(string action, bool success, string? server = null, string? unit = null, string? detail = null, string? user = null,
         DateTimeOffset? at = null)

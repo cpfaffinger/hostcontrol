@@ -625,6 +625,46 @@ public sealed class MonitorTests : IDisposable
         Assert.Equal("stopped", Unit("compose/wiki").Status);
     }
 
+    [Theory]
+    [InlineData(true)] // "docker compose down" removed everything, but failed in the end (its network is still in use)
+    [InlineData(false)] // containers are left: nobody may say that the project is stopped
+    public async Task Failed_stop_of_a_running_unit_counts_as_stopped_only_when_nothing_is_left(bool removed)
+    {
+        Configure(new MonitorSettings(Enabled: true));
+        _runner.OnStop = service =>
+        {
+            // Real systemd: "systemctl stop" exits with 0, the unit is "failed" when its ExecStop failed.
+            _runner.Active[service] = "failed";
+            if (removed) foreach (var c in new[] { "wiki-app-1", "wiki-db-1" }) _runner.Containers.Remove(c);
+        };
+        var jobs = new JobManager(NullLogger<JobManager>.Instance);
+        var stop = new UnitOperations(_runner, jobs).Lifecycle(new HostInventory(_state, _runner).Find("compose", "wiki")!, "stop")!;
+        await UntilAsync(() => jobs.Get(stop.Id)!.State != JobStates.Running);
+        Assert.Equal(removed ? JobStates.Succeeded : JobStates.Failed, jobs.Get(stop.Id)!.State);
+
+        await RoundAsync();
+
+        Assert.Empty(_runner.Restarts);
+        Assert.Equal(removed ? "stopped" : "ok", Unit("compose/wiki").Status);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Copy_of_a_stage_that_is_watched_by_url_is_not_restarted_while_the_original_runs(bool dockerAnswers)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(_root, "stages", "shop_copy")).FullName;
+        File.WriteAllText(Path.Combine(dir, "docker-compose.yml"), "services: {}");
+        File.WriteAllText(Path.Combine(dir, ".env"), "STAGENAME=shop\nDOCKERWEB_PROFILE=dev\n");
+        Configure(new MonitorSettings(Enabled: true, WatchAll: false, Checks: [new MonitorCheck("dockerweb/shop_copy", $"http://127.0.0.1:{AgentRoundTripTests.FreePort()}/")]));
+        _runner.DockerDown = !dockerAnswers;
+
+        await RoundAsync();
+
+        Assert.Empty(_runner.Restarts);
+        Assert.Equal("failing", Unit("dockerweb/shop_copy").Status);
+    }
+
     [Fact]
     public async Task Restarts_dated_in_the_future_do_not_count_once_the_clock_is_right_again()
     {
@@ -759,6 +799,8 @@ public sealed class MonitorTests : IDisposable
         public IReadOnlyList<string> Restarts { get { lock (this) return [.. _restarts]; } }
         public IReadOnlyList<string> Mails { get { lock (this) return [.. _mails]; } }
         public Action<string>? OnRestart;
+        /// <summary>What "systemctl stop" of a service does.</summary>
+        public Action<string>? OnStop;
         public string Crontab = "";
 
         public async Task<ProcResult> RunAsync(string file, IReadOnlyList<string> args, TimeSpan timeout, string? workDir = null,
@@ -800,6 +842,12 @@ public sealed class MonitorTests : IDisposable
                         _restarts.Add(unit);
                         if (HangingRestarts-- > 0) hang = RestartHangs;
                         if (hang is null) OnRestart?.Invoke(unit);
+                        break;
+                    case ("systemctl", "stop"):
+                        OnStop?.Invoke(args[^1]);
+                        break;
+                    case ("docker", "compose") when args[1] == "ps":
+                        output = string.Concat(names.Where(n => Containers[n].Dir == workDir).Select(n => Id(n) + "\n"));
                         break;
                     case ("systemctl", "reset-failed"):
                         if (Active.Remove(args[^1])) Inactive.Add(args[^1]);

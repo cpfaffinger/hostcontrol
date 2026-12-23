@@ -230,10 +230,7 @@ public sealed partial class UnitOperations(IProcessRunner runner, JobManager job
                 case "stop" when idle:
                     append($"[hostcontrol] {unit.SystemdUnit} is not active - removing containers that run without it");
                     var stopped = await Compose(unit, ["down"], append, ct);
-                    if (stopped != 0 || state.Output.Trim() != "failed") return stopped;
-                    // systemd would go on calling it "failed", which the monitor takes for down, not for stopped on purpose.
-                    append($"$ systemctl reset-failed {unit.SystemdUnit}");
-                    return (await runner.RunAsync("systemctl", ["reset-failed", service], TimeSpan.FromSeconds(20), onLine: append, ct: ct)).ExitCode;
+                    return state.Output.Trim() == "failed" ? await StoppedAsync(stopped) : stopped;
                 case "restart" when idle:
                     append($"[hostcontrol] {unit.SystemdUnit} is not active - removing containers that run without it first");
                     var down = await Compose(unit, ["down"], append, ct);
@@ -243,7 +240,28 @@ public sealed partial class UnitOperations(IProcessRunner runner, JobManager job
 
             append($"$ systemctl {verb} {unit.SystemdUnit}");
             var r = await runner.RunAsync("systemctl", [verb, service], ServiceTimeout, onLine: append, ct: ct);
+            // systemctl reports success also when the service's stop command has failed.
+            if (verb == "stop" && r.Ok && (await runner.RunAsync("systemctl", ["is-active", service], TimeSpan.FromSeconds(20), ct: ct)).Output.Trim() == "failed")
+            {
+                append($"[hostcontrol] the stop command of {unit.SystemdUnit} failed (see journalctl -u {unit.SystemdUnit})");
+                return await StoppedAsync(1);
+            }
             return r.ExitCode;
+
+            // systemd would go on calling the unit "failed", which the monitor takes for down, not for stopped on purpose.
+            // "docker compose down" can also fail when all containers are gone, e.g. because its network is still in use.
+            async Task<int> StoppedAsync(int exitCode)
+            {
+                if (exitCode != 0)
+                {
+                    var left = await runner.RunAsync("docker", ["compose", "ps", "-aq"], TimeSpan.FromSeconds(60), workDir: unit.Path, ct: ct);
+                    // Only ids count: compose also prints warnings about the file.
+                    if (!left.Ok || left.Output.Split('\n').Any(l => l.Trim() is { Length: >= 12 } id && id.All(char.IsAsciiHexDigit))) return exitCode;
+                    append("[hostcontrol] all containers are gone, so it is stopped");
+                }
+                append($"$ systemctl reset-failed {unit.SystemdUnit}");
+                return (await runner.RunAsync("systemctl", ["reset-failed", service], TimeSpan.FromSeconds(20), onLine: append, ct: ct)).ExitCode;
+            }
         });
 
     private async Task<int> Compose(UnitDef unit, string[] args, Action<string> append, CancellationToken ct)

@@ -615,7 +615,8 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
             // All of them must answer; the first problem is enough (and names the URL when there are several).
             foreach (var url in urls)
             {
-                if (await ProbeUrlAsync(url, ct) is { } problem) return new Failure(urls.Count == 1 ? problem : $"{url}: {problem}");
+                if (await ProbeUrlAsync(url, ct) is { } problem)
+                    return new Failure(urls.Count == 1 ? problem : $"{url}: {problem}", NoRestart: def.Twins.Count > 0 && await MayBeTakenAsync(def, containers, ct));
             }
             return null;
         }
@@ -630,6 +631,19 @@ public sealed class UnitMonitor(AgentState agent, HostInventory inventory, UnitO
         if (HostInventory.TakenByTwin(def, containers) is not null)
             return new Failure($"Container {def.ContainerName} gehört zu einer anderen Stage mit demselben STAGENAME", NoRestart: true);
         return ContainerProblem(def, containers) is { } text ? new Failure(text) : null;
+    }
+
+    /// <summary>Whether the container of the stage belongs to another one with the same STAGENAME, or docker does not tell: a restart would take it down.</summary>
+    private async Task<bool> MayBeTakenAsync(UnitDef def, IReadOnlyList<HostInventory.DockerContainer>? containers, CancellationToken ct)
+    {
+        try
+        {
+            return HostInventory.TakenByTwin(def, containers ?? await inventory.ContainersAsync(ct)) is not null;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
     }
 
     /// <summary>What is wrong with the containers of the unit, or null when they all run (or finished their one-shot job) and none is unhealthy.</summary>

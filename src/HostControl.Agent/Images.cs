@@ -335,8 +335,15 @@ public sealed partial class ImageOperations(HostInventory inventory, IProcessRun
     /// of the host with this reference run, or, when they run different ones, what it named <paramref name="before"/>
     /// the job, or, when it named nothing, the image of the unit's own containers. Null when that worked, or when there
     /// is nothing to put back.
+    /// <para>
+    /// A <paramref name="failed"/> image, with which the unit did not get healthy, is never chosen, also when the tag named
+    /// it before because another unit runs it already: the next restart would install it here, unseen. That unit then gets
+    /// the old image at its next restart, which <paramref name="note"/> is told. Only for images without data of their own:
+    /// an older database may not start with what a newer one has written.
+    /// </para>
     /// </summary>
-    public async Task<string?> PutBackAsync(string reference, string? before, IReadOnlyList<UnitImage> own, Action<string> append, CancellationToken ct)
+    public async Task<string?> PutBackAsync(string reference, string? before, IReadOnlyList<UnitImage> own, Action<string> append, CancellationToken ct,
+        string? failed = null, Action<string>? note = null)
     {
         var others = await OthersAsync(reference, own.Select(o => o.Container).ToList(), append, ct);
         var inUse = others is null ? null : own.Where(o => ImageRef.Same(o.Reference, reference)).Select(o => o.ImageId).Concat(others).Distinct().ToList();
@@ -345,7 +352,15 @@ public sealed partial class ImageOperations(HostInventory inventory, IProcessRun
         if (before is null && inUse is [] && (await InspectAsync(reference, ct)).Image is null) return null;
         // Services that ran different images under other names have no common image one reference could name.
         var mine = own.Select(o => o.ImageId).Distinct().ToList() is [var only] ? only : null;
-        return await PointAsync(reference, [inUse is [var one] ? one : null, before, .. inUse ?? [], mine], append, ct);
+        var candidates = new[] { inUse is [var one] ? one : null, before }.Concat(inUse ?? []).Append(mine).Where(id => failed is null || id != failed);
+        if (await PointAsync(reference, candidates, append, ct) is { } error) return error;
+        if (failed is not null && others?.Contains(failed) == true)
+        {
+            var text = $"{reference} names the old image again, also for the units of this host that run the new one: a restart puts them back on the old one, too";
+            append("[hostcontrol] " + text);
+            note?.Invoke(text);
+        }
+        return null;
     }
 
     /// <summary>Images of the host's other containers created from this reference, the most used first; null when docker does not tell.</summary>
@@ -404,16 +419,19 @@ public sealed partial class ImageOperations(HostInventory inventory, IProcessRun
         public bool Healthy => State == "running" && Health != "unhealthy";
     }
 
-    private async Task<StageContainer?> ContainerAsync(string name, CancellationToken ct)
+    private async Task<StageContainer?> ContainerAsync(string name, CancellationToken ct) => (await LookAsync(name, ct)).Container;
+
+    /// <summary>The container, and whether it is known to be stopped or gone: docker that does not answer says neither.</summary>
+    private async Task<(StageContainer? Container, bool Stopped)> LookAsync(string name, CancellationToken ct)
     {
         var r = await runner.RunAsync("docker", ["inspect", "-f",
             "{{.Image}}|{{.State.Status}}|{{index .Config.Labels \"com.docker.compose.service\"}}|{{.Config.Image}}|" +
             "{{index .Config.Labels \"org.opencontainers.image.version\"}}|{{.Created}}|{{.State.StartedAt}}|{{.RestartCount}}|" +
             "{{if .State.Health}}{{.State.Health.Status}}{{end}}", name], QueryTimeout, ct: ct);
         var p = r.Output.Trim().Split('|');
-        if (!r.Ok || p.Length < 9) return null;
-        return new StageContainer(p[0], p[1], p[2].Length > 0 ? p[2] : "web", p[3], p[4].Length > 0 ? p[4] : null, p[5], p[6],
-            int.TryParse(p[7], out var n) ? n : 0, p[8].Length > 0 ? p[8] : null);
+        if (!r.Ok || p.Length < 9) return (null, !r.TimedOut && r.Output.Contains("no such", StringComparison.OrdinalIgnoreCase));
+        return (new StageContainer(p[0], p[1], p[2].Length > 0 ? p[2] : "web", p[3], p[4].Length > 0 ? p[4] : null, p[5], p[6],
+            int.TryParse(p[7], out var n) ? n : 0, p[8].Length > 0 ? p[8] : null), p[1] is not ("running" or "restarting"));
     }
 
     private async Task<ImageUpdateOutcome> RunUpdateAsync(UnitDef stage, ImageUpdateRequest order, Action<string> append, CancellationToken ct)
@@ -431,6 +449,10 @@ public sealed partial class ImageOperations(HostInventory inventory, IProcessRun
             return Skipped(reference, $"the update was ordered for {ordered}, but the stage asks for {reference} now - restart the stage to change over");
 
         using var exclusive = await LockAsync([reference], append, ct);
+        // The wait can be long: what somebody has stopped meanwhile stays stopped.
+        var (still, stopped) = await LookAsync(container, ct);
+        if (stopped) return Skipped(reference, $"container {container} was stopped meanwhile");
+        c = still ?? c;
         var before = (await InspectAsync(reference, ct)).Image?.Id;
         var old = (await InspectAsync(c.ImageId, ct)).Image;
         var (fromVersion, fromDigest) = (old?.Version ?? c.Version, await DigestAsync(container, c.ImageId, reference, old, ct));
@@ -457,6 +479,8 @@ public sealed partial class ImageOperations(HostInventory inventory, IProcessRun
             }
             if (rollback is null && c.Healthy)
                 return await NotAppliedAsync($"no rollback image for {container}: docker does not have the image it runs any more - restart the stage to get the one {c.Reference} names");
+            // The pull takes a while as well.
+            if ((await LookAsync(container, ct)).Stopped) return await NotAppliedAsync($"container {container} was stopped meanwhile", "skipped");
             if (source != reference && await TagAsync(source, reference, append, ct) is { } failed) return await NotAppliedAsync(failed);
 
             append($"[hostcontrol] {fromVersion ?? "?"} → {toVersion ?? "?"}: recreating {container}");
@@ -472,13 +496,14 @@ public sealed partial class ImageOperations(HostInventory inventory, IProcessRun
             var after = rollback is null ? "docker does not have the old image any more" : await TagAsync(rollback, reference, append, ct);
             after ??= await RecreateAsync(stage, c, container, append, ct);
             append(after is null ? $"[hostcontrol] {container} runs the old image again" : $"[hostcontrol] after the rollback: {after}");
-            var tag = await PutBackAsync(reference, before, own, append, ct);
+            var tag = new List<string>();
+            if (await PutBackAsync(reference, before, own, append, ct, fresh.Id, tag.Add) is { } notBack) tag.Add(notBack);
             return Outcome(after is null ? "rolled-back" : "rollback-failed", toVersion, toDigest,
-                problem + (after is null ? "" : $"; after the rollback: {after}") + (tag is null ? "" : "; " + tag));
+                string.Join("; ", [problem, .. after is null ? [] : new[] { $"after the rollback: {after}" }, .. tag]));
 
             // The digest stays out of a "failed": nothing is known about the image itself.
-            async Task<ImageUpdateOutcome> NotAppliedAsync(string why) =>
-                Outcome("failed", null, null, await PutBackAsync(reference, before, own, append, ct) is { } left ? $"{why}; {left}" : why);
+            async Task<ImageUpdateOutcome> NotAppliedAsync(string why, string result = "failed") =>
+                Outcome(result, null, null, await PutBackAsync(reference, before, own, append, ct) is { } left ? $"{why}; {left}" : why);
 
             // The other stages still wait for this image: their tag must not name it yet, also when it did so before the
             // job (after an update by an older agent or a pull by hand). What they all run is right for them in any case,

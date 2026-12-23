@@ -307,9 +307,9 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
     private async Task<IActionResult> AfterJobAsync(string action, AgentResult<JobInfo> r, int? newBackup = null)
     {
         units.Invalidate(ServerId);
-        await audit.WriteAsync(action, r.Ok, server: Server!.Name, unit: UnitLabel, detail: r.Ok ? $"job {r.Value!.Id}" : r.Error);
         if (!r.Ok)
         {
+            await audit.WriteAsync(action, false, server: Server!.Name, unit: UnitLabel, detail: r.Error);
             TempData["FlashError"] = r.Status != StatusCodes.Status409Conflict ? r.Error
                 : r.Error?.Contains("another job", StringComparison.Ordinal) == true
                     ? "Auf dieser Unit läuft noch ein anderer Auftrag, oder der Agent startet gerade nach einem Update neu."
@@ -318,8 +318,9 @@ public sealed class DetailModel(HubDbContext db, AgentClient agents, AuditServic
                 : r.Error;
             return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name });
         }
-        // Writes the outcome into the audit log, also when this page is closed before the job ends.
-        follower.Follow(Server, r.Value!, User.Identity?.Name);
+        // Writes the outcome into the audit log, also when this page is closed before the job ends or the database does not take its start.
+        follower.Follow(Server!, r.Value!, User.Identity?.Name);
+        await audit.TryWriteAsync(action, true, server: Server!.Name, unit: UnitLabel, detail: $"job {r.Value!.Id}");
         return RedirectToPage(new { serverId = ServerId, kind = Kind, name = Name, job = r.Value!.Id });
     }
 

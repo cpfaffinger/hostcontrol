@@ -110,6 +110,77 @@ public sealed class HubUpdatesMailTests : HubUpdatesWorld
         Assert.StartsWith("HostControl: 2 automatische Updates fehlgeschlagen", TextOf(Assert.Single(_relay.Messages)));
     }
 
+    /// <summary>Stage a and the projects wiki and blog of dev1 are due, and the agent refuses the whole window.</summary>
+    private async Task<ServiceProvider> RefusedNightAsync()
+    {
+        var hub = await HubAsync(OpenWindow(), _dev);
+        var agent = Agent(_dev);
+        agent.Stages.Add(Stage("a", "dev"));
+        agent.Projects.AddRange([Project("wiki"), Project("blog")]);
+        agent.Refuses = (409, "a job of this unit is running");
+        await RoundAsync(hub);
+        await RoundAsync(hub);
+        Assert.Empty(await HistoryAsync(hub)); // the next round tries again
+        return hub;
+    }
+
+    private static DateTimeOffset AfterWindow => DateTimeOffset.UtcNow.AddHours(3);
+
+    [Fact]
+    public async Task Updates_that_could_not_be_started_all_night_are_in_the_history_and_the_mail()
+    {
+        var hub = await RefusedNightAsync();
+        // A person has updated the stage and only looked at blog.
+        await AddAsync(hub, Row(_dev, UnitKinds.Dockerweb, "a", "updated", trigger: "manual", hoursAgo: 0), Row(_dev, UnitKinds.Compose, "blog", "pending", trigger: "manual", hoursAgo: 0));
+        await RoundAsync(hub, () => AfterWindow);
+        await RoundAsync(hub, () => AfterWindow);
+        Assert.Equal([("blog", "failed"), ("wiki", "failed")], (await HistoryAsync(hub)).Where(h => h.Trigger == "auto").Select(h => (h.Unit, h.Result)).Order());
+        var text = TextOf(Assert.Single(_relay.Messages));
+        Assert.StartsWith("HostControl: 2 automatische Updates fehlgeschlagen", text);
+        Assert.Contains("nicht gestartet: a job of this unit is running", text);
+
+        // They were not updated, so the next window has them in it, however soon it opens.
+        Agent(_dev).Refuses = null;
+        await RoundAsync(hub);
+        Assert.Equal(2, Agent(_dev).ComposeOrders.Count);
+    }
+
+    [Theory]
+    [InlineData("done")] // the order arrived although its answer was lost, or a restart brought the image
+    [InlineData("gone")]
+    [InlineData("stopped")]
+    [InlineData("excluded")]
+    [InlineData("off")] // automatic updates switched off
+    public async Task Update_that_is_not_due_any_more_is_no_failure(string why)
+    {
+        var hub = await RefusedNightAsync();
+        var agent = Agent(_dev);
+        var (stage, wiki) = (agent.Stages[0], agent.Projects[0]);
+        agent.Stages.Clear();
+        agent.Projects.Clear();
+        if (why == "done") agent.Stages.Add(stage with { Digest = NewDigest });
+        if (why == "stopped") (agent.Stages, agent.Projects).AddTo(stage with { State = "exited" }, wiki with { State = "stopped" });
+        if (why == "excluded") (agent.Stages, agent.Projects).AddTo(stage with { AutoUpdate = false }, wiki with { AutoUpdate = false });
+        if (why == "off")
+        {
+            (agent.Stages, agent.Projects).AddTo(stage, wiki);
+            var o = hub.GetRequiredService<Microsoft.Extensions.Options.IOptions<HubOptions>>().Value;
+            (o.ImageAutoUpdate, o.ComposeAutoUpdate) = (false, false);
+        }
+        await RoundAsync(hub, () => AfterWindow);
+        Assert.Empty(await HistoryAsync(hub));
+        Assert.Empty(_relay.Messages);
+    }
+
+    [Fact]
+    public async Task Night_without_an_agent_is_a_failure()
+    {
+        var hub = await RefusedNightAsync();
+        Agent(_dev).Down = true;
+        await RoundAsync(hub, () => AfterWindow);
+        Assert.Equal(3, (await HistoryAsync(hub)).Count(h => h.Result == "failed"));
+    }
+
     [Fact]
     public async Task Nothing_is_mailed_when_all_went_well()
     {
@@ -149,5 +220,14 @@ public sealed class HubUpdatesMailTests : HubUpdatesWorld
         await RoundAsync(hub);
         await RoundAsync(hub);
         Assert.Single(_relay.Messages);
+    }
+}
+
+internal static class UnitListExtensions
+{
+    public static void AddTo(this (List<StageImage> Stages, List<ComposeProjectImages> Projects) lists, StageImage stage, ComposeProjectImages project)
+    {
+        lists.Stages.Add(stage);
+        lists.Projects.Add(project);
     }
 }

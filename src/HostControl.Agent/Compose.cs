@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using HostControl.Protocol;
@@ -218,6 +219,17 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
 
         public string? Named(string reference) => _named.GetValueOrDefault(reference);
 
+        /// <summary>Containers that were in trouble at the second look, before anything was changed.</summary>
+        public HashSet<string> InTrouble { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Containers docker restarted again and again before anything was changed, although they ran at every look: they
+        /// need not settle, but a stop or a failing health check still counts.
+        /// </summary>
+        public HashSet<string> Looping { get; } = new(StringComparer.Ordinal);
+
+        public bool Fine(ProjectContainer c) => c.Fine && !InTrouble.Contains(c.Name);
+
         public async Task RememberAsync(ImageOperations images, CancellationToken ct)
         {
             // Not for stopped services of a partly stopped project: they are not replaced.
@@ -293,6 +305,15 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
                 var moved = now.GetValueOrDefault(r)?.Id != run.Named(r);
                 if (!moved && now.ContainsKey(r) && run.Mine.All(c => run.Asks[c.Service] != r || c.ImageId == now[r].Id)) continue;
                 if (await run.PutBackAsync(r, images, ct) is { } error) Failed(error);
+                // Another project has the new image already, so the tag stays where it was: pointed back, it would start that
+                // project's data with an older database. Whoever restarts this one has to know.
+                else if (changes.Any(x => x.Reference == r) && (await images.InspectAsync(r, ct)).Image?.Id == now[r].Id)
+                {
+                    var note = $"{r} still names the new image, as before (the units of this host run different ones): a restart of {project.Name} starts it, too";
+                    if (notes.Contains(note)) continue;
+                    notes.Add(note);
+                    append("[hostcontrol] " + note);
+                }
             }
         }
 
@@ -330,6 +351,14 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
             if (errors.Count > 0) return new ComposeUpdateOutcome("failed", [], errors, string.Join("; ", errors));
             append($"[hostcontrol] {project.Name}: all containers run the newest images");
             return new ComposeUpdateOutcome("current", [], [], null);
+        }
+
+        // Pull and build take a while. What somebody has stopped meanwhile stays stopped, and a container that docker keeps
+        // restarting looks fine most of the time: only a second look shows it.
+        if (await LookAgainAsync(run, ct) is "missing" or "stopped")
+        {
+            await SettleTagsAsync(run.References.Except(heldBack));
+            return new ComposeUpdateOutcome("skipped", [], errors, $"{project.Name} was stopped meanwhile");
         }
 
         // All containers with the same reference get the same image, so a reference is applied or left out as a whole.
@@ -370,7 +399,7 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
         // - when the image of any service is not here or cannot be read: compose would fail altogether,
         // - when another container is in trouble already: compose would wait for it to get healthy if a changed service
         //   depends on it, give up, and leave the changed one created but not started - after a rollback as well.
-        var whole = run.State == "running" && leftOut.Count == 0 && run.Mine.All(c => c.Fine || named.Contains(c.Service))
+        var whole = run.State == "running" && leftOut.Count == 0 && run.Mine.All(c => run.Fine(c) || named.Contains(c.Service))
             && run.Asks.All(a => now.ContainsKey(a.Value) || ImageRef.IsPinned(a.Value) && run.Mine.Any(c => c.Service == a.Key && ImageRef.Same(c.Image, a.Value)));
         // Compose lets other services follow a recreated one only when they are named as well, and those can have followers, too.
         while (!whole && run.Services.Where(s => s.Follows.Any(named.Contains) && !named.Contains(s.Name) && !leftOut.Contains(s.Name)
@@ -423,6 +452,31 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
         return new ComposeUpdateOutcome(wrong is null ? "rolled-back" : "rollback-failed", Report(rest), errors,
             string.Join("; ", [trouble.Text, .. wrong is null ? [] : new[] { $"after the rollback: {wrong}" }, .. notes]),
             held.Count > 0 ? Report(held) : null, failed.Count > 0 ? failed : null);
+    }
+
+    /// <summary>The state of the project now; notes which containers have a problem of their own (<see cref="Run.InTrouble"/>, <see cref="Run.Looping"/>). Null when docker does not tell.</summary>
+    private async Task<string?> LookAgainAsync(Run run, CancellationToken ct)
+    {
+        List<ProjectContainer> now;
+        try
+        {
+            now = await ContainersOfAsync(run.Project, ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            run.Append("[hostcontrol] " + ex.Message);
+            return null;
+        }
+        var old = run.Before.ToDictionary(c => c.Name, StringComparer.Ordinal);
+        foreach (var c in now)
+        {
+            if (!c.Fine) run.InTrouble.Add(c.Name);
+            // One restart alone is no loop: it had restarted before the first look, and did so again since or just now.
+            if (!old.TryGetValue(c.Name, out var was) || was.Created != c.Created || was.RestartCount == 0) continue;
+            var justNow = DateTimeOffset.TryParse(c.StartedAt, CultureInfo.InvariantCulture, out var at) && DateTimeOffset.UtcNow - at < options.StablePeriod;
+            if (c.RestartCount > was.RestartCount || justNow) run.Looping.Add(c.Name);
+        }
+        return StateOf(now);
     }
 
     private async Task PullAsync(Run run, Action<string> failed, CancellationToken ct)
@@ -528,7 +582,7 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
             var none = "no containers are left";
             try
             {
-                now = (await ContainersOfAsync(run.Project, ct)).Where(c => changed.Contains(c.Service) || !old.TryGetValue(c.Name, out var was) || was.Fine).ToList();
+                now = (await ContainersOfAsync(run.Project, ct)).Where(c => changed.Contains(c.Service) || !old.TryGetValue(c.Name, out var was) || run.Fine(was)).ToList();
             }
             catch (InvalidOperationException ex)
             {
@@ -558,7 +612,7 @@ public sealed partial class ComposeOperations(HostInventory inventory, ImageOper
         {
             // Asked for every container at every look: the period counts from the first look that saw it running like this.
             var settled = run.Settling.Done(c.Name, c.StartedAt, c.RestartCount);
-            return c.Completed || Broken(c) is null && c.State == "running" && (c.Health == "healthy" || c.Health is null && settled);
+            return c.Completed || Broken(c) is null && c.State == "running" && (c.Health == "healthy" || c.Health is null && (settled || !changed.Contains(c.Service) && run.Looping.Contains(c.Name)));
         }
 
         // Nothing to wait for any more. A container without a new image may be restarted by docker while the others

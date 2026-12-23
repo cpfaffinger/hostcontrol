@@ -48,6 +48,21 @@ public sealed class HubCoreJobTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Job_is_followed_although_the_database_did_not_take_its_start()
+    {
+        var olga = await _h.ApiAsync("olga", ApiScopes.UnitsControl);
+        var failed = 0;
+        _h.OnSaving = db =>
+        {
+            if (db.ChangeTracker.Entries<AuditEntry>().Any(e => e.Entity.Action == "restart") && Interlocked.Increment(ref failed) == 1) throw new InvalidOperationException("database is down");
+        };
+        var job = await StartAsync(olga, "restart"); // 202 with the job: the agent works on it already
+        Assert.Equal(1, failed);
+        _h.Finish(job.Id);
+        Assert.Equal($"job {job.Id}, exit 0", Assert.Single(await DoneAsync("restart-done")).Detail);
+    }
+
+    [Fact]
     public async Task Who_polls_the_job_is_not_named_and_writes_no_second_entry()
     {
         var job = await StartAsync(await _h.ApiAsync("olga", ApiScopes.UnitsControl), "restart");

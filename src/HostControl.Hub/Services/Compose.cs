@@ -320,7 +320,12 @@ public sealed class ComposeService(IServiceScopeFactory scopes, JobAuditTracker 
         var parts = new List<string>();
         var held = HeldText(o, failedBefore ?? []);
         // "held" says it all in the lines about the images, which come first then.
-        if (o.Result == "held") parts.AddRange(held);
+        if (o.Result == "held")
+        {
+            parts.AddRange(held);
+            // Behind the general words of the agent: what else a person has to know, e.g. that a restart installs the image.
+            if (parts.Count > 0 && o.Detail?.IndexOf("; ", StringComparison.Ordinal) is > 0 and var more) parts.Add(o.Detail[(more + 2)..]);
+        }
         else if (o.Detail is { Length: > 0 } d && !o.Errors.Contains(d) && d != string.Join("; ", o.Errors)) parts.Add(d);
         parts.AddRange(o.Errors);
         if (o.Result == "held") return parts.Count == 0 ? o.Detail : string.Join("\n", parts);
@@ -411,10 +416,13 @@ public sealed class ComposeService(IServiceScopeFactory scopes, JobAuditTracker 
     /// </summary>
     public static IReadOnlyList<string> AutoCandidates(ServerCompose state, IReadOnlySet<string> doneTonight) =>
         (state.Projects ?? [])
-        .Where(p => p.AutoUpdate && p.State is "running" or "partial" && !doneTonight.Contains(p.Name))
+        .Where(p => IsAutomatic(p) && !doneTonight.Contains(p.Name))
         .OrderBy(p => IsHub(p) ? 1 : 0)
         .ThenBy(p => p.Name, StringComparer.Ordinal)
         .Select(p => p.Name).ToList();
+
+    /// <summary>Whether the nightly run updates this project: running (or partly running) and not switched off in its .env.</summary>
+    public static bool IsAutomatic(ComposeProjectImages project) => project.AutoUpdate && project.State is "running" or "partial";
 
     /// <summary>The project this hub runs in: updating it restarts the hub.</summary>
     public static bool IsHub(ComposeProjectImages project) =>

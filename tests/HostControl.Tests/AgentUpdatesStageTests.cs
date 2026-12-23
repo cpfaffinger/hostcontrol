@@ -68,6 +68,63 @@ public sealed class AgentUpdatesStageTests : IDisposable
         Assert.Equal(B, RunsAfterRestart);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Image_that_failed_on_a_stage_does_not_stay_under_the_tag_because_another_stage_runs_it(bool containerd)
+    {
+        var docker = new FakeDocker { Containerd = containerd };
+        using var host = Host(docker);
+        var (one, two) = (host.Stage("one", Php85, A), host.Stage("two", Php85, A));
+        host.Stage("three", Php85, A);
+        docker.Behaviour[B] = c => c.Health = c.Name == "web_two" ? "unhealthy" : "healthy";
+        Assert.Equal("updated", (await host.UpdateStageAsync(one)).Outcome.Result);
+        var (outcome, _) = await host.UpdateStageAsync(two);
+        Assert.Equal("rolled-back", outcome.Result);
+        Assert.Equal((B, A), (docker["web_one"].ImageId, docker["web_two"].ImageId));
+        // The hub holds the image back for two and three now: their next restart must not install it.
+        Assert.Equal(A, docker.Tag(Php85));
+        Assert.Contains("also for the units of this host that run the new one", outcome.Detail);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stage_that_was_stopped_while_its_update_waited_stays_down(bool whilePulling)
+    {
+        var (one, two) = (_host.Stage("one", Php85, A), _host.Stage("two", Php85, A));
+        _host.Stage("three", Php85, A); // keeps the old image on the host
+        void Stop() => _docker.Containers.RemoveAll(c => c.Name == "web_two");
+        if (whilePulling)
+        {
+            _docker.OnCall = line => { if (line.StartsWith("docker pull", StringComparison.Ordinal)) Stop(); };
+            await _host.UpdateStageAsync(two);
+        }
+        else
+        {
+            _docker.OnCall = line => { if (line.EndsWith("@one", StringComparison.Ordinal) && line.Contains("compose up", StringComparison.Ordinal)) Stop(); };
+            await _host.OverlapAsync("one", () => _host.Images.Update(one)!, () => _host.Images.Update(two)!);
+        }
+        Assert.DoesNotContain(_docker.Containers, c => c.Name == "web_two");
+        Assert.DoesNotContain(_docker.Calls, c => c.Contains("compose up", StringComparison.Ordinal) && c.EndsWith("@two", StringComparison.Ordinal));
+        Assert.Equal(whilePulling ? A : B, RunsAfterRestart);
+        NoRollbackTagsLeft();
+    }
+
+    [Fact]
+    public async Task Docker_that_does_not_answer_for_a_moment_does_not_pass_for_a_stopped_stage()
+    {
+        var shop = _host.Stage("shop", Php85, A);
+        var pulled = false;
+        _docker.OnCall = line =>
+        {
+            if (line.StartsWith("docker pull", StringComparison.Ordinal)) pulled = true;
+            else if (pulled && line.StartsWith("docker inspect -f {{.Image}}", StringComparison.Ordinal)) (_docker.InspectFails, pulled) = (1, false);
+        };
+        Assert.Equal("updated", (await _host.UpdateStageAsync(shop)).Outcome.Result);
+        Assert.Equal(B, _docker["web_shop"].ImageId);
+    }
+
     [Fact]
     public async Task Update_moves_the_tag_unless_other_stages_wait()
     {

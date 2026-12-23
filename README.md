@@ -178,15 +178,16 @@ ghcr.io repositories, anonymously, at most every 10 minutes per tag. Stage page 
   after an hour.
 - **The tag** is shared by all stages of a host, and the next restart of any of them installs what it names. So an
   image that was not applied or was rolled back does not stay under the tag: it goes back to the image the stages
-  run (to where it was, when they run different ones). While other stages of the host still wait for the image, it
+  run (to where it was, when they run different ones; an image that failed is never left there, also when another
+  stage of the host runs it already - a restart then puts that one back on the old image, and the history says so). While other stages of the host still wait for the image, it
   stays on theirs also after a successful update; a restart of the updated stage then starts that one, too.
 - **History**: every update (who or `auto`, from/to version and digest, result, detail) is kept per server, stage
   and container (table `image_updates`), shown on the stage and server pages and readable with
   `GET /api/v1/image-updates`; start and result are also in the audit log. The entry is written when the job starts
   (`running`), so the hub follows the job again after it restarted itself; a unit of *Alle aktualisieren* that could
   not be started gets one as well (`skipped`, with the reason).
-- **Mail after a failure**: when automatic updates of the night (stages and compose projects) were rolled back or
-  failed, the hub mails one list after the window: server, unit, result and cause (`update-failure-mail` in the audit
+- **Mail after a failure**: when automatic updates of the night (stages and compose projects) were rolled back,
+  failed or could not be started in the whole window (agent not reachable, a long job on the unit), the hub mails one list after the window: server, unit, result and cause (`update-failure-mail` in the audit
   log). Same recipients and relay as the next one; without a relay *Einstellungen* says that nobody is warned.
 - **Warning mail**: when a stage's automatic update has been due by the rules above for 30 hours (so at least one
   window passed; it counts from the first build the stage missed; *Einstellungen → Warnung bei Rückstand*) and has not happened – production held back,
@@ -240,7 +241,9 @@ The compose projects in `/etc/docker/compose` are updated by the hub as well (be
 - **Databases on production**: new images of database servers (Postgres, TimescaleDB, MariaDB, MongoDB, ...; by
   repository name) are not applied by the nightly run on servers marked as production, because a database that has
   written with the new image cannot always go back. The history names them once per new image, an update by hand
-  applies them. *Einstellungen → Compose-Updates → Datenbank-Images in Produktion automatisch aktualisieren* changes that.
+  applies them. Once a project of the host has the new image, the tag it shares with the others names it as well: a
+  restart of the others then installs it, too (the history says so). Pointing the tag back would start that
+  project's data with an older database. *Einstellungen → Compose-Updates → Datenbank-Images in Produktion automatisch aktualisieren* changes that.
 - **History**: per run (result, services that changed with image ids or versions, pull and build errors) in the same
   table as the image updates (`kind` compose), on the project and server pages and via `GET /api/v1/image-updates?kind=compose`.
   The entry is written when the job starts, so the hub follows the job again after it restarted itself.

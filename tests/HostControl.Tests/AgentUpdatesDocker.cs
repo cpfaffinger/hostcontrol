@@ -79,6 +79,8 @@ internal sealed class FakeDocker : IProcessRunner
     public int PsFails { get; set; }
     /// <summary>So many of the next "docker inspect" calls for several containers break off after the first one.</summary>
     public int InspectBreaks { get; set; }
+    /// <summary>So many of the next "docker inspect" calls get no answer from the daemon.</summary>
+    public int InspectFails { get; set; }
     /// <summary>A container "docker ps" still lists and "docker inspect" does not know any more.</summary>
     public string? Gone { get; set; }
     /// <summary>References docker does not answer for, with its error.</summary>
@@ -159,6 +161,7 @@ internal sealed class FakeDocker : IProcessRunner
                 ["version", ..] => (0, "linux/amd64\n"),
                 ["ps", "-aq", ..] when PsFails > 0 => (1, $"Cannot connect to the Docker daemon ({PsFails--})\n"),
                 ["ps", "-aq", ..] => (0, string.Concat(Containers.Select(c => c.Id).Prepend(Gone).Where(id => id is not null).Select(id => id + "\n"))),
+                ["inspect", ..] when InspectFails > 0 => (1, $"error during connect: context deadline exceeded ({InspectFails--})\n"),
                 ["inspect", "--format", var format, var first, _, ..] when InspectBreaks > 0 =>
                     (1, Inspect(format, [first]).Item2 + $"error during connect: Get \"http://%2Fvar%2Frun%2Fdocker.sock\": EOF ({InspectBreaks--})\n"),
                 ["inspect", "--format" or "-f", var format, .. var names] => Inspect(format, names),

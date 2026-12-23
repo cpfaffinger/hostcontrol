@@ -91,6 +91,28 @@ public sealed class HubUpdatesComposeTests : HubUpdatesWorld
     }
 
     [Fact]
+    public async Task Hub_that_restarts_in_the_window_does_not_look_at_waiting_databases_again_the_same_night()
+    {
+        var agent = Agent(_prd);
+        agent.Projects.Add(Project("wiki", "postgres:18-alpine"));
+        agent.OnCompose = _ => new ComposeUpdateOutcome("held", [], [], "nothing to apply", Held: [Change("db", "postgres:18-alpine", NewImage)]);
+        var hub = await HubAsync(OpenWindow(), _prd);
+        await RoundAsync(hub);
+        await DbAsync(hub, async db =>
+        {
+            foreach (var h in db.ImageUpdates) (h.StartedAt, h.FinishedAt) = (h.StartedAt.AddDays(-1), h.FinishedAt?.AddDays(-1));
+            foreach (var a in db.Audit) a.At = a.At.AddDays(-1);
+            await db.SaveChangesAsync();
+        });
+        // The next night finds the same and leaves no entry in the history; then the hub updates itself.
+        await RoundAsync(await HubAsync(OpenWindow(), _prd));
+        Assert.Equal(2, agent.Orders.Count);
+        Assert.Single(await HistoryAsync(hub));
+        await RoundAsync(await HubAsync(OpenWindow(), _prd));
+        Assert.Equal(2, agent.Orders.Count);
+    }
+
+    [Fact]
     public void Text_names_what_was_applied_and_what_waits()
     {
         var o = new ComposeUpdateOutcome("updated", [Change("app", "wiki:1", OtherImage)], [], null, Held: [Change("db", "postgres:18", NewImage), Change("cron", "wiki-cron:1", NewDigest)]);
@@ -101,6 +123,9 @@ public sealed class HubUpdatesComposeTests : HubUpdatesWorld
             """.ReplaceLineEndings("\n"), ComposeService.DetailOf(o, [NewDigest]));
         // An agent from before the list of held images names them as changes.
         Assert.Contains("wartet auf ein Update von Hand: postgres:18 (db)", ComposeService.DetailOf(new ComposeUpdateOutcome("held", [Change("db", "postgres:18", NewImage)], [], "held back")));
+
+        var warned = new ComposeUpdateOutcome("held", [], [], "left to a person - not applied automatically; postgres:18 names the new image already", Held: [Change("db", "postgres:18", NewImage)]);
+        Assert.Equal("Neues Datenbank-Image wartet auf ein Update von Hand: postgres:18 (db) 1 → cccc00000000\npostgres:18 names the new image already", ComposeService.DetailOf(warned));
     }
 
     [Theory]

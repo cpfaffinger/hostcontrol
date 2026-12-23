@@ -795,6 +795,9 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
     private readonly UpdateFailureAlerts _failureAlerts = new(mail, scopes, options, log);
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _takeOverTried = new();
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _composeTakeOverTried = new();
+    // Updates of this window the agent did not take (not reachable, a long job on the unit), each round tries again:
+    // since when, and the last answer.
+    private readonly ConcurrentDictionary<(Guid Server, string Kind, string Unit), (Server Server, DateTimeOffset Since, string? Error)> _notStarted = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -881,6 +884,7 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
         {
             try
             {
+                await RecordNotStartedAsync(ct);
                 await _failureAlerts.CheckAsync(now, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -909,6 +913,36 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
         foreach (var server in servers) await UpdateComposeAsync(server, hub: true, clock, ct);
     }
 
+    private void NotStarted(Server server, string kind, string unit, string? error)
+    {
+        log.LogInformation("{Kind} update of {Server} {Unit} not started: {Error}", kind, server.Name, unit, error);
+        _notStarted.AddOrUpdate((server.Id, kind, unit), _ => (server, DateTimeOffset.UtcNow, error), (_, known) => (server, known.Since, error));
+    }
+
+    /// <summary>After the window: what is due and never got its turn belongs into the history (and so into the mail), unless a person has updated it meanwhile.</summary>
+    private async Task RecordNotStartedAsync(CancellationToken ct)
+    {
+        foreach (var (key, (server, since, error)) in _notStarted.ToArray())
+        {
+            var due = key.Kind == UnitKinds.Compose
+                // An agent that does not answer keeps the last word: it was due then.
+                ? options.Value.ComposeAutoUpdate && (compose.Cached(key.Server) is not { Projects: { } projects } || projects.Any(p => p.Name == key.Unit && ComposeService.IsAutomatic(p)))
+                : options.Value.ImageAutoUpdate && (images.Cached(key.Server) is not { Stages: { } stages }
+                    || stages.Any(s => s.Stage.Name == key.Unit && s.State != "current" && s.Stage.AutoUpdate && ImageService.IsUp(s.Stage)));
+            var done = !due;
+            if (due) await using (var scope = scopes.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+                done = !await db.Servers.AnyAsync(s => s.Id == key.Server, ct)
+                    || await db.ImageUpdates.AnyAsync(h => h.ServerId == key.Server && h.Kind == key.Kind && h.Unit == key.Unit && h.StartedAt > since
+                        && (h.Result == "updated" || h.Result == "current" || h.Result == "running"), ct);
+            }
+            // Not written: the next round tries again.
+            if (done || await UpdateJobs.RefusedAsync(scopes, log, TimeSpan.Zero, server, key.Kind, key.Unit, "auto", "auto", error, result: "failed", limit: TimeSpan.Zero))
+                _notStarted.TryRemove(key, out _);
+        }
+    }
+
     private bool InWindow(DateTimeOffset at) => UpdateWindow.Parse(options.Value.ImageUpdateWindow, options.Value.ImageUpdateTimeZone).Contains(at);
 
     // A round takes as long as its updates: whether the window is still open and automatic updates are still on is
@@ -921,9 +955,15 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
         HashSet<string> done;
         await using (var scope = scopes.CreateAsyncScope())
         {
-            done = (await scope.ServiceProvider.GetRequiredService<HubDbContext>().ImageUpdates.AsNoTracking()
-                .Where(h => h.ServerId == server.Id && h.Kind == UnitKinds.Compose && h.Trigger == "auto" && h.StartedAt > since)
+            var db = scope.ServiceProvider.GetRequiredService<HubDbContext>();
+            done = (await db.ImageUpdates.AsNoTracking()
+                .Where(h => h.ServerId == server.Id && h.Kind == UnitKinds.Compose && h.Trigger == "auto" && h.JobId != null && h.StartedAt > since)
                 .Select(h => h.Unit).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
+            // A run that found only what waits anyway leaves no entry in the history. The audit log has its start, also after a restart of the hub.
+            const string prefix = UnitKinds.Compose + "/";
+            done.UnionWith((await db.Audit.AsNoTracking()
+                .Where(a => a.Action == "compose-update" && a.User == "auto" && a.Success && a.Server == server.Name && a.At > since && a.Unit != null && a.Unit.StartsWith(prefix))
+                .Select(a => a.Unit!).ToListAsync(ct)).Select(u => u[prefix.Length..]));
         }
         foreach (var project in ComposeService.AutoCandidates(state, done).Select(p => state.Project(p)!).Where(p => ComposeService.IsHub(p) == hub))
         {
@@ -937,9 +977,10 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
                 scope.ServiceProvider.GetRequiredService<AgentClient>(), ct, compose.FailedImages(server.Id, project.Name), databases);
             if (started is null)
             {
-                log.LogInformation("compose update of {Server} {Project} not started: {Error}", server.Name, project.Name, error);
+                NotStarted(server, UnitKinds.Compose, project.Name, error);
                 continue;
             }
+            _notStarted.TryRemove((server.Id, UnitKinds.Compose, project.Name), out _);
             await started.Done.WaitAsync(ct);
         }
     }
@@ -964,9 +1005,10 @@ public sealed class ImageAutoUpdateService(ImageService images, ComposeService c
                 scope.ServiceProvider.GetRequiredService<AgentClient>(), ct, s);
             if (started is null)
             {
-                log.LogInformation("image update of {Server} {Stage} not started: {Error}", server.Name, name, error);
+                NotStarted(server, UnitKinds.Dockerweb, name, error);
                 continue;
             }
+            _notStarted.TryRemove((server.Id, UnitKinds.Dockerweb, name), out _);
             // One stage after the other: the next one only when this one is through.
             await started.Done.WaitAsync(ct);
         }
